@@ -1,0 +1,1123 @@
+pub mod tab_probe;
+pub mod tab_queue;
+pub mod tab_settings;
+pub mod tab_toolbox;
+pub mod theme;
+
+use chrono::Utc;
+use eframe::egui;
+use egui::{CornerRadius, Margin, RichText, Stroke};
+use std::collections::VecDeque;
+use std::path::Path;
+use std::time::{Duration, Instant};
+use tokio::sync::mpsc;
+
+use crate::command_builder::{build_download_args, format_command_preview};
+use crate::config::{AppConfig, DownloadOptions};
+use crate::engine::downloader::WorkerEvent;
+use crate::engine::prober::looks_like_direct_media_url;
+use crate::engine::{EngineEvent, EngineHandle, extract_url_from_text};
+use crate::models::{
+    BinaryStatus, DownloadTask, EngineKind, HistoryRecord, TaskStatus, VideoInfo,
+    next_available_path, parse_file_lock_error,
+};
+use crate::ui::tab_probe::{ProbeAction, ProbeTabState, render_probe_tab};
+use crate::ui::tab_queue::{QueueAction, render_queue_tab};
+use crate::ui::tab_settings::{SettingsAction, SettingsTabState, render_settings_tab};
+use crate::ui::tab_toolbox::{ToolboxAction, ToolboxTabState, render_toolbox_tab};
+use crate::ui::theme::{Palette, apply_theme, badge, secondary_button};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AppTab {
+    Probe,
+    Queue,
+    Settings,
+    Toolbox,
+}
+
+pub struct WinYtdlpApp {
+    tab: AppTab,
+    render_mode: &'static str,
+    config: AppConfig,
+    binaries: BinaryStatus,
+    engine: EngineHandle,
+    event_rx: mpsc::UnboundedReceiver<EngineEvent>,
+
+    probe_state: ProbeTabState,
+    settings_state: SettingsTabState,
+    toolbox_state: ToolboxTabState,
+
+    tasks: Vec<DownloadTask>,
+    history: Vec<HistoryRecord>,
+    speed_history: VecDeque<f64>,
+    last_speed_sample: Instant,
+
+    clipboard: Option<arboard::Clipboard>,
+    last_clipboard_text: String,
+    last_clipboard_poll: Instant,
+
+    toast: Option<(String, Instant)>,
+}
+
+impl WinYtdlpApp {
+    pub fn init_with_ctx(ctx: &egui::Context, render_mode: &'static str) -> Self {
+        egui_extras::install_image_loaders(ctx);
+        theme::install_windows_cjk_fonts(ctx);
+
+        let config = AppConfig::load();
+        let palette = Palette::from_dark(config.dark_mode);
+        apply_theme(ctx, palette);
+
+        let (engine, event_rx) =
+            EngineHandle::new(config.max_concurrent_downloads).expect("init tokio engine");
+        engine.bind_egui_context(ctx.clone());
+        engine.detect_binaries(
+            config.custom_ytdlp_path.clone(),
+            config.custom_ffmpeg_path.clone(),
+        );
+        engine.load_history();
+
+        let mut clipboard = arboard::Clipboard::new().ok();
+        let initial_clip = clipboard
+            .as_mut()
+            .and_then(|cb| cb.get_text().ok())
+            .unwrap_or_default();
+
+        let mut speed_history = VecDeque::with_capacity(60);
+        for _ in 0..30 {
+            speed_history.push_back(0.0);
+        }
+
+        Self {
+            tab: AppTab::Probe,
+            render_mode,
+            config,
+            binaries: BinaryStatus::default(),
+            engine,
+            event_rx,
+            probe_state: ProbeTabState::default(),
+            settings_state: SettingsTabState::default(),
+            toolbox_state: ToolboxTabState::default(),
+            tasks: Vec::new(),
+            history: Vec::new(),
+            speed_history,
+            last_speed_sample: Instant::now(),
+            clipboard,
+            last_clipboard_text: initial_clip,
+            last_clipboard_poll: Instant::now(),
+            toast: None,
+        }
+    }
+
+    fn show_toast(&mut self, msg: impl Into<String>) {
+        self.toast = Some((msg.into(), Instant::now()));
+    }
+
+    fn copy_to_clipboard(&mut self, text: &str, toast_msg: &str) {
+        if let Some(cb) = &mut self.clipboard
+            && cb.set_text(text.to_string()).is_ok()
+        {
+            self.last_clipboard_text = text.to_string();
+            self.show_toast(toast_msg);
+        }
+    }
+
+    fn poll_clipboard_if_enabled(&mut self) {
+        if !self.config.clipboard_monitor || self.probe_state.probing {
+            return;
+        }
+        if self.last_clipboard_poll.elapsed() < Duration::from_millis(850) {
+            return;
+        }
+        self.last_clipboard_poll = Instant::now();
+
+        let Some(cb) = &mut self.clipboard else {
+            return;
+        };
+        let Ok(text) = cb.get_text() else {
+            return;
+        };
+        if text == self.last_clipboard_text {
+            return;
+        }
+        self.last_clipboard_text = text.clone();
+
+        if let Some(url) = extract_url_from_text(&text)
+            && url != self.probe_state.url_input
+        {
+            self.probe_state.url_input = url.clone();
+            if self.config.auto_probe_on_paste {
+                self.start_probe(url);
+                self.tab = AppTab::Probe;
+                self.show_toast("已捕获剪贴板链接并开始解析");
+            } else {
+                self.show_toast("已自动填入剪贴板链接");
+            }
+        }
+    }
+
+    fn drain_engine_events(&mut self) {
+        while let Ok(ev) = self.event_rx.try_recv() {
+            match ev {
+                EngineEvent::BinariesDetected(status) => {
+                    self.binaries = status;
+                }
+                EngineEvent::YtdlpInstallProgress { downloaded, total } => {
+                    self.toolbox_state.installing_ytdlp = true;
+                    self.toolbox_state.install_downloaded = downloaded;
+                    self.toolbox_state.install_total = total;
+                }
+                EngineEvent::YtdlpInstallFinished(res) => {
+                    self.toolbox_state.installing_ytdlp = false;
+                    match res {
+                        Ok((path, version)) => {
+                            self.toolbox_state.install_message = Some(format!(
+                                "成功安装 yt-dlp.exe v{version} ({})",
+                                path.display()
+                            ));
+                            self.show_toast(format!("yt-dlp.exe v{version} 已就绪"));
+                            self.engine.detect_binaries(
+                                self.config.custom_ytdlp_path.clone(),
+                                self.config.custom_ffmpeg_path.clone(),
+                            );
+                        }
+                        Err(err) => {
+                            self.toolbox_state.install_message = Some(format!("下载失败: {err}"));
+                        }
+                    }
+                }
+                EngineEvent::FfmpegInstallProgress {
+                    downloaded,
+                    total,
+                    stage,
+                } => {
+                    self.toolbox_state.installing_ffmpeg = true;
+                    self.toolbox_state.ffmpeg_install_downloaded = downloaded;
+                    self.toolbox_state.ffmpeg_install_total = total;
+                    self.toolbox_state.ffmpeg_install_stage = stage;
+                }
+                EngineEvent::FfmpegInstallFinished(res) => {
+                    self.toolbox_state.installing_ffmpeg = false;
+                    match res {
+                        Ok((path, version)) => {
+                            self.toolbox_state.ffmpeg_install_message =
+                                Some(format!("成功安装 {version} ({})", path.display()));
+                            self.show_toast("ffmpeg 套件已就绪");
+                            self.engine.detect_binaries(
+                                self.config.custom_ytdlp_path.clone(),
+                                self.config.custom_ffmpeg_path.clone(),
+                            );
+                        }
+                        Err(err) => {
+                            self.toolbox_state.ffmpeg_install_message =
+                                Some(format!("下载或解压失败: {err}"));
+                        }
+                    }
+                }
+                EngineEvent::ProbeFinished { url, result } => {
+                    self.probe_state.probing = false;
+                    match *result {
+                        Ok(info) => {
+                            self.probe_state.probe_error = None;
+                            self.probe_state.probed_info = Some(info);
+                        }
+                        Err(err) => {
+                            self.probe_state.probe_error = Some(format!("{url}: {err}"));
+                        }
+                    }
+                }
+                EngineEvent::Worker(wev) => {
+                    self.handle_worker_event(wev);
+                }
+                EngineEvent::HistoryLoaded(items) => {
+                    self.history = items;
+                }
+                EngineEvent::HistoryError(err) => {
+                    self.show_toast(format!("历史库错误: {err}"));
+                }
+            }
+        }
+    }
+
+    fn handle_worker_event(&mut self, ev: WorkerEvent) {
+        match ev {
+            WorkerEvent::StatusChanged { task_id, status } => {
+                if let Some(task) = self.tasks.iter_mut().find(|t| t.id == task_id) {
+                    if let TaskStatus::PostProcessing(ref stage) = status {
+                        task.progress.stage_label = stage.clone();
+                    }
+                    task.status = status;
+                }
+            }
+            WorkerEvent::Progress { task_id, progress } => {
+                if let Some(task) = self.tasks.iter_mut().find(|t| t.id == task_id) {
+                    task.progress = progress;
+                }
+            }
+            WorkerEvent::OutputFile { task_id, path } => {
+                if let Some(task) = self.tasks.iter_mut().find(|t| t.id == task_id) {
+                    task.output_path = Some(path);
+                }
+            }
+            WorkerEvent::LogLine { task_id, line } => {
+                if let Some(task) = self.tasks.iter_mut().find(|t| t.id == task_id) {
+                    task.push_log(line);
+                }
+            }
+            WorkerEvent::Finished {
+                task_id,
+                final_path,
+                file_size,
+                error,
+                was_paused,
+                was_cancelled,
+            } => {
+                let mut record_to_save: Option<HistoryRecord> = None;
+                if let Some(task) = self.tasks.iter_mut().find(|t| t.id == task_id) {
+                    if let Some(p) = final_path {
+                        task.output_path = Some(p);
+                    }
+                    if was_paused {
+                        task.status = TaskStatus::Paused;
+                        task.progress.speed_bytes_per_sec = None;
+                        task.progress.stage_label = "已暂停（支持断点续传）".to_string();
+                    } else if was_cancelled {
+                        task.status = TaskStatus::Cancelled;
+                        task.progress.speed_bytes_per_sec = None;
+                        task.progress.stage_label = "已取消".to_string();
+                    } else if let Some(err) = error {
+                        task.progress.speed_bytes_per_sec = None;
+                        task.push_log(format!("[ERROR] {err}"));
+
+                        if let Some((target_path, temp_path)) =
+                            parse_file_lock_error(&err, task.output_path.as_deref())
+                        {
+                            task.output_path = Some(target_path.clone());
+                            task.status = TaskStatus::FileLocked {
+                                target_path,
+                                temp_path,
+                            };
+                            task.progress.stage_label = "目标文件被占用".to_string();
+                        } else {
+                            task.status = TaskStatus::Failed(err);
+                            task.progress.stage_label = "下载出错".to_string();
+                            record_to_save = Some(HistoryRecord {
+                                id: task.id.to_string(),
+                                url: task.url.clone(),
+                                title: task.title.clone(),
+                                format_summary: task.options.format_summary(),
+                                output_path: task
+                                    .output_path
+                                    .as_ref()
+                                    .map(|p| p.to_string_lossy().to_string()),
+                                file_size,
+                                status: "失败".to_string(),
+                                engine_kind: task.engine_kind.label().to_string(),
+                                created_at: task.created_at.format("%Y-%m-%d %H:%M:%S").to_string(),
+                                completed_at: Some(
+                                    Utc::now().format("%Y-%m-%d %H:%M:%S").to_string(),
+                                ),
+                            });
+                        }
+                    } else {
+                        task.status = TaskStatus::Completed;
+                        task.completed_at = Some(Utc::now());
+                        task.progress.percent = 100.0;
+                        task.progress.speed_bytes_per_sec = None;
+                        task.progress.eta_seconds = Some(0);
+                        task.progress.stage_label = "已完成".to_string();
+                        if let Some(sz) = file_size {
+                            task.progress.downloaded_bytes = sz;
+                            task.progress.total_bytes = Some(sz);
+                        }
+                        record_to_save = Some(HistoryRecord {
+                            id: task.id.to_string(),
+                            url: task.url.clone(),
+                            title: task.title.clone(),
+                            format_summary: task.options.format_summary(),
+                            output_path: task
+                                .output_path
+                                .as_ref()
+                                .map(|p| p.to_string_lossy().to_string()),
+                            file_size,
+                            status: "已完成".to_string(),
+                            engine_kind: task.engine_kind.label().to_string(),
+                            created_at: task.created_at.format("%Y-%m-%d %H:%M:%S").to_string(),
+                            completed_at: Some(Utc::now().format("%Y-%m-%d %H:%M:%S").to_string()),
+                        });
+                    }
+                }
+                if let Some(rec) = record_to_save {
+                    self.engine.upsert_history(rec);
+                }
+            }
+        }
+    }
+
+    fn start_probe(&mut self, url: String) {
+        self.probe_state.probing = true;
+        self.probe_state.probe_error = None;
+        self.engine.probe(
+            url,
+            self.config.default_options.clone(),
+            self.binaries.ytdlp_path.clone(),
+        );
+    }
+
+    fn enqueue_task(
+        &mut self,
+        url: String,
+        title: String,
+        extractor: Option<String>,
+        thumbnail: Option<String>,
+        options: DownloadOptions,
+    ) {
+        let engine_kind = if self.binaries.ytdlp_path.is_some() {
+            EngineKind::YtDlp
+        } else if looks_like_direct_media_url(&url) {
+            EngineKind::NativeHttp
+        } else {
+            self.show_toast("未检测到 yt-dlp.exe，请前往「内核与历史」一键安装");
+            self.tab = AppTab::Toolbox;
+            return;
+        };
+
+        let exe_name = self
+            .binaries
+            .ytdlp_path
+            .as_ref()
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_else(|| "yt-dlp".to_string());
+        let preview_args =
+            build_download_args(&url, &options, self.binaries.ffmpeg_path.as_deref(), true);
+        let cmd_preview = format_command_preview(&exe_name, &preview_args);
+
+        let task = DownloadTask::new(
+            url.clone(),
+            title,
+            extractor,
+            thumbnail,
+            options.clone(),
+            cmd_preview,
+            engine_kind,
+        );
+        let task_id = task.id;
+        self.tasks.insert(0, task);
+
+        self.engine.enqueue_download(
+            task_id,
+            url,
+            options,
+            engine_kind,
+            self.binaries.ytdlp_path.clone(),
+            self.binaries.ffmpeg_path.clone(),
+        );
+    }
+
+    fn enqueue_playlist_selected(&mut self, info: VideoInfo, options: DownloadOptions) {
+        let selected: Vec<_> = info.entries.iter().filter(|e| e.selected).collect();
+        if selected.is_empty() {
+            return;
+        }
+        for entry in selected {
+            let entry_url = if entry.url.starts_with("http://") || entry.url.starts_with("https://")
+            {
+                entry.url.clone()
+            } else {
+                info.webpage_url.clone()
+            };
+            self.enqueue_task(
+                entry_url,
+                format!("#{:02} {}", entry.index, entry.title),
+                info.extractor_key.clone().or(info.extractor.clone()),
+                entry.thumbnail.clone().or_else(|| info.thumbnail.clone()),
+                options.clone(),
+            );
+        }
+        self.tab = AppTab::Queue;
+        self.show_toast("已将选中的播放列表条目加入队列");
+    }
+
+    fn sample_bandwidth(&mut self) {
+        if self.last_speed_sample.elapsed() < Duration::from_millis(500) {
+            return;
+        }
+        self.last_speed_sample = Instant::now();
+        let total_speed: f64 = self
+            .tasks
+            .iter()
+            .filter(|t| t.status.is_active())
+            .filter_map(|t| t.progress.speed_bytes_per_sec)
+            .sum();
+        if self.speed_history.len() >= 60 {
+            self.speed_history.pop_front();
+        }
+        self.speed_history.push_back(total_speed);
+    }
+}
+
+impl eframe::App for WinYtdlpApp {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.render_inside(ui);
+    }
+}
+
+impl egui_software_backend::App for WinYtdlpApp {
+    fn ui(&mut self, ui: &mut egui::Ui, _backend: &mut egui_software_backend::SoftwareBackend) {
+        self.render_inside(ui);
+    }
+}
+
+impl WinYtdlpApp {
+    fn render_inside(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        self.drain_engine_events();
+        self.poll_clipboard_if_enabled();
+        self.sample_bandwidth();
+
+        if self.tasks.iter().any(|t| t.status.is_active())
+            || self.config.clipboard_monitor
+            || self.toolbox_state.installing_ytdlp
+            || self.toolbox_state.installing_ffmpeg
+        {
+            ctx.request_repaint_after(Duration::from_millis(450));
+        }
+
+        let palette = Palette::from_dark(self.config.dark_mode);
+
+        // Left navigation sidebar
+        egui::Panel::left("nav_sidebar")
+            .resizable(false)
+            .exact_size(216.0)
+            .frame(
+                egui::Frame::NONE
+                    .fill(palette.bg_sidebar)
+                    .stroke(Stroke::new(1.0, palette.border))
+                    .inner_margin(Margin::same(14)),
+            )
+            .show_inside(ui, |ui| {
+                ui.label(
+                    RichText::new("WinYtdlp")
+                        .size(22.0)
+                        .strong()
+                        .color(palette.accent),
+                );
+                ui.label(
+                    RichText::new("Rust × yt-dlp Windows 客户端")
+                        .size(11.5)
+                        .color(palette.text_muted),
+                );
+                ui.add_space(14.0);
+
+                let active_tasks = self.tasks.iter().filter(|t| t.status.is_active()).count();
+                let nav_items = [
+                    (AppTab::Probe, "新建与解析".to_string(), None),
+                    (
+                        AppTab::Queue,
+                        "下载队列".to_string(),
+                        if self.tasks.is_empty() {
+                            None
+                        } else if active_tasks > 0 {
+                            Some(format!("{active_tasks}/{}", self.tasks.len()))
+                        } else {
+                            Some(self.tasks.len().to_string())
+                        },
+                    ),
+                    (AppTab::Settings, "进阶配置".to_string(), None),
+                    (AppTab::Toolbox, "内核与历史".to_string(), None),
+                ];
+
+                for (target, label, count_badge) in nav_items {
+                    let selected = self.tab == target;
+                    let fill = if selected {
+                        palette.accent_soft
+                    } else {
+                        egui::Color32::TRANSPARENT
+                    };
+                    let stroke = if selected {
+                        Stroke::new(1.2, palette.accent)
+                    } else {
+                        Stroke::NONE
+                    };
+                    let text_col = if selected {
+                        palette.accent
+                    } else {
+                        palette.text_primary
+                    };
+
+                    let resp = egui::Frame::NONE
+                        .fill(fill)
+                        .stroke(stroke)
+                        .corner_radius(CornerRadius::same(8))
+                        .inner_margin(Margin::symmetric(12, 9))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new(label).size(14.0).strong().color(text_col));
+                                if let Some(cnt) = count_badge {
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            badge(ui, &cnt, palette.accent, palette.accent_soft);
+                                        },
+                                    );
+                                }
+                            });
+                        })
+                        .response
+                        .interact(egui::Sense::click());
+                    if resp.clicked() {
+                        self.tab = target;
+                    }
+                    ui.add_space(4.0);
+                }
+
+                ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
+                    let theme_btn_label = if self.config.dark_mode {
+                        "切换为浅色主题"
+                    } else {
+                        "切换为深色主题"
+                    };
+                    if secondary_button(ui, palette, theme_btn_label).clicked() {
+                        self.config.dark_mode = !self.config.dark_mode;
+                        let new_pal = Palette::from_dark(self.config.dark_mode);
+                        apply_theme(&ctx, new_pal);
+                        let _ = self.config.save();
+                    }
+
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new(format!("渲染: {}", self.render_mode))
+                            .size(11.0)
+                            .color(palette.text_muted),
+                    );
+
+                    ui.add_space(8.0);
+                    egui::Frame::NONE
+                        .fill(palette.bg_card)
+                        .stroke(Stroke::new(1.0, palette.border))
+                        .corner_radius(CornerRadius::same(8))
+                        .inner_margin(Margin::same(10))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.label(
+                                RichText::new("内核状态")
+                                    .size(11.5)
+                                    .strong()
+                                    .color(palette.text_secondary),
+                            );
+                            let ytdlp_lbl = if self.binaries.ytdlp_path.is_some() {
+                                "● yt-dlp 已就绪"
+                            } else {
+                                "○ yt-dlp 未安装"
+                            };
+                            let ytdlp_col = if self.binaries.ytdlp_path.is_some() {
+                                palette.success
+                            } else {
+                                palette.warning
+                            };
+                            ui.label(RichText::new(ytdlp_lbl).size(11.5).color(ytdlp_col));
+
+                            let ff_lbl = if self.binaries.ffmpeg_path.is_some() {
+                                "● ffmpeg 已就绪"
+                            } else {
+                                "○ ffmpeg 未安装"
+                            };
+                            let ff_col = if self.binaries.ffmpeg_path.is_some() {
+                                palette.success
+                            } else {
+                                palette.warning
+                            };
+                            ui.label(RichText::new(ff_lbl).size(11.5).color(ff_col));
+                        });
+                });
+            });
+
+        // Bottom live yt-dlp CLI command preview bar
+        egui::Panel::bottom("cli_preview_bar")
+            .frame(
+                egui::Frame::NONE
+                    .fill(palette.bg_sidebar)
+                    .stroke(Stroke::new(1.0, palette.border))
+                    .inner_margin(Margin::symmetric(14, 8)),
+            )
+            .show_inside(ui, |ui| {
+                let preview_url = if self.probe_state.url_input.trim().is_empty() {
+                    "<URL>"
+                } else {
+                    self.probe_state.url_input.trim()
+                };
+                let args = build_download_args(
+                    preview_url,
+                    &self.config.default_options,
+                    self.binaries.ffmpeg_path.as_deref(),
+                    true,
+                );
+                let cmd_str = format_command_preview("yt-dlp", &args);
+
+                ui.horizontal(|ui| {
+                    badge(ui, "CLI 实时预览", palette.accent, palette.accent_soft);
+
+                    let has_active_toast = self
+                        .toast
+                        .as_ref()
+                        .is_some_and(|(_, at)| at.elapsed() < Duration::from_secs(4));
+                    let right_reserved = if has_active_toast { 280.0 } else { 96.0 };
+                    let cmd_max_w = (ui.available_width() - right_reserved).max(80.0);
+
+                    ui.allocate_ui(egui::Vec2::new(cmd_max_w, 24.0), |ui| {
+                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(&cmd_str)
+                                        .monospace()
+                                        .size(11.5)
+                                        .color(palette.text_secondary),
+                                )
+                                .truncate(),
+                            )
+                            .on_hover_text(&cmd_str);
+                        });
+                    });
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if secondary_button(ui, palette, "复制命令").clicked() {
+                            self.copy_to_clipboard(&cmd_str, "已复制 yt-dlp 命令到剪贴板");
+                        }
+                        if let Some((msg, at)) = &self.toast {
+                            if at.elapsed() < Duration::from_secs(4) {
+                                badge(
+                                    ui,
+                                    msg,
+                                    palette.success,
+                                    palette.success.gamma_multiply(0.16),
+                                );
+                            } else {
+                                self.toast = None;
+                            }
+                        }
+                    });
+                });
+            });
+
+        // Main central panel
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::NONE
+                    .fill(palette.bg_canvas)
+                    .inner_margin(Margin::same(16)),
+            )
+            .show_inside(ui, |ui| {
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| match self.tab {
+                        AppTab::Probe => {
+                            let ytdlp_ready = self.binaries.ytdlp_path.is_some();
+                            let actions = render_probe_tab(
+                                ui,
+                                palette,
+                                &mut self.probe_state,
+                                &mut self.config.default_options,
+                                &mut self.config.clipboard_monitor,
+                                ytdlp_ready,
+                            );
+                            self.handle_probe_actions(actions);
+                        }
+                        AppTab::Queue => {
+                            let actions = render_queue_tab(
+                                ui,
+                                palette,
+                                &mut self.tasks,
+                                &mut self.config.max_concurrent_downloads,
+                                &self.speed_history,
+                            );
+                            self.handle_queue_actions(actions);
+                        }
+                        AppTab::Settings => {
+                            let actions = render_settings_tab(
+                                ui,
+                                palette,
+                                &mut self.settings_state,
+                                &mut self.config,
+                            );
+                            self.handle_settings_actions(actions);
+                        }
+                        AppTab::Toolbox => {
+                            let actions = render_toolbox_tab(
+                                ui,
+                                palette,
+                                &mut self.toolbox_state,
+                                &self.binaries,
+                                &self.config,
+                                &self.history,
+                            );
+                            self.handle_toolbox_actions(actions);
+                        }
+                    });
+            });
+    }
+}
+
+impl WinYtdlpApp {
+    fn handle_probe_actions(&mut self, actions: Vec<ProbeAction>) {
+        for act in actions {
+            match act {
+                ProbeAction::StartProbe(url) => {
+                    self.start_probe(url);
+                }
+                ProbeAction::PasteAndProbe => {
+                    let clip_txt = self
+                        .clipboard
+                        .as_mut()
+                        .and_then(|cb| cb.get_text().ok())
+                        .unwrap_or_default();
+                    if let Some(url) = extract_url_from_text(&clip_txt) {
+                        self.last_clipboard_text = clip_txt;
+                        self.probe_state.url_input = url.clone();
+                        self.start_probe(url);
+                    } else {
+                        self.show_toast("剪贴板中未找到有效 HTTP/HTTPS 链接");
+                    }
+                }
+                ProbeAction::EnqueueSingle {
+                    url,
+                    title,
+                    extractor,
+                    thumbnail,
+                    options,
+                } => {
+                    self.enqueue_task(url, title, extractor, thumbnail, *options);
+                    self.tab = AppTab::Queue;
+                    self.show_toast("已加入下载队列");
+                }
+                ProbeAction::EnqueuePlaylistSelected { info, options } => {
+                    self.enqueue_playlist_selected(*info, *options);
+                }
+                ProbeAction::OpenToolbox => {
+                    self.tab = AppTab::Toolbox;
+                }
+            }
+        }
+    }
+
+    fn handle_queue_actions(&mut self, actions: Vec<QueueAction>) {
+        for act in actions {
+            match act {
+                QueueAction::Pause(id) => {
+                    self.engine.pause_task(id);
+                    if let Some(t) = self.tasks.iter_mut().find(|t| t.id == id)
+                        && matches!(t.status, TaskStatus::Queued)
+                    {
+                        t.status = TaskStatus::Paused;
+                    }
+                }
+                QueueAction::ResumeOrRetry(id) => {
+                    let requeue = self.tasks.iter_mut().find(|t| t.id == id).map(|t| {
+                        t.status = TaskStatus::Queued;
+                        t.progress.stage_label = "重新排队中".to_string();
+                        (t.url.clone(), t.options.clone(), t.engine_kind)
+                    });
+                    if let Some((url, opts, kind)) = requeue {
+                        self.engine.enqueue_download(
+                            id,
+                            url,
+                            opts,
+                            kind,
+                            self.binaries.ytdlp_path.clone(),
+                            self.binaries.ffmpeg_path.clone(),
+                        );
+                    }
+                }
+                QueueAction::Cancel(id) => {
+                    self.engine.cancel_task(id);
+                    if let Some(t) = self.tasks.iter_mut().find(|t| t.id == id)
+                        && matches!(t.status, TaskStatus::Queued)
+                    {
+                        t.status = TaskStatus::Cancelled;
+                    }
+                }
+                QueueAction::Remove(id) => {
+                    self.engine.cancel_task(id);
+                    self.tasks.retain(|t| t.id != id);
+                }
+                QueueAction::SaveTempAutoRename(id) => {
+                    self.resolve_locked_task(id, false);
+                }
+                QueueAction::SaveTempAs(id) => {
+                    self.resolve_locked_task(id, true);
+                }
+                QueueAction::PauseAll => {
+                    let ids: Vec<_> = self
+                        .tasks
+                        .iter()
+                        .filter(|t| t.status.is_active() || matches!(t.status, TaskStatus::Queued))
+                        .map(|t| t.id)
+                        .collect();
+                    for id in ids {
+                        self.engine.pause_task(id);
+                        if let Some(t) = self.tasks.iter_mut().find(|t| t.id == id)
+                            && matches!(t.status, TaskStatus::Queued)
+                        {
+                            t.status = TaskStatus::Paused;
+                        }
+                    }
+                }
+                QueueAction::RetryAllFailed => {
+                    let to_retry: Vec<_> = self
+                        .tasks
+                        .iter_mut()
+                        .filter(|t| {
+                            matches!(
+                                t.status,
+                                TaskStatus::Paused | TaskStatus::Failed(_) | TaskStatus::Cancelled
+                            )
+                        })
+                        .map(|t| {
+                            t.status = TaskStatus::Queued;
+                            t.progress.stage_label = "重新排队中".to_string();
+                            (t.id, t.url.clone(), t.options.clone(), t.engine_kind)
+                        })
+                        .collect();
+                    for (id, url, opts, kind) in to_retry {
+                        self.engine.enqueue_download(
+                            id,
+                            url,
+                            opts,
+                            kind,
+                            self.binaries.ytdlp_path.clone(),
+                            self.binaries.ffmpeg_path.clone(),
+                        );
+                    }
+                }
+                QueueAction::ClearCompleted => {
+                    self.tasks.retain(|t| !t.status.is_terminal());
+                }
+                QueueAction::CopyCommand(cmd) => {
+                    self.copy_to_clipboard(&cmd, "已复制任务命令");
+                }
+                QueueAction::OpenFile(path) => {
+                    let _ = open::that(&path);
+                }
+                QueueAction::RevealInExplorer(path) => {
+                    reveal_in_explorer(&path);
+                }
+                QueueAction::ConcurrencyChanged(limit) => {
+                    self.engine.set_max_concurrent(limit);
+                    let _ = self.config.save();
+                }
+            }
+        }
+    }
+
+    fn resolve_locked_task(&mut self, id: uuid::Uuid, ask_dialog: bool) {
+        let locked_info = self.tasks.iter().find(|t| t.id == id).and_then(|t| {
+            if let TaskStatus::FileLocked {
+                target_path,
+                temp_path,
+            } = &t.status
+            {
+                Some((target_path.clone(), temp_path.clone()))
+            } else {
+                None
+            }
+        });
+
+        let Some((target_path, Some(temp_path))) = locked_info else {
+            self.show_toast("未找到可用的临时下载文件");
+            return;
+        };
+
+        let dest = if ask_dialog {
+            let suggested = next_available_path(&target_path);
+            let mut dialog = rfd::FileDialog::new();
+            if let Some(parent) = suggested.parent() {
+                dialog = dialog.set_directory(parent);
+            }
+            if let Some(name) = suggested.file_name() {
+                dialog = dialog.set_file_name(name.to_string_lossy().as_ref());
+            }
+            match dialog.save_file() {
+                Some(p) => p,
+                None => return,
+            }
+        } else {
+            next_available_path(&target_path)
+        };
+
+        match move_temp_file(&temp_path, &dest) {
+            Ok(file_size) => {
+                let mut rec_opt = None;
+                if let Some(task) = self.tasks.iter_mut().find(|t| t.id == id) {
+                    task.output_path = Some(dest.clone());
+                    task.status = TaskStatus::Completed;
+                    task.completed_at = Some(Utc::now());
+                    task.progress.percent = 100.0;
+                    task.progress.downloaded_bytes = file_size;
+                    task.progress.total_bytes = Some(file_size);
+                    task.progress.stage_label = "已另存为新文件".to_string();
+                    rec_opt = Some(HistoryRecord {
+                        id: task.id.to_string(),
+                        url: task.url.clone(),
+                        title: task.title.clone(),
+                        format_summary: task.options.format_summary(),
+                        output_path: Some(dest.to_string_lossy().to_string()),
+                        file_size: Some(file_size),
+                        status: "已完成".to_string(),
+                        engine_kind: task.engine_kind.label().to_string(),
+                        created_at: task.created_at.format("%Y-%m-%d %H:%M:%S").to_string(),
+                        completed_at: Some(Utc::now().format("%Y-%m-%d %H:%M:%S").to_string()),
+                    });
+                }
+                if let Some(rec) = rec_opt {
+                    self.engine.upsert_history(rec);
+                }
+                let name = dest
+                    .file_name()
+                    .map(|s| s.to_string_lossy().to_string())
+                    .unwrap_or_else(|| dest.display().to_string());
+                self.show_toast(format!("已另存为: {name}"));
+            }
+            Err(e) => {
+                self.show_toast(format!("另存为失败: {e}"));
+            }
+        }
+    }
+
+    fn handle_settings_actions(&mut self, actions: Vec<SettingsAction>) {
+        for act in actions {
+            match act {
+                SettingsAction::SaveGlobalConfig => match self.config.save() {
+                    Ok(()) => self.show_toast("全局配置已保存到本地"),
+                    Err(e) => self.show_toast(format!("保存配置失败: {e}")),
+                },
+                SettingsAction::ResetDefaults => {
+                    self.config.default_options = DownloadOptions::default();
+                    let _ = self.config.save();
+                    self.show_toast("已恢复默认下载参数");
+                }
+                SettingsAction::OpenDirectory(path) => {
+                    let _ = std::fs::create_dir_all(&path);
+                    let _ = open::that(&path);
+                }
+                SettingsAction::ShowToast(msg) => {
+                    self.show_toast(msg);
+                }
+            }
+        }
+    }
+
+    fn handle_toolbox_actions(&mut self, actions: Vec<ToolboxAction>) {
+        for act in actions {
+            match act {
+                ToolboxAction::RedetectBinaries => {
+                    self.engine.detect_binaries(
+                        self.config.custom_ytdlp_path.clone(),
+                        self.config.custom_ffmpeg_path.clone(),
+                    );
+                    self.show_toast("正在重新扫描内核路径...");
+                }
+                ToolboxAction::InstallOrUpdateYtdlp => {
+                    self.toolbox_state.installing_ytdlp = true;
+                    self.toolbox_state.install_downloaded = 0;
+                    self.toolbox_state.install_total = None;
+                    self.toolbox_state.install_message =
+                        Some("正在连接 GitHub Releases 下载最新 yt-dlp.exe ...".to_string());
+                    self.engine.install_or_update_ytdlp();
+                }
+                ToolboxAction::InstallOrUpdateFfmpeg => {
+                    self.toolbox_state.installing_ffmpeg = true;
+                    self.toolbox_state.ffmpeg_install_downloaded = 0;
+                    self.toolbox_state.ffmpeg_install_total = None;
+                    self.toolbox_state.ffmpeg_install_stage = "正在连接 GitHub".to_string();
+                    self.toolbox_state.ffmpeg_install_message =
+                        Some("正在下载 yt-dlp/FFmpeg-Builds 最新 win64-gpl 套件...".to_string());
+                    self.engine.install_or_update_ffmpeg();
+                }
+                ToolboxAction::UpdateCustomYtdlp(path) => {
+                    self.config.custom_ytdlp_path = path;
+                    let _ = self.config.save();
+                    self.engine.detect_binaries(
+                        self.config.custom_ytdlp_path.clone(),
+                        self.config.custom_ffmpeg_path.clone(),
+                    );
+                }
+                ToolboxAction::UpdateCustomFfmpeg(path) => {
+                    self.config.custom_ffmpeg_path = path;
+                    let _ = self.config.save();
+                    self.engine.detect_binaries(
+                        self.config.custom_ytdlp_path.clone(),
+                        self.config.custom_ffmpeg_path.clone(),
+                    );
+                }
+                ToolboxAction::RefreshHistory => {
+                    self.engine.load_history();
+                }
+                ToolboxAction::RequeueFromHistory(rec) => {
+                    self.enqueue_task(
+                        rec.url,
+                        rec.title,
+                        None,
+                        None,
+                        self.config.default_options.clone(),
+                    );
+                    self.tab = AppTab::Queue;
+                    self.show_toast("已从历史记录重新加入下载队列");
+                }
+                ToolboxAction::RevealHistoryFile(path) => {
+                    reveal_in_explorer(&path);
+                }
+                ToolboxAction::DeleteHistoryItem(id) => {
+                    self.engine.delete_history(id);
+                }
+                ToolboxAction::ClearHistory => {
+                    self.engine.clear_history();
+                    self.show_toast("已清空历史记录");
+                }
+            }
+        }
+    }
+}
+
+fn move_temp_file(src: &Path, dst: &Path) -> std::io::Result<u64> {
+    if let Some(parent) = dst.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    if std::fs::rename(src, dst).is_err() {
+        std::fs::copy(src, dst)?;
+        let _ = std::fs::remove_file(src);
+    }
+    Ok(std::fs::metadata(dst)?.len())
+}
+
+fn reveal_in_explorer(path: &Path) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+
+        if path.exists() {
+            let normalized = path
+                .canonicalize()
+                .ok()
+                .map(|p| {
+                    let s = p.to_string_lossy();
+                    s.strip_prefix(r"\\?\").unwrap_or(&s).to_string()
+                })
+                .unwrap_or_else(|| path.to_string_lossy().to_string());
+
+            // Windows explorer.exe requires quotes around the path only, NOT around `/select,`.
+            // Using `raw_arg` avoids Rust's `Command::arg` wrapping the entire `/select,<path>`
+            // in quotes when `<path>` contains spaces (which causes Explorer to fall back to Documents).
+            let _ = std::process::Command::new("explorer.exe")
+                .raw_arg(format!("/select,\"{normalized}\""))
+                .spawn();
+        } else if let Some(parent) = path.parent() {
+            let _ = open::that(parent);
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        if let Some(parent) = path.parent() {
+            let _ = open::that(parent);
+        }
+    }
+}

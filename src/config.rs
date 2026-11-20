@@ -1,0 +1,418 @@
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+
+/// Curated one-click download quality presets aligned with yt-dlp best practices.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum QualityPreset {
+    BestMp4,
+    BestMkv4K,
+    Compat1080p,
+    AudioFlac,
+    AudioMp3,
+    AudioM4a,
+    CustomFormat,
+}
+
+impl QualityPreset {
+    pub const ALL: [QualityPreset; 7] = [
+        QualityPreset::BestMp4,
+        QualityPreset::BestMkv4K,
+        QualityPreset::Compat1080p,
+        QualityPreset::AudioFlac,
+        QualityPreset::AudioMp3,
+        QualityPreset::AudioM4a,
+        QualityPreset::CustomFormat,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            QualityPreset::BestMp4 => "最佳画质 MP4",
+            QualityPreset::BestMkv4K => "原画 4K/8K MKV",
+            QualityPreset::Compat1080p => "1080p 高兼容 (H.264)",
+            QualityPreset::AudioFlac => "无损音频 FLAC",
+            QualityPreset::AudioMp3 => "通用音频 MP3",
+            QualityPreset::AudioM4a => "高音质 M4A",
+            QualityPreset::CustomFormat => "自定义流 / -f 表达式",
+        }
+    }
+
+    pub fn subtitle(self) -> &'static str {
+        match self {
+            QualityPreset::BestMp4 => "优先 MP4+M4A 封装，兼容大多数播放器",
+            QualityPreset::BestMkv4K => "无损混流最高可用编码 (VP9/AV1/Opus)",
+            QualityPreset::Compat1080p => "限制 1080p 且强制 AVC+AAC，剪辑/手机友好",
+            QualityPreset::AudioFlac => "提取最佳音轨并转为 FLAC 无损",
+            QualityPreset::AudioMp3 => "提取最佳音轨并转为 320k 级别 MP3",
+            QualityPreset::AudioM4a => "提取最佳音轨为 M4A 并支持内嵌封面",
+            QualityPreset::CustomFormat => "从流选择器勾选或直接输入 -f 表达式",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum OverwriteMode {
+    ContinueOrSkip,
+    ForceOverwrite,
+    NoClobber,
+}
+
+impl OverwriteMode {
+    pub const ALL: [OverwriteMode; 3] = [
+        OverwriteMode::ContinueOrSkip,
+        OverwriteMode::ForceOverwrite,
+        OverwriteMode::NoClobber,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            OverwriteMode::ContinueOrSkip => "断点续传并跳过已存在",
+            OverwriteMode::ForceOverwrite => "强制覆盖已有文件",
+            OverwriteMode::NoClobber => "绝不覆盖 (--no-overwrites)",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CookieBrowser {
+    None,
+    Edge,
+    Chrome,
+    Firefox,
+    Brave,
+    Opera,
+    Vivaldi,
+    Whale,
+}
+
+impl CookieBrowser {
+    pub const ALL: [CookieBrowser; 8] = [
+        CookieBrowser::None,
+        CookieBrowser::Edge,
+        CookieBrowser::Chrome,
+        CookieBrowser::Firefox,
+        CookieBrowser::Brave,
+        CookieBrowser::Opera,
+        CookieBrowser::Vivaldi,
+        CookieBrowser::Whale,
+    ];
+
+    pub fn as_cli_value(self) -> Option<&'static str> {
+        match self {
+            CookieBrowser::None => None,
+            CookieBrowser::Edge => Some("edge"),
+            CookieBrowser::Chrome => Some("chrome"),
+            CookieBrowser::Firefox => Some("firefox"),
+            CookieBrowser::Brave => Some("brave"),
+            CookieBrowser::Opera => Some("opera"),
+            CookieBrowser::Vivaldi => Some("vivaldi"),
+            CookieBrowser::Whale => Some("whale"),
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            CookieBrowser::None => "不使用浏览器 Cookie",
+            CookieBrowser::Edge => "Microsoft Edge",
+            CookieBrowser::Chrome => "Google Chrome",
+            CookieBrowser::Firefox => "Mozilla Firefox",
+            CookieBrowser::Brave => "Brave",
+            CookieBrowser::Opera => "Opera",
+            CookieBrowser::Vivaldi => "Vivaldi",
+            CookieBrowser::Whale => "Whale",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SponsorBlockMode {
+    Off,
+    Mark,
+    Remove,
+}
+
+impl SponsorBlockMode {
+    pub const ALL: [SponsorBlockMode; 3] = [
+        SponsorBlockMode::Off,
+        SponsorBlockMode::Mark,
+        SponsorBlockMode::Remove,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            SponsorBlockMode::Off => "关闭",
+            SponsorBlockMode::Mark => "仅标记章节 (--sponsorblock-mark)",
+            SponsorBlockMode::Remove => "自动剪除片段 (--sponsorblock-remove)",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PlaylistMode {
+    Auto,
+    SingleVideo,
+    FullPlaylist,
+}
+
+impl PlaylistMode {
+    pub const ALL: [PlaylistMode; 3] = [
+        PlaylistMode::Auto,
+        PlaylistMode::SingleVideo,
+        PlaylistMode::FullPlaylist,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            PlaylistMode::Auto => "自动识别",
+            PlaylistMode::SingleVideo => "仅下载当前单视频 (--no-playlist)",
+            PlaylistMode::FullPlaylist => "下载整个播放列表 (--yes-playlist)",
+        }
+    }
+}
+
+/// Curated yt-dlp `-o` output templates for quick selection.
+pub const OUTPUT_TEMPLATE_PRESETS: &[(&str, &str)] = &[
+    ("标题 [ID] (默认)", "%(title)s [%(id)s].%(ext)s"),
+    ("作者文件夹/标题", "%(uploader)s/%(title)s.%(ext)s"),
+    ("日期前缀 - 标题", "%(upload_date>%Y-%m-%d)s - %(title)s.%(ext)s"),
+    (
+        "播放列表目录/序号 - 标题",
+        "%(playlist_title)s/%(playlist_index)02d - %(title)s.%(ext)s",
+    ),
+    ("标题 [分辨率]", "%(title)s [%(height)sp].%(ext)s"),
+];
+
+/// Clickable template variables inserted into the output template input box.
+pub const TEMPLATE_VARIABLES: &[(&str, &str)] = &[
+    ("%(title)s", "视频标题"),
+    ("%(id)s", "视频ID"),
+    ("%(uploader)s", "作者/UP主"),
+    ("%(upload_date>%Y-%m-%d)s", "发布日期"),
+    ("%(height)sp", "视频高度"),
+    ("%(playlist_title)s", "列表名称"),
+    ("%(playlist_index)02d", "列表序号"),
+    ("%(ext)s", "扩展名"),
+];
+
+pub const SPONSORBLOCK_CATEGORIES: &[(&str, &str)] = &[
+    ("sponsor", "恰饭赞助 (sponsor)"),
+    ("selfpromo", "自我推广 (selfpromo)"),
+    ("interaction", "求三连/互动 (interaction)"),
+    ("intro", "片头过场 (intro)"),
+    ("outro", "片尾/鸣谢 (outro)"),
+    ("preview", "下集预告/回顾 (preview)"),
+    ("music_offtopic", "非音乐片段 (music_offtopic)"),
+    ("filler", "注水闲聊 (filler)"),
+];
+
+/// Complete set of yt-dlp options configured via UI or CLI.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DownloadOptions {
+    pub save_dir: PathBuf,
+    pub output_template: String,
+    pub windows_filenames: bool,
+    pub overwrite_mode: OverwriteMode,
+    pub quality_preset: QualityPreset,
+    pub custom_format_expr: String,
+    pub selected_video_format_id: Option<String>,
+    pub selected_audio_format_id: Option<String>,
+    pub merge_output_format: String,
+    pub audio_extract: bool,
+    pub audio_format: String,
+    pub audio_quality: String,
+    pub write_subs: bool,
+    pub write_auto_subs: bool,
+    pub sub_langs: String,
+    pub sub_format: String,
+    pub embed_subs: bool,
+    pub embed_thumbnail: bool,
+    pub write_thumbnail: bool,
+    pub embed_metadata: bool,
+    pub embed_chapters: bool,
+    pub sponsorblock_mode: SponsorBlockMode,
+    pub sponsorblock_categories: Vec<String>,
+    pub download_sections: String,
+    pub split_chapters: bool,
+    pub force_keyframes_at_cuts: bool,
+    pub cookie_browser: CookieBrowser,
+    pub cookies_file: String,
+    pub proxy: String,
+    pub concurrent_fragments: u32,
+    pub rate_limit: String,
+    pub retries: String,
+    pub playlist_mode: PlaylistMode,
+    pub playlist_items: String,
+    pub extra_args: String,
+}
+
+impl Default for DownloadOptions {
+    fn default() -> Self {
+        let save_dir = dirs::download_dir()
+            .or_else(dirs::video_dir)
+            .unwrap_or_else(|| PathBuf::from("."));
+
+        Self {
+            save_dir,
+            output_template: "%(title)s [%(id)s].%(ext)s".to_string(),
+            windows_filenames: true,
+            overwrite_mode: OverwriteMode::ContinueOrSkip,
+            quality_preset: QualityPreset::BestMp4,
+            custom_format_expr: String::new(),
+            selected_video_format_id: None,
+            selected_audio_format_id: None,
+            merge_output_format: "mp4".to_string(),
+            audio_extract: false,
+            audio_format: "mp3".to_string(),
+            audio_quality: "0".to_string(),
+            write_subs: false,
+            write_auto_subs: false,
+            sub_langs: "zh-Hans,zh-Hant,en.*,ja".to_string(),
+            sub_format: "srt".to_string(),
+            embed_subs: false,
+            embed_thumbnail: true,
+            write_thumbnail: false,
+            embed_metadata: true,
+            embed_chapters: true,
+            sponsorblock_mode: SponsorBlockMode::Off,
+            sponsorblock_categories: vec![
+                "sponsor".to_string(),
+                "selfpromo".to_string(),
+                "intro".to_string(),
+                "outro".to_string(),
+            ],
+            download_sections: String::new(),
+            split_chapters: false,
+            force_keyframes_at_cuts: false,
+            cookie_browser: CookieBrowser::None,
+            cookies_file: String::new(),
+            proxy: String::new(),
+            concurrent_fragments: 4,
+            rate_limit: String::new(),
+            retries: "10".to_string(),
+            playlist_mode: PlaylistMode::Auto,
+            playlist_items: String::new(),
+            extra_args: String::new(),
+        }
+    }
+}
+
+impl DownloadOptions {
+    /// Apply a `QualityPreset` cleanly onto format/audio fields.
+    pub fn apply_preset(&mut self, preset: QualityPreset) {
+        self.quality_preset = preset;
+        match preset {
+            QualityPreset::BestMp4 => {
+                self.audio_extract = false;
+                self.merge_output_format = "mp4".to_string();
+            }
+            QualityPreset::BestMkv4K => {
+                self.audio_extract = false;
+                self.merge_output_format = "mkv".to_string();
+            }
+            QualityPreset::Compat1080p => {
+                self.audio_extract = false;
+                self.merge_output_format = "mp4".to_string();
+            }
+            QualityPreset::AudioFlac => {
+                self.audio_extract = true;
+                self.audio_format = "flac".to_string();
+            }
+            QualityPreset::AudioMp3 => {
+                self.audio_extract = true;
+                self.audio_format = "mp3".to_string();
+            }
+            QualityPreset::AudioM4a => {
+                self.audio_extract = true;
+                self.audio_format = "m4a".to_string();
+            }
+            QualityPreset::CustomFormat => {
+                self.audio_extract = false;
+            }
+        }
+    }
+
+    pub fn format_summary(&self) -> String {
+        if self.quality_preset == QualityPreset::CustomFormat {
+            if !self.custom_format_expr.trim().is_empty() {
+                return format!("自定义 ({})", self.custom_format_expr.trim());
+            }
+            match (
+                &self.selected_video_format_id,
+                &self.selected_audio_format_id,
+            ) {
+                (Some(v), Some(a)) => format!("自定义流 {v}+{a}"),
+                (Some(v), None) => format!("视频流 {v}"),
+                (None, Some(a)) => format!("音频流 {a}"),
+                (None, None) => "自定义 (默认最佳)".to_string(),
+            }
+        } else {
+            self.quality_preset.label().to_string()
+        }
+    }
+}
+
+/// User-defined named preset template.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SavedPreset {
+    pub name: String,
+    pub options: DownloadOptions,
+}
+
+/// Persisted global application configuration.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AppConfig {
+    pub dark_mode: bool,
+    pub max_concurrent_downloads: usize,
+    pub clipboard_monitor: bool,
+    pub auto_probe_on_paste: bool,
+    pub custom_ytdlp_path: Option<PathBuf>,
+    pub custom_ffmpeg_path: Option<PathBuf>,
+    pub default_options: DownloadOptions,
+    pub saved_presets: Vec<SavedPreset>,
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        Self {
+            dark_mode: true,
+            max_concurrent_downloads: 3,
+            clipboard_monitor: false,
+            auto_probe_on_paste: true,
+            custom_ytdlp_path: None,
+            custom_ffmpeg_path: None,
+            default_options: DownloadOptions::default(),
+            saved_presets: Vec::new(),
+        }
+    }
+}
+
+impl AppConfig {
+    pub fn app_data_dir() -> PathBuf {
+        dirs::data_local_dir()
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join("WinYtdlp")
+    }
+
+    pub fn config_file_path() -> PathBuf {
+        Self::app_data_dir().join("config.json")
+    }
+
+    pub fn load() -> Self {
+        let path = Self::config_file_path();
+        if let Ok(raw) = std::fs::read_to_string(&path)
+            && let Ok(cfg) = serde_json::from_str::<Self>(&raw)
+        {
+            return cfg;
+        }
+        Self::default()
+    }
+
+    pub fn save(&self) -> anyhow::Result<()> {
+        let dir = Self::app_data_dir();
+        std::fs::create_dir_all(&dir)?;
+        let path = Self::config_file_path();
+        let json = serde_json::to_string_pretty(self)?;
+        std::fs::write(path, json)?;
+        Ok(())
+    }
+}
