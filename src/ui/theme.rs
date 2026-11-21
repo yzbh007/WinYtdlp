@@ -207,30 +207,57 @@ pub fn badge(ui: &mut egui::Ui, text: &str, fg: Color32, bg: Color32) {
 }
 
 pub fn primary_button(ui: &mut egui::Ui, palette: Palette, label: &str) -> egui::Response {
+    primary_button_enabled(ui, palette, label, true)
+}
+
+pub fn primary_button_enabled(
+    ui: &mut egui::Ui,
+    palette: Palette,
+    label: &str,
+    enabled: bool,
+) -> egui::Response {
     let btn = egui::Button::new(egui::RichText::new(label).strong().color(palette.accent_fg))
         .fill(palette.accent)
         .stroke(Stroke::NONE)
         .corner_radius(CornerRadius::same(8))
         .min_size(Vec2::new(0.0, 32.0));
-    ui.add(btn)
+    ui.add_enabled(enabled, btn)
 }
 
 pub fn secondary_button(ui: &mut egui::Ui, palette: Palette, label: &str) -> egui::Response {
+    secondary_button_enabled(ui, palette, label, true)
+}
+
+pub fn secondary_button_enabled(
+    ui: &mut egui::Ui,
+    palette: Palette,
+    label: &str,
+    enabled: bool,
+) -> egui::Response {
     let btn = egui::Button::new(egui::RichText::new(label).color(palette.text_primary))
         .fill(palette.bg_card_elevated)
         .stroke(Stroke::new(1.0, palette.border))
         .corner_radius(CornerRadius::same(8))
         .min_size(Vec2::new(0.0, 32.0));
-    ui.add(btn)
+    ui.add_enabled(enabled, btn)
 }
 
 pub fn danger_button(ui: &mut egui::Ui, palette: Palette, label: &str) -> egui::Response {
+    danger_button_enabled(ui, palette, label, true)
+}
+
+pub fn danger_button_enabled(
+    ui: &mut egui::Ui,
+    palette: Palette,
+    label: &str,
+    enabled: bool,
+) -> egui::Response {
     let btn = egui::Button::new(egui::RichText::new(label).color(palette.danger))
         .fill(palette.danger.gamma_multiply(0.12))
         .stroke(Stroke::new(1.0, palette.danger.gamma_multiply(0.45)))
         .corner_radius(CornerRadius::same(8))
         .min_size(Vec2::new(0.0, 32.0));
-    ui.add(btn)
+    ui.add_enabled(enabled, btn)
 }
 
 pub fn custom_progress_bar(

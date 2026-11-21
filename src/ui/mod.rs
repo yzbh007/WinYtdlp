@@ -39,6 +39,7 @@ pub struct WinYtdlpApp {
     tab: AppTab,
     render_mode: &'static str,
     config: AppConfig,
+    saved_config: AppConfig,
     binaries: BinaryStatus,
     engine: EngineHandle,
     event_rx: mpsc::UnboundedReceiver<EngineEvent>,
@@ -88,10 +89,12 @@ impl WinYtdlpApp {
             speed_history.push_back(0.0);
         }
 
+        let saved_config = config.clone();
         Self {
             tab: AppTab::Probe,
             render_mode,
             config,
+            saved_config,
             binaries: BinaryStatus::default(),
             engine,
             event_rx,
@@ -496,17 +499,18 @@ impl WinYtdlpApp {
                     .inner_margin(Margin::same(14)),
             )
             .show_inside(ui, |ui| {
-                ui.label(
-                    RichText::new("WinYtdlp")
-                        .size(22.0)
-                        .strong()
-                        .color(palette.accent),
-                );
-                ui.label(
-                    RichText::new("Rust × yt-dlp Windows 客户端")
-                        .size(11.5)
-                        .color(palette.text_muted),
-                );
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::Image::new(egui::include_image!("../../assets/sidebar_icon.png"))
+                            .fit_to_exact_size(egui::vec2(26.0, 26.0)),
+                    );
+                    ui.label(
+                        RichText::new("WinYtdlp")
+                            .size(22.0)
+                            .strong()
+                            .color(palette.accent),
+                    );
+                });
                 ui.add_space(14.0);
 
                 let active_tasks = self.tasks.iter().filter(|t| t.status.is_active()).count();
@@ -651,52 +655,57 @@ impl WinYtdlpApp {
                     .inner_margin(Margin::same(16)),
             )
             .show_inside(ui, |ui| {
-                egui::ScrollArea::vertical()
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| match self.tab {
-                        AppTab::Probe => {
-                            let ytdlp_ready = self.binaries.ytdlp_path.is_some();
-                            let actions = render_probe_tab(
-                                ui,
-                                palette,
-                                &mut self.probe_state,
-                                &mut self.config.default_options,
-                                &mut self.config.clipboard_monitor,
-                                ytdlp_ready,
-                            );
-                            self.handle_probe_actions(actions);
-                        }
-                        AppTab::Queue => {
-                            let actions = render_queue_tab(
-                                ui,
-                                palette,
-                                &mut self.tasks,
-                                &mut self.config.max_concurrent_downloads,
-                                &self.speed_history,
-                            );
-                            self.handle_queue_actions(actions);
-                        }
-                        AppTab::Settings => {
-                            let actions = render_settings_tab(
-                                ui,
-                                palette,
-                                &mut self.settings_state,
-                                &mut self.config,
-                            );
-                            self.handle_settings_actions(actions);
-                        }
-                        AppTab::Toolbox => {
-                            let actions = render_toolbox_tab(
-                                ui,
-                                palette,
-                                &mut self.toolbox_state,
-                                &self.binaries,
-                                &self.config,
-                                &self.history,
-                            );
-                            self.handle_toolbox_actions(actions);
-                        }
-                    });
+                if self.tab == AppTab::Settings {
+                    let is_dirty = self.config.default_options != self.saved_config.default_options
+                        || self.config.saved_presets != self.saved_config.saved_presets;
+                    let actions = render_settings_tab(
+                        ui,
+                        palette,
+                        &mut self.settings_state,
+                        &mut self.config,
+                        is_dirty,
+                    );
+                    self.handle_settings_actions(actions);
+                } else {
+                    egui::ScrollArea::vertical()
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| match self.tab {
+                            AppTab::Probe => {
+                                let ytdlp_ready = self.binaries.ytdlp_path.is_some();
+                                let actions = render_probe_tab(
+                                    ui,
+                                    palette,
+                                    &mut self.probe_state,
+                                    &mut self.config.default_options,
+                                    &mut self.config.clipboard_monitor,
+                                    ytdlp_ready,
+                                );
+                                self.handle_probe_actions(actions);
+                            }
+                            AppTab::Queue => {
+                                let actions = render_queue_tab(
+                                    ui,
+                                    palette,
+                                    &mut self.tasks,
+                                    &mut self.config.max_concurrent_downloads,
+                                    &self.speed_history,
+                                );
+                                self.handle_queue_actions(actions);
+                            }
+                            AppTab::Settings => unreachable!(),
+                            AppTab::Toolbox => {
+                                let actions = render_toolbox_tab(
+                                    ui,
+                                    palette,
+                                    &mut self.toolbox_state,
+                                    &self.binaries,
+                                    &self.config,
+                                    &self.history,
+                                );
+                                self.handle_toolbox_actions(actions);
+                            }
+                        });
+                }
             });
 
         // Floating toast notification
@@ -714,11 +723,14 @@ impl WinYtdlpApp {
                             .corner_radius(CornerRadius::same(8))
                             .inner_margin(Margin::symmetric(12, 8))
                             .show(ui, |ui| {
-                                ui.label(
-                                    RichText::new(msg)
-                                        .size(12.5)
-                                        .strong()
-                                        .color(palette.success),
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(msg)
+                                            .size(12.5)
+                                            .strong()
+                                            .color(palette.success),
+                                    )
+                                    .extend(),
                                 );
                             });
                     });
@@ -958,12 +970,22 @@ impl WinYtdlpApp {
         for act in actions {
             match act {
                 SettingsAction::SaveGlobalConfig => match self.config.save() {
-                    Ok(()) => self.show_toast("全局配置已保存到本地"),
+                    Ok(()) => {
+                        self.saved_config = self.config.clone();
+                        self.show_toast("全局配置已保存到本地");
+                    }
                     Err(e) => self.show_toast(format!("保存配置失败: {e}")),
                 },
+                SettingsAction::DiscardChanges => {
+                    self.config.default_options = self.saved_config.default_options.clone();
+                    self.config.saved_presets = self.saved_config.saved_presets.clone();
+                    self.show_toast("已取消未保存的更改");
+                }
                 SettingsAction::ResetDefaults => {
                     self.config.default_options = DownloadOptions::default();
-                    let _ = self.config.save();
+                    if self.config.save().is_ok() {
+                        self.saved_config = self.config.clone();
+                    }
                     self.show_toast("已恢复默认下载参数");
                 }
                 SettingsAction::OpenDirectory(path) => {
@@ -975,6 +997,7 @@ impl WinYtdlpApp {
                 }
             }
         }
+        self.settings_state.busy = false;
     }
 
     fn handle_toolbox_actions(&mut self, actions: Vec<ToolboxAction>) {

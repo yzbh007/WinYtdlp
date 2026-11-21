@@ -4,7 +4,8 @@ use egui_extras::{Column, TableBuilder};
 use crate::config::{DownloadOptions, QualityPreset};
 use crate::models::{EngineKind, VideoInfo, format_bytes, format_duration};
 use crate::ui::theme::{
-    Palette, badge, card_frame, elevated_card_frame, primary_button, secondary_button,
+    Palette, badge, card_frame, elevated_card_frame, primary_button, primary_button_enabled,
+    secondary_button, secondary_button_enabled,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -138,14 +139,14 @@ pub fn render_probe_tab(
                                   options: &DownloadOptions,
                                   actions: &mut Vec<ProbeAction>,
                                   enter_pressed: bool| {
-            if (primary_button(ui, palette, "解析媒体").clicked() || enter_pressed)
-                && !state.url_input.trim().is_empty()
-                && !state.probing
+            let can_probe = !state.probing && !state.url_input.trim().is_empty();
+            if primary_button_enabled(ui, palette, "解析媒体", can_probe).clicked()
+                || (enter_pressed && can_probe)
             {
                 actions.push(ProbeAction::StartProbe(state.url_input.trim().to_string()));
             }
 
-            if secondary_button(ui, palette, "粘贴并解析").clicked() && !state.probing {
+            if secondary_button_enabled(ui, palette, "粘贴并解析", !state.probing).clicked() {
                 actions.push(ProbeAction::PasteAndProbe);
             }
 

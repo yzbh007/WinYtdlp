@@ -205,7 +205,7 @@ pub const SPONSORBLOCK_CATEGORIES: &[(&str, &str)] = &[
 ];
 
 /// Complete set of yt-dlp options configured via UI or CLI.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DownloadOptions {
     pub save_dir: PathBuf,
     pub output_template: String,
@@ -351,14 +351,14 @@ impl DownloadOptions {
 }
 
 /// User-defined named preset template.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SavedPreset {
     pub name: String,
     pub options: DownloadOptions,
 }
 
 /// Persisted global application configuration.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
     pub dark_mode: bool,

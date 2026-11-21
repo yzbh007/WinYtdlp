@@ -48,11 +48,26 @@ fn install_panic_hook() {
     }));
 }
 
+fn load_window_icon() -> Option<egui::IconData> {
+    let bytes = include_bytes!("../assets/window_icon.png");
+    let img = image::load_from_memory(bytes).ok()?.into_rgba8();
+    let (width, height) = img.dimensions();
+    Some(egui::IconData {
+        rgba: img.into_raw(),
+        width,
+        height,
+    })
+}
+
 fn build_viewport_builder() -> egui::ViewportBuilder {
-    egui::ViewportBuilder::default()
-        .with_title("WinYtdlp — Windows Rust 版 yt-dlp 客户端")
+    let mut builder = egui::ViewportBuilder::default()
+        .with_title("WinYtdlp")
         .with_inner_size([1240.0, 820.0])
-        .with_min_inner_size([997.0, 640.0])
+        .with_min_inner_size([997.0, 640.0]);
+    if let Some(icon) = load_window_icon() {
+        builder = builder.with_icon(std::sync::Arc::new(icon));
+    }
+    builder
 }
 
 fn launch_cpu_software_gui() -> anyhow::Result<()> {
