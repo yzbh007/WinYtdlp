@@ -545,7 +545,7 @@ impl WinYtdlpApp {
                         palette.text_primary
                     };
 
-                    let resp = egui::Frame::NONE
+                    let frame_resp = egui::Frame::NONE
                         .fill(fill)
                         .stroke(stroke)
                         .corner_radius(CornerRadius::same(8))
@@ -553,7 +553,12 @@ impl WinYtdlpApp {
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
                             ui.horizontal(|ui| {
-                                ui.label(RichText::new(label).size(14.0).strong().color(text_col));
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(label).size(14.0).strong().color(text_col),
+                                    )
+                                    .selectable(false),
+                                );
                                 if let Some(cnt) = count_badge {
                                     ui.with_layout(
                                         egui::Layout::right_to_left(egui::Align::Center),
@@ -563,9 +568,14 @@ impl WinYtdlpApp {
                                     );
                                 }
                             });
-                        })
-                        .response
-                        .interact(egui::Sense::click());
+                        });
+                    let resp = ui
+                        .interact(
+                            frame_resp.response.rect,
+                            ui.id().with(("nav_item", format!("{target:?}"))),
+                            egui::Sense::click(),
+                        )
+                        .on_hover_cursor(egui::CursorIcon::PointingHand);
                     if resp.clicked() {
                         self.tab = target;
                     }
@@ -633,73 +643,6 @@ impl WinYtdlpApp {
                 });
             });
 
-        // Bottom live yt-dlp CLI command preview bar
-        egui::Panel::bottom("cli_preview_bar")
-            .frame(
-                egui::Frame::NONE
-                    .fill(palette.bg_sidebar)
-                    .stroke(Stroke::new(1.0, palette.border))
-                    .inner_margin(Margin::symmetric(14, 8)),
-            )
-            .show_inside(ui, |ui| {
-                let preview_url = if self.probe_state.url_input.trim().is_empty() {
-                    "<URL>"
-                } else {
-                    self.probe_state.url_input.trim()
-                };
-                let args = build_download_args(
-                    preview_url,
-                    &self.config.default_options,
-                    self.binaries.ffmpeg_path.as_deref(),
-                    true,
-                );
-                let cmd_str = format_command_preview("yt-dlp", &args);
-
-                ui.horizontal(|ui| {
-                    badge(ui, "CLI 实时预览", palette.accent, palette.accent_soft);
-
-                    let has_active_toast = self
-                        .toast
-                        .as_ref()
-                        .is_some_and(|(_, at)| at.elapsed() < Duration::from_secs(4));
-                    let right_reserved = if has_active_toast { 280.0 } else { 96.0 };
-                    let cmd_max_w = (ui.available_width() - right_reserved).max(80.0);
-
-                    ui.allocate_ui(egui::Vec2::new(cmd_max_w, 24.0), |ui| {
-                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(&cmd_str)
-                                        .monospace()
-                                        .size(11.5)
-                                        .color(palette.text_secondary),
-                                )
-                                .truncate(),
-                            )
-                            .on_hover_text(&cmd_str);
-                        });
-                    });
-
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if secondary_button(ui, palette, "复制命令").clicked() {
-                            self.copy_to_clipboard(&cmd_str, "已复制 yt-dlp 命令到剪贴板");
-                        }
-                        if let Some((msg, at)) = &self.toast {
-                            if at.elapsed() < Duration::from_secs(4) {
-                                badge(
-                                    ui,
-                                    msg,
-                                    palette.success,
-                                    palette.success.gamma_multiply(0.16),
-                                );
-                            } else {
-                                self.toast = None;
-                            }
-                        }
-                    });
-                });
-            });
-
         // Main central panel
         egui::CentralPanel::default()
             .frame(
@@ -755,6 +698,34 @@ impl WinYtdlpApp {
                         }
                     });
             });
+
+        // Floating toast notification
+        if let Some((msg, at)) = &self.toast {
+            if at.elapsed() < Duration::from_secs(4) {
+                let msg = msg.clone();
+                egui::Area::new(egui::Id::new("toast_overlay"))
+                    .anchor(egui::Align2::RIGHT_BOTTOM, egui::Vec2::new(-20.0, -20.0))
+                    .order(egui::Order::Foreground)
+                    .interactable(false)
+                    .show(&ctx, |ui| {
+                        egui::Frame::NONE
+                            .fill(palette.bg_card)
+                            .stroke(Stroke::new(1.0, palette.success.gamma_multiply(0.6)))
+                            .corner_radius(CornerRadius::same(8))
+                            .inner_margin(Margin::symmetric(12, 8))
+                            .show(ui, |ui| {
+                                ui.label(
+                                    RichText::new(msg)
+                                        .size(12.5)
+                                        .strong()
+                                        .color(palette.success),
+                                );
+                            });
+                    });
+            } else {
+                self.toast = None;
+            }
+        }
     }
 }
 

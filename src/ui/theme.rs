@@ -200,7 +200,8 @@ pub fn badge(ui: &mut egui::Ui, text: &str, fg: Color32, bg: Color32) {
         .show(ui, |ui| {
             ui.add(
                 egui::Label::new(egui::RichText::new(text).size(11.5).strong().color(fg))
-                    .extend(),
+                    .extend()
+                    .selectable(false),
             );
         });
 }

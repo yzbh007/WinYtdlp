@@ -2,7 +2,7 @@ use egui::{Color32, CornerRadius, RichText, Stroke, Vec2};
 use egui_extras::{Column, TableBuilder};
 
 use crate::config::{DownloadOptions, QualityPreset};
-use crate::models::{VideoInfo, format_bytes, format_duration};
+use crate::models::{EngineKind, VideoInfo, format_bytes, format_duration};
 use crate::ui::theme::{
     Palette, badge, card_frame, elevated_card_frame, primary_button, secondary_button,
 };
@@ -272,63 +272,90 @@ pub fn render_probe_tab(
             .max(1.0) as usize)
             .min(QualityPreset::ALL.len());
         let card_w = ((avail_w - spacing * (cols as f32 - 1.0)) / cols as f32).max(120.0);
-        let card_h = 68.0_f32;
+        let card_h = 74.0_f32;
+        let card_pad = 12.0_f32;
 
-        for row_presets in QualityPreset::ALL.chunks(cols) {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = spacing;
-                for &preset in row_presets {
-                    let selected = options.quality_preset == preset;
-                    let border = if selected {
-                        Stroke::new(1.5, palette.accent)
-                    } else {
-                        Stroke::new(1.0, palette.border)
-                    };
-                    let fill = if selected {
-                        palette.accent_soft
-                    } else {
-                        palette.bg_card_elevated
-                    };
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = spacing;
+            for row_presets in QualityPreset::ALL.chunks(cols) {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = spacing;
+                    for &preset in row_presets {
+                        let selected = options.quality_preset == preset;
+                        let (rect, _) = ui.allocate_exact_size(
+                            Vec2::new(card_w, card_h),
+                            egui::Sense::empty(),
+                        );
+                        let hovered = ui.rect_contains_pointer(rect);
+                        let border = if selected {
+                            Stroke::new(1.5, palette.accent)
+                        } else if hovered {
+                            Stroke::new(1.2, palette.accent.gamma_multiply(0.6))
+                        } else {
+                            Stroke::new(1.0, palette.border)
+                        };
+                        let fill = if selected {
+                            palette.accent_soft
+                        } else if hovered {
+                            palette.bg_card_elevated.gamma_multiply(1.05)
+                        } else {
+                            palette.bg_card_elevated
+                        };
 
-                    let (rect, resp) =
-                        ui.allocate_exact_size(Vec2::new(card_w, card_h), egui::Sense::click());
-                    let painter = ui.painter_at(rect);
-                    painter.rect_filled(rect, CornerRadius::same(10), fill);
-                    painter.rect_stroke(rect, CornerRadius::same(10), border, egui::StrokeKind::Inside);
+                        let painter = ui.painter_at(rect);
+                        painter.rect_filled(rect, CornerRadius::same(10), fill);
+                        painter.rect_stroke(
+                            rect,
+                            CornerRadius::same(10),
+                            border,
+                            egui::StrokeKind::Inside,
+                        );
 
-                    let inner_rect = rect.shrink2(Vec2::new(12.0, 8.0));
-                    let mut child_ui = ui.new_child(
-                        egui::UiBuilder::new()
-                            .max_rect(inner_rect)
-                            .layout(egui::Layout::top_down(egui::Align::LEFT)),
-                    );
-                    child_ui.label(
-                        RichText::new(preset.label())
-                            .strong()
-                            .size(13.5)
-                            .color(if selected {
-                                palette.accent
-                            } else {
-                                palette.text_primary
-                            }),
-                    );
-                    child_ui.add_space(2.0);
-                    child_ui.add(
-                        egui::Label::new(
-                            RichText::new(preset.subtitle())
-                                .size(11.0)
-                                .color(palette.text_muted),
-                        )
-                        .wrap(),
-                    );
+                        let inner_rect = rect.shrink(card_pad);
+                        let mut child_ui = ui.new_child(
+                            egui::UiBuilder::new()
+                                .max_rect(inner_rect)
+                                .layout(egui::Layout::top_down(egui::Align::LEFT)),
+                        );
+                        child_ui.spacing_mut().item_spacing.y = 4.0;
+                        child_ui.add(
+                            egui::Label::new(
+                                RichText::new(preset.label())
+                                    .strong()
+                                    .size(13.5)
+                                    .color(if selected {
+                                        palette.accent
+                                    } else {
+                                        palette.text_primary
+                                    }),
+                            )
+                            .selectable(false),
+                        );
+                        child_ui.add(
+                            egui::Label::new(
+                                RichText::new(preset.subtitle())
+                                    .size(11.0)
+                                    .color(palette.text_muted),
+                            )
+                            .wrap()
+                            .selectable(false),
+                        );
 
-                    if resp.clicked() {
-                        options.apply_preset(preset);
+                        let resp = ui
+                            .interact(
+                                rect,
+                                ui.id().with(("quality_preset_card", preset as usize)),
+                                egui::Sense::click(),
+                            )
+                            .on_hover_cursor(egui::CursorIcon::PointingHand);
+
+                        if resp.clicked() {
+                            options.apply_preset(preset);
+                        }
                     }
-                }
-            });
-            ui.add_space(spacing);
-        }
+                });
+            }
+        });
     });
 
     ui.add_space(10.0);
@@ -445,12 +472,14 @@ fn render_probed_info(
                     if let Some(ext) = info.extractor_key.as_deref().or(info.extractor.as_deref()) {
                         badge(ui, ext, palette.accent, palette.accent_soft);
                     }
-                    badge(
-                        ui,
-                        &format!("引擎: {}", info.engine_hint.label()),
-                        palette.indigo,
-                        palette.indigo.gamma_multiply(0.16),
-                    );
+                    if info.engine_hint != EngineKind::YtDlp {
+                        badge(
+                            ui,
+                            &format!("引擎: {}", info.engine_hint.label()),
+                            palette.indigo,
+                            palette.indigo.gamma_multiply(0.16),
+                        );
+                    }
                     if !info.is_playlist {
                         badge(
                             ui,

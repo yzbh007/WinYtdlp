@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use uuid::Uuid;
 
 use crate::models::{
-    DownloadTask, TaskStatus, format_bytes, format_eta, format_speed,
+    DownloadTask, EngineKind, TaskStatus, format_bytes, format_eta, format_speed,
 };
 use crate::ui::theme::{
     Palette, badge, card_frame, custom_progress_bar, danger_button, elevated_card_frame,
@@ -165,12 +165,14 @@ pub fn render_queue_tab(
                                 .color(palette.text_primary),
                         );
 
-                        badge(
-                            ui,
-                            task.engine_kind.label(),
-                            palette.indigo,
-                            palette.indigo.gamma_multiply(0.16),
-                        );
+                        if task.engine_kind != EngineKind::YtDlp {
+                            badge(
+                                ui,
+                                task.engine_kind.label(),
+                                palette.indigo,
+                                palette.indigo.gamma_multiply(0.16),
+                            );
+                        }
 
                         let (status_fg, status_bg) = status_colors(&task.status, palette);
                         badge(ui, &task.status.display_label(), status_fg, status_bg);
