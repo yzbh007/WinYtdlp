@@ -92,21 +92,16 @@ pub fn render_settings_tab(
         .show(ui, |ui| {
             let avail_w = ui.available_width();
             let two_cols = avail_w >= PANEL_WIDTH * 2.0 + COL_GAP;
-            let total_w = if two_cols {
-                PANEL_WIDTH * 2.0 + COL_GAP
-            } else {
-                PANEL_WIDTH
-            };
-            let left_pad = ((avail_w - total_w) * 0.5).max(0.0);
 
-            ui.horizontal_top(|ui| {
-                if left_pad > 0.0 {
-                    ui.add_space(left_pad);
-                }
+            if two_cols {
+                let col_w = (avail_w - COL_GAP) * 0.5;
+                ui.horizontal_top(|ui| {
+                    let orig_spacing_x = ui.spacing().item_spacing.x;
+                    ui.spacing_mut().item_spacing.x = 0.0;
 
-                if two_cols {
                     ui.vertical(|ui| {
-                        ui.set_width(PANEL_WIDTH);
+                        ui.spacing_mut().item_spacing.x = orig_spacing_x;
+                        ui.set_width(col_w);
                         render_output_panel(ui, palette, config, &mut actions);
                         ui.add_space(10.0);
                         render_subtitles_panel(ui, palette, config);
@@ -117,14 +112,21 @@ pub fn render_settings_tab(
                     ui.add_space(COL_GAP);
 
                     ui.vertical(|ui| {
-                        ui.set_width(PANEL_WIDTH);
+                        ui.spacing_mut().item_spacing.x = orig_spacing_x;
+                        ui.set_width(col_w);
                         render_sponsorblock_panel(ui, palette, config);
                         ui.add_space(10.0);
                         render_network_panel(ui, palette, config);
                         ui.add_space(10.0);
                         render_presets_panel(ui, palette, state, config, &mut actions);
                     });
-                } else {
+                });
+            } else {
+                let left_pad = ((avail_w - PANEL_WIDTH) * 0.5).max(0.0);
+                ui.horizontal_top(|ui| {
+                    if left_pad > 0.0 {
+                        ui.add_space(left_pad);
+                    }
                     ui.vertical(|ui| {
                         ui.set_width(PANEL_WIDTH);
                         render_output_panel(ui, palette, config, &mut actions);
@@ -139,8 +141,8 @@ pub fn render_settings_tab(
                         ui.add_space(10.0);
                         render_presets_panel(ui, palette, state, config, &mut actions);
                     });
-                }
-            });
+                });
+            }
         });
 
     actions

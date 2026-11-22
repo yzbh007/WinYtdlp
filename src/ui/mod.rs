@@ -533,15 +533,25 @@ impl WinYtdlpApp {
 
                 for (target, label, count_badge) in nav_items {
                     let selected = self.tab == target;
+                    let item_id = ui.id().with(("nav_item", format!("{target:?}")));
+                    let hovered = !selected
+                        && ui
+                            .ctx()
+                            .read_response(item_id)
+                            .is_some_and(|r| r.hovered());
                     let fill = if selected {
                         palette.accent_soft
+                    } else if hovered {
+                        palette.accent_soft.gamma_multiply(0.45)
                     } else {
                         egui::Color32::TRANSPARENT
                     };
                     let stroke = if selected {
                         Stroke::new(1.2, palette.accent)
+                    } else if hovered {
+                        Stroke::new(1.2, palette.accent.gamma_multiply(0.6))
                     } else {
-                        Stroke::NONE
+                        Stroke::new(1.2, egui::Color32::TRANSPARENT)
                     };
                     let text_col = if selected {
                         palette.accent
@@ -574,11 +584,7 @@ impl WinYtdlpApp {
                             });
                         });
                     let resp = ui
-                        .interact(
-                            frame_resp.response.rect,
-                            ui.id().with(("nav_item", format!("{target:?}"))),
-                            egui::Sense::click(),
-                        )
+                        .interact(frame_resp.response.rect, item_id, egui::Sense::click())
                         .on_hover_cursor(egui::CursorIcon::PointingHand);
                     if resp.clicked() {
                         self.tab = target;
