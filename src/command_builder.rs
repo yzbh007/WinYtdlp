@@ -1,6 +1,7 @@
 use std::path::Path;
 
 use crate::config::{DownloadOptions, OverwriteMode, PlaylistMode, QualityPreset, SponsorBlockMode};
+use crate::models::has_list_param;
 
 /// Internal marker prefix used with `--progress-template` for structured telemetry parsing.
 pub const PROGRESS_MARKER: &str = "__WINYTDLP__";
@@ -16,6 +17,15 @@ pub fn build_probe_args(url: &str, options: &DownloadOptions) -> Vec<String> {
     ];
 
     append_playlist_args(&mut args, options);
+    let end = options.playlist_end.trim();
+    if options.playlist_mode != PlaylistMode::SingleVideo
+        && options.playlist_items.trim().is_empty()
+        && !end.is_empty()
+        && has_list_param(url)
+    {
+        args.push("--playlist-end".to_string());
+        args.push(end.to_string());
+    }
     append_network_auth_args(&mut args, options, false);
 
     args.push(url.to_string());
@@ -50,7 +60,7 @@ pub fn build_download_args(
     }
 
     append_format_args(&mut args, options);
-    append_output_args(&mut args, options);
+    append_output_args(&mut args, options, url);
     append_subtitle_metadata_args(&mut args, options);
     append_sponsorblock_and_cut_args(&mut args, options);
     append_playlist_args(&mut args, options);
@@ -147,7 +157,7 @@ fn append_format_args(args: &mut Vec<String>, options: &DownloadOptions) {
     }
 }
 
-fn append_output_args(args: &mut Vec<String>, options: &DownloadOptions) {
+fn append_output_args(args: &mut Vec<String>, options: &DownloadOptions, url: &str) {
     let save_dir = options.save_dir.to_string_lossy();
     if !save_dir.trim().is_empty() {
         args.push("-P".to_string());
@@ -156,8 +166,15 @@ fn append_output_args(args: &mut Vec<String>, options: &DownloadOptions) {
 
     let tpl = options.output_template.trim();
     if !tpl.is_empty() {
+        let effective_tpl = if tpl == "%(title)s [%(id)s].%(ext)s"
+            && crate::engine::prober::looks_like_direct_media_url(url)
+        {
+            "%(title)s.%(ext)s"
+        } else {
+            tpl
+        };
         args.push("-o".to_string());
-        args.push(tpl.to_string());
+        args.push(effective_tpl.to_string());
     }
 
     if options.windows_filenames {

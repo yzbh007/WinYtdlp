@@ -574,6 +574,8 @@ fn render_network_panel(ui: &mut egui::Ui, palette: Palette, config: &mut AppCon
                         );
                     }
                 });
+            ui.label("最大条目 (--playlist-end):");
+            styled_text_edit(ui, &mut config.default_options.playlist_end, 72.0, "25");
         });
 
         ui.add_space(6.0);

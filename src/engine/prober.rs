@@ -6,7 +6,7 @@ use tokio::process::Command;
 
 use crate::command_builder::build_probe_args;
 use crate::config::DownloadOptions;
-use crate::engine::binary_mgr::configure_subprocess;
+use crate::engine::binary_mgr::{configure_subprocess, managed_bin_dir};
 use crate::models::{EngineKind, FormatInfo, VideoInfo};
 
 /// Probe media information for a URL using `yt-dlp --dump-single-json`,
@@ -33,13 +33,31 @@ pub async fn probe_media(
         if output.status.success() && !output.stdout.is_empty() {
             let value: serde_json::Value = serde_json::from_slice(&output.stdout)
                 .map_err(|e| anyhow::anyhow!("解析 yt-dlp JSON 失败: {e}"))?;
-            return VideoInfo::from_ytdlp_json(&value, trimmed);
+            let mut info = VideoInfo::from_ytdlp_json(&value, trimmed)?;
+            if (looks_like_direct_media_url(trimmed)
+                || info.extractor_key.as_deref() == Some("Generic"))
+                && info.duration.is_none()
+            {
+                enrich_with_ffprobe(&mut info, trimmed, ytdlp_path, options).await;
+            }
+            if info.thumbnail.is_none() && looks_like_direct_media_url(trimmed) {
+                info.thumbnail =
+                    extract_first_frame_thumbnail(trimmed, info.duration, ytdlp_path, options)
+                        .await;
+            }
+            return Ok(info);
         }
 
         // If yt-dlp rejected or failed, check if it's a direct media link before giving up.
         if looks_like_direct_media_url(trimmed)
-            && let Ok(direct) = probe_direct_http(trimmed, options).await
+            && let Ok(mut direct) = probe_direct_http(trimmed, options).await
         {
+            enrich_with_ffprobe(&mut direct, trimmed, ytdlp_path, options).await;
+            if direct.thumbnail.is_none() {
+                direct.thumbnail =
+                    extract_first_frame_thumbnail(trimmed, direct.duration, ytdlp_path, options)
+                        .await;
+            }
             return Ok(direct);
         }
 
@@ -58,7 +76,13 @@ pub async fn probe_media(
     }
 
     if looks_like_direct_media_url(trimmed) {
-        return probe_direct_http(trimmed, options).await;
+        let mut direct = probe_direct_http(trimmed, options).await?;
+        enrich_with_ffprobe(&mut direct, trimmed, ytdlp_path, options).await;
+        if direct.thumbnail.is_none() {
+            direct.thumbnail =
+                extract_first_frame_thumbnail(trimmed, direct.duration, ytdlp_path, options).await;
+        }
+        return Ok(direct);
     }
 
     anyhow::bail!(
@@ -210,4 +234,234 @@ pub fn sanitize_windows_filename(name: &str) -> String {
             }
         })
         .collect()
+}
+
+fn find_ffmpeg_tool(
+    ytdlp_path: Option<&Path>,
+    exe_name: &str,
+    fallback_name: &str,
+) -> std::path::PathBuf {
+    if let Some(p) = ytdlp_path {
+        let sibling = p.with_file_name(exe_name);
+        if sibling.exists() {
+            return sibling;
+        }
+    }
+    let managed = managed_bin_dir().join(exe_name);
+    if managed.exists() {
+        return managed;
+    }
+    std::path::PathBuf::from(fallback_name)
+}
+
+async fn extract_first_frame_thumbnail(
+    url: &str,
+    duration: Option<f64>,
+    ytdlp_path: Option<&Path>,
+    options: &DownloadOptions,
+) -> Option<String> {
+    use std::hash::{Hash, Hasher};
+
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    url.hash(&mut hasher);
+    let thumb_dir = std::env::temp_dir().join("winy_thumbs");
+    std::fs::create_dir_all(&thumb_dir).ok()?;
+    let out_path = thumb_dir.join(format!("v3_{:016x}.jpg", hasher.finish()));
+
+    if !out_path.exists() || std::fs::metadata(&out_path).ok().is_none_or(|m| m.len() == 0) {
+        let ffmpeg = find_ffmpeg_tool(ytdlp_path, "ffmpeg.exe", "ffmpeg");
+        let seek_sec = duration
+            .map(|d| if d < 2.5 { (d * 0.3).max(0.0) } else { 2.0 })
+            .unwrap_or(2.0);
+        let seek_arg = format!("{seek_sec:.2}");
+
+        let mut cmd = Command::new(ffmpeg);
+        configure_subprocess(&mut cmd);
+        cmd.args(["-y", "-v", "error"]);
+        if !options.proxy.trim().is_empty() {
+            cmd.args(["-http_proxy", options.proxy.trim()]);
+        }
+        cmd.args([
+            "-ss",
+            &seek_arg,
+            "-i",
+            url,
+            "-frames:v",
+            "1",
+            "-vf",
+            "scale=480:-1",
+            "-q:v",
+            "2",
+        ])
+        .arg(&out_path)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+
+        let Ok(Ok(status)) =
+            tokio::time::timeout(std::time::Duration::from_secs(10), cmd.status()).await
+        else {
+            return None;
+        };
+        if !status.success() {
+            return None;
+        }
+    }
+
+    if std::fs::metadata(&out_path).ok().is_some_and(|m| m.len() > 0) {
+        Some(format!(
+            "file:///{}",
+            out_path.to_string_lossy().replace('\\', "/")
+        ))
+    } else {
+        None
+    }
+}
+
+fn parse_ffprobe_fps(rate: &str) -> Option<f64> {
+    if let Some((num, den)) = rate.split_once('/') {
+        let n: f64 = num.parse().ok()?;
+        let d: f64 = den.parse().ok()?;
+        if d > 0.0 && n > 0.0 {
+            return Some((n / d * 100.0).round() / 100.0);
+        }
+    }
+    rate.parse::<f64>().ok().filter(|v| *v > 0.0)
+}
+
+async fn enrich_with_ffprobe(
+    info: &mut VideoInfo,
+    url: &str,
+    ytdlp_path: Option<&Path>,
+    options: &DownloadOptions,
+) {
+    let ffprobe = find_ffmpeg_tool(ytdlp_path, "ffprobe.exe", "ffprobe");
+
+    let mut cmd = Command::new(ffprobe);
+    configure_subprocess(&mut cmd);
+    cmd.args([
+        "-v",
+        "quiet",
+        "-print_format",
+        "json",
+        "-show_format",
+        "-show_streams",
+    ]);
+    if !options.proxy.trim().is_empty() {
+        cmd.args(["-http_proxy", options.proxy.trim()]);
+    }
+    cmd.arg(url)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+
+    let Ok(Ok(output)) =
+        tokio::time::timeout(std::time::Duration::from_secs(10), cmd.output()).await
+    else {
+        return;
+    };
+    if !output.status.success() || output.stdout.is_empty() {
+        return;
+    }
+    let Ok(val) = serde_json::from_slice::<serde_json::Value>(&output.stdout) else {
+        return;
+    };
+
+    let fmt_obj = val.get("format");
+    if info.duration.is_none()
+        && let Some(dur) = fmt_obj
+            .and_then(|f| f.get("duration"))
+            .and_then(|v| v.as_str())
+            .and_then(|s| s.parse::<f64>().ok())
+    {
+        info.duration = Some(dur);
+    }
+
+    let size_bytes = fmt_obj
+        .and_then(|f| f.get("size"))
+        .and_then(|v| v.as_str())
+        .and_then(|s| s.parse::<u64>().ok());
+    let total_kbps = fmt_obj
+        .and_then(|f| f.get("bit_rate"))
+        .and_then(|v| v.as_str())
+        .and_then(|s| s.parse::<f64>().ok())
+        .map(|b| b / 1000.0);
+
+    let mut width = None;
+    let mut height = None;
+    let mut fps = None;
+    let mut vcodec = None;
+    let mut acodec = None;
+    let mut vbr = None;
+    let mut abr = None;
+
+    if let Some(streams) = val.get("streams").and_then(|s| s.as_array()) {
+        for st in streams {
+            match st.get("codec_type").and_then(|v| v.as_str()) {
+                Some("video") if vcodec.is_none() => {
+                    vcodec = st
+                        .get("codec_name")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string());
+                    width = st.get("width").and_then(|v| v.as_u64()).map(|n| n as u32);
+                    height = st.get("height").and_then(|v| v.as_u64()).map(|n| n as u32);
+                    fps = st
+                        .get("avg_frame_rate")
+                        .or_else(|| st.get("r_frame_rate"))
+                        .and_then(|v| v.as_str())
+                        .and_then(parse_ffprobe_fps);
+                    vbr = st
+                        .get("bit_rate")
+                        .and_then(|v| v.as_str())
+                        .and_then(|s| s.parse::<f64>().ok())
+                        .map(|b| b / 1000.0);
+                }
+                Some("audio") if acodec.is_none() => {
+                    acodec = st
+                        .get("codec_name")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string());
+                    abr = st
+                        .get("bit_rate")
+                        .and_then(|v| v.as_str())
+                        .and_then(|s| s.parse::<f64>().ok())
+                        .map(|b| b / 1000.0);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    if let Some(fmt) = info.formats.first_mut() {
+        if fmt.width.is_none() {
+            fmt.width = width;
+        }
+        if fmt.height.is_none() {
+            fmt.height = height;
+        }
+        if fmt.resolution.is_none()
+            && let (Some(w), Some(h)) = (fmt.width, fmt.height)
+        {
+            fmt.resolution = Some(format!("{w}x{h}"));
+        }
+        if fmt.fps.is_none() {
+            fmt.fps = fps;
+        }
+        if fmt.vcodec.is_none() {
+            fmt.vcodec = vcodec;
+        }
+        if fmt.acodec.is_none() {
+            fmt.acodec = acodec;
+        }
+        if fmt.vbr.is_none() {
+            fmt.vbr = vbr;
+        }
+        if fmt.abr.is_none() {
+            fmt.abr = abr;
+        }
+        if fmt.tbr.is_none() {
+            fmt.tbr = total_kbps;
+        }
+        if fmt.filesize.is_none() && fmt.filesize_approx.is_none() {
+            fmt.filesize = size_bytes;
+        }
+    }
 }

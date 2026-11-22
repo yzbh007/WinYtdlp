@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use uuid::Uuid;
 
 use crate::models::{
-    DownloadTask, EngineKind, TaskStatus, format_bytes, format_eta, format_speed,
+    DownloadTask, EngineKind, TaskStatus, format_bytes, format_duration, format_eta, format_speed,
 };
 use crate::ui::theme::{
     Palette, badge, card_frame, custom_progress_bar, danger_button, elevated_card_frame,
@@ -138,9 +138,9 @@ pub fn render_queue_tab(
     for task in tasks.iter_mut() {
         card_frame(palette).show(ui, |ui| {
             // Header row
-            ui.horizontal_top(|ui| {
+            ui.horizontal(|ui| {
                 if let Some(thumb) = &task.thumbnail {
-                    let thumb_sz = egui::Vec2::new(88.0, 50.0);
+                    let thumb_sz = egui::Vec2::new(128.0, 72.0);
                     egui::Frame::NONE
                         .fill(palette.bg_card_elevated)
                         .stroke(Stroke::new(1.0, palette.border))
@@ -258,7 +258,21 @@ pub fn render_queue_tab(
                     );
                 }
 
-                if let Some(eta) = task.progress.eta_seconds {
+                if matches!(task.status, TaskStatus::Completed) {
+                    if let Some(done_at) = task.completed_at {
+                        let elapsed = (done_at - task.created_at).num_seconds().max(0) as f64;
+                        let local_done =
+                            done_at.with_timezone(&chrono::Local).format("%H:%M:%S");
+                        ui.label(
+                            RichText::new(format!(
+                                "• 完成于 {local_done} (耗时 {})",
+                                format_duration(elapsed)
+                            ))
+                            .size(12.0)
+                            .color(palette.text_secondary),
+                        );
+                    }
+                } else if let Some(eta) = task.progress.eta_seconds {
                     ui.label(
                         RichText::new(format!("• 剩余: {}", format_eta(eta)))
                             .size(12.0)

@@ -283,9 +283,15 @@ impl VideoInfo {
             .unwrap_or(false)
             || entries_raw.is_some();
 
+        let has_list = has_list_param(fallback_url);
+        let is_rd = is_rd_playlist_url(fallback_url);
+        let current_vid = extract_url_query_param(fallback_url, "v");
+        let mut seen_ids = std::collections::HashSet::new();
+        let mut matched_current = false;
+
         let mut entries = Vec::new();
         if let Some(arr) = entries_raw {
-            for (idx, item) in arr.iter().enumerate() {
+            for item in arr {
                 if item.is_null() {
                     continue;
                 }
@@ -294,37 +300,55 @@ impl VideoInfo {
                     .and_then(|v| v.as_str())
                     .unwrap_or("")
                     .to_string();
+                if is_rd && !entry_id.is_empty() && !seen_ids.insert(entry_id.clone()) {
+                    continue;
+                }
                 let entry_title = item
                     .get("title")
                     .and_then(|v| v.as_str())
                     .unwrap_or("未命名条目")
                     .to_string();
-                let entry_url = item
+                let raw_entry_url = item
                     .get("webpage_url")
                     .or_else(|| item.get("url"))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or(fallback_url)
-                    .to_string();
+                    .and_then(|v| v.as_str());
+                let entry_url = raw_entry_url.unwrap_or(fallback_url).to_string();
                 let entry_duration = item.get("duration").and_then(|v| v.as_f64());
                 let entry_uploader = item
                     .get("uploader")
                     .or_else(|| item.get("channel"))
                     .and_then(|v| v.as_str())
                     .map(|s| s.to_string());
-                let entry_thumb = item
-                    .get("thumbnail")
-                    .and_then(|v| v.as_str())
-                    .map(|s| s.to_string());
+                let entry_thumb = extract_thumbnail(item);
+
+                let selected = if has_list {
+                    match current_vid {
+                        Some(vid) if !vid.is_empty() => {
+                            let is_match = entry_id == vid
+                                || (entry_id.is_empty()
+                                    && raw_entry_url.is_some_and(|u| u.contains(vid)));
+                            if is_match && !matched_current {
+                                matched_current = true;
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                        _ => true,
+                    }
+                } else {
+                    true
+                };
 
                 entries.push(PlaylistEntry {
-                    index: idx + 1,
+                    index: entries.len() + 1,
                     id: entry_id,
                     title: entry_title,
                     url: entry_url,
                     duration: entry_duration,
                     uploader: entry_uploader,
                     thumbnail: entry_thumb,
-                    selected: true,
+                    selected,
                 });
             }
         }
@@ -345,6 +369,24 @@ impl VideoInfo {
                     .and_then(|v| v.as_str())
                     .unwrap_or("unknown")
                     .to_string();
+                let vcodec = item
+                    .get("vcodec")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string());
+                let acodec = item
+                    .get("acodec")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string());
+                let format_note = item
+                    .get("format_note")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string());
+                if ext == "mhtml"
+                    || format_note.as_deref() == Some("storyboard")
+                    || (vcodec.as_deref() == Some("none") && acodec.as_deref() == Some("none"))
+                {
+                    continue;
+                }
                 formats.push(FormatInfo {
                     format_id,
                     ext,
@@ -358,14 +400,8 @@ impl VideoInfo {
                         .and_then(|v| v.as_u64())
                         .map(|n| n as u32),
                     fps: item.get("fps").and_then(|v| v.as_f64()),
-                    vcodec: item
-                        .get("vcodec")
-                        .and_then(|v| v.as_str())
-                        .map(|s| s.to_string()),
-                    acodec: item
-                        .get("acodec")
-                        .and_then(|v| v.as_str())
-                        .map(|s| s.to_string()),
+                    vcodec,
+                    acodec,
                     abr: item.get("abr").and_then(|v| v.as_f64()),
                     vbr: item.get("vbr").and_then(|v| v.as_f64()),
                     tbr: item.get("tbr").and_then(|v| v.as_f64()),
@@ -375,10 +411,7 @@ impl VideoInfo {
                         .get("dynamic_range")
                         .and_then(|v| v.as_str())
                         .map(|s| s.to_string()),
-                    format_note: item
-                        .get("format_note")
-                        .and_then(|v| v.as_str())
-                        .map(|s| s.to_string()),
+                    format_note,
                     language: item
                         .get("language")
                         .and_then(|v| v.as_str())
@@ -427,6 +460,26 @@ impl VideoInfo {
             .map(|n| n as usize)
             .or_else(|| (!entries.is_empty()).then_some(entries.len()));
 
+        let extractor_key = str_field("extractor_key");
+        let thumbnail = extract_thumbnail(value)
+            .or_else(|| entries.iter().find_map(|e| e.thumbnail.clone()))
+            .or_else(|| {
+                let is_yt = extractor_key
+                    .as_deref()
+                    .is_some_and(|k| k.to_ascii_lowercase().contains("youtube"));
+                if is_yt {
+                    let vid = current_vid.filter(|v| !v.is_empty()).or_else(|| {
+                        entries
+                            .first()
+                            .map(|e| e.id.as_str())
+                            .filter(|id| !id.is_empty())
+                    });
+                    vid.map(|id| format!("https://i.ytimg.com/vi/{id}/hqdefault.jpg"))
+                } else {
+                    None
+                }
+            });
+
         Ok(Self {
             id: str_field("id").unwrap_or_else(|| "unknown".to_string()),
             title,
@@ -439,8 +492,8 @@ impl VideoInfo {
             upload_date: str_field("upload_date"),
             webpage_url,
             extractor: str_field("extractor"),
-            extractor_key: str_field("extractor_key"),
-            thumbnail: str_field("thumbnail"),
+            extractor_key,
+            thumbnail,
             description: str_field("description"),
             is_live: obj.get("is_live").and_then(|v| v.as_bool()).unwrap_or(false),
             formats,
@@ -455,13 +508,13 @@ impl VideoInfo {
     }
 
     pub fn formatted_duration(&self) -> String {
+        if let Some(sec) = self.duration {
+            return format_duration(sec);
+        }
         if let Some(s) = &self.duration_string {
             return s.clone();
         }
-        match self.duration {
-            Some(sec) => format_duration(sec),
-            None => "--:--".to_string(),
-        }
+        "--:--".to_string()
     }
 
     pub fn best_resolution_label(&self) -> String {
@@ -483,6 +536,74 @@ impl VideoInfo {
         }
         langs
     }
+}
+
+pub fn extract_url_query_param<'a>(url: &'a str, key: &str) -> Option<&'a str> {
+    let (_, after_q) = url.split_once('?')?;
+    let query = after_q.split('#').next().unwrap_or(after_q);
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=')
+            && k == key
+            && !v.is_empty()
+        {
+            return Some(v);
+        }
+    }
+    None
+}
+
+pub fn has_list_param(url: &str) -> bool {
+    extract_url_query_param(url, "list").is_some()
+}
+
+pub fn is_rd_playlist_url(url: &str) -> bool {
+    extract_url_query_param(url, "list").is_some_and(|id| id.starts_with("RD"))
+}
+
+pub fn strip_playlist_params(url: &str) -> String {
+    let Some((base, after_q)) = url.split_once('?') else {
+        return url.to_string();
+    };
+    let (query, frag) = match after_q.split_once('#') {
+        Some((q, f)) => (q, Some(f)),
+        None => (after_q, None),
+    };
+    let kept: Vec<&str> = query
+        .split('&')
+        .filter(|pair| {
+            let key = pair.split_once('=').map(|(k, _)| k).unwrap_or(pair);
+            !pair.is_empty() && !matches!(key, "list" | "start_radio" | "index")
+        })
+        .collect();
+    let mut out = base.to_string();
+    if !kept.is_empty() {
+        out.push('?');
+        out.push_str(&kept.join("&"));
+    }
+    if let Some(f) = frag {
+        out.push('#');
+        out.push_str(f);
+    }
+    out
+}
+
+fn extract_thumbnail(val: &Value) -> Option<String> {
+    if let Some(s) = val
+        .get("thumbnail")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+    {
+        return Some(s.to_string());
+    }
+    let arr = val.get("thumbnails").and_then(|v| v.as_array())?;
+    arr.iter()
+        .filter_map(|item| {
+            let url = item.get("url").and_then(|v| v.as_str()).filter(|s| !s.is_empty())?;
+            let width = item.get("width").and_then(|v| v.as_u64()).unwrap_or(0);
+            Some((width, url))
+        })
+        .max_by_key(|(w, _)| *w)
+        .map(|(_, url)| url.to_string())
 }
 
 fn parse_subtitles_map(val: Option<&Value>) -> BTreeMap<String, Vec<SubtitleTrack>> {
@@ -640,6 +761,92 @@ pub fn format_duration(seconds: f64) -> String {
 
 pub fn format_eta(seconds: u64) -> String {
     format_duration(seconds as f64)
+}
+
+pub fn format_view_count(views: u64) -> String {
+    if views >= 100_000_000 {
+        format!("{:.2}亿", views as f64 / 100_000_000.0)
+    } else if views >= 10_000 {
+        format!("{:.1}万", views as f64 / 10_000.0)
+    } else {
+        let s = views.to_string();
+        let mut out = String::with_capacity(s.len() + s.len() / 3);
+        for (i, ch) in s.chars().rev().enumerate() {
+            if i > 0 && i % 3 == 0 {
+                out.push(',');
+            }
+            out.push(ch);
+        }
+        out.chars().rev().collect()
+    }
+}
+
+pub fn format_subtitle_summary(langs: &[String]) -> String {
+    if langs.is_empty() {
+        return String::new();
+    }
+    let pick_best = |prefix: &str| -> Option<&str> {
+        langs
+            .iter()
+            .filter(|l| {
+                let low = l.to_ascii_lowercase();
+                low == prefix
+                    || low.starts_with(&format!("{prefix}-"))
+                    || low.starts_with(&format!("{prefix}_"))
+            })
+            .min_by_key(|l| {
+                let low = l.to_ascii_lowercase();
+                let exact_rank = if low == prefix {
+                    0
+                } else if prefix == "zh" && low == "zh-hans" {
+                    1
+                } else if prefix == "zh" && low == "zh-cn" {
+                    2
+                } else if low.contains("orig") {
+                    4
+                } else {
+                    3
+                };
+                (exact_rank, l.len(), low)
+            })
+            .map(|s| s.as_str())
+    };
+
+    let mut picked: Vec<&str> = Vec::with_capacity(3);
+    for prefix in ["zh", "en", "ja"] {
+        if let Some(best) = pick_best(prefix) {
+            picked.push(best);
+        }
+    }
+    if picked.len() < 3 {
+        for l in langs {
+            if !picked.contains(&l.as_str()) {
+                picked.push(l.as_str());
+                if picked.len() == 3 {
+                    break;
+                }
+            }
+        }
+    }
+    let preview = picked.join(", ");
+    format!("{preview} (共 {} 种)", langs.len())
+}
+
+pub fn format_timestamp_local(raw: &str) -> String {
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(raw) {
+        return dt
+            .with_timezone(&chrono::Local)
+            .format("%Y-%m-%d %H:%M:%S")
+            .to_string();
+    }
+    if let Ok(ndt) = chrono::NaiveDateTime::parse_from_str(raw, "%Y-%m-%d %H:%M:%S") {
+        let utc_dt = chrono::DateTime::<chrono::Utc>::from_naive_utc_and_offset(ndt, chrono::Utc);
+        return utc_dt
+            .with_timezone(&chrono::Local)
+            .format("%Y-%m-%d %H:%M:%S")
+            .to_string();
+    }
+    raw.to_string()
 }
 
 /// Detect Windows file-lock / access-denied errors when renaming `.temp.<ext>` -> `<target>`.

@@ -2,7 +2,7 @@ use egui::RichText;
 use std::path::PathBuf;
 
 use crate::config::AppConfig;
-use crate::models::{BinaryStatus, HistoryRecord, format_bytes};
+use crate::models::{BinaryStatus, HistoryRecord, format_bytes, format_timestamp_local};
 use crate::ui::theme::{
     Palette, badge, card_frame, custom_progress_bar, danger_button, elevated_card_frame,
     primary_button, secondary_button,
@@ -341,7 +341,7 @@ pub fn render_toolbox_tab(
     card_frame(palette).show(ui, |ui| {
         ui.horizontal(|ui| {
             ui.label(
-                RichText::new(format!("历史下载归档 (SQLite, 共 {} 条)", history.len()))
+                RichText::new(format!("历史下载归档 (共 {} 条)", history.len()))
                     .size(16.0)
                     .strong()
                     .color(palette.text_primary),
@@ -470,7 +470,7 @@ pub fn render_toolbox_tab(
                             );
                         }
                         ui.label(
-                            RichText::new(format!("• {}", rec.created_at))
+                            RichText::new(format!("• {}", format_timestamp_local(&rec.created_at)))
                                 .size(11.5)
                                 .color(palette.text_muted),
                         );

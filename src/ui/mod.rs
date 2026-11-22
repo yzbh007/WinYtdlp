@@ -41,6 +41,7 @@ pub struct WinYtdlpApp {
     config: AppConfig,
     saved_config: AppConfig,
     binaries: BinaryStatus,
+    binaries_checked: bool,
     engine: EngineHandle,
     event_rx: mpsc::UnboundedReceiver<EngineEvent>,
 
@@ -96,6 +97,7 @@ impl WinYtdlpApp {
             config,
             saved_config,
             binaries: BinaryStatus::default(),
+            binaries_checked: false,
             engine,
             event_rx,
             probe_state: ProbeTabState::default(),
@@ -164,6 +166,7 @@ impl WinYtdlpApp {
             match ev {
                 EngineEvent::BinariesDetected(status) => {
                     self.binaries = status;
+                    self.binaries_checked = true;
                 }
                 EngineEvent::YtdlpInstallProgress { downloaded, total } => {
                     self.toolbox_state.installing_ytdlp = true;
@@ -316,10 +319,8 @@ impl WinYtdlpApp {
                                 file_size,
                                 status: "失败".to_string(),
                                 engine_kind: task.engine_kind.label().to_string(),
-                                created_at: task.created_at.format("%Y-%m-%d %H:%M:%S").to_string(),
-                                completed_at: Some(
-                                    Utc::now().format("%Y-%m-%d %H:%M:%S").to_string(),
-                                ),
+                                created_at: task.created_at.to_rfc3339(),
+                                completed_at: Some(Utc::now().to_rfc3339()),
                             });
                         }
                     } else {
@@ -345,8 +346,8 @@ impl WinYtdlpApp {
                             file_size,
                             status: "已完成".to_string(),
                             engine_kind: task.engine_kind.label().to_string(),
-                            created_at: task.created_at.format("%Y-%m-%d %H:%M:%S").to_string(),
-                            completed_at: Some(Utc::now().format("%Y-%m-%d %H:%M:%S").to_string()),
+                            created_at: task.created_at.to_rfc3339(),
+                            completed_at: Some(Utc::now().to_rfc3339()),
                         });
                     }
                 }
@@ -534,11 +535,8 @@ impl WinYtdlpApp {
                 for (target, label, count_badge) in nav_items {
                     let selected = self.tab == target;
                     let item_id = ui.id().with(("nav_item", format!("{target:?}")));
-                    let hovered = !selected
-                        && ui
-                            .ctx()
-                            .read_response(item_id)
-                            .is_some_and(|r| r.hovered());
+                    let hovered =
+                        !selected && ui.ctx().read_response(item_id).is_some_and(|r| r.hovered());
                     let fill = if selected {
                         palette.accent_soft
                     } else if hovered {
@@ -677,7 +675,8 @@ impl WinYtdlpApp {
                         .auto_shrink([false, false])
                         .show(ui, |ui| match self.tab {
                             AppTab::Probe => {
-                                let ytdlp_ready = self.binaries.ytdlp_path.is_some();
+                                let ytdlp_ready =
+                                    !self.binaries_checked || self.binaries.ytdlp_path.is_some();
                                 let actions = render_probe_tab(
                                     ui,
                                     palette,
@@ -953,8 +952,8 @@ impl WinYtdlpApp {
                         file_size: Some(file_size),
                         status: "已完成".to_string(),
                         engine_kind: task.engine_kind.label().to_string(),
-                        created_at: task.created_at.format("%Y-%m-%d %H:%M:%S").to_string(),
-                        completed_at: Some(Utc::now().format("%Y-%m-%d %H:%M:%S").to_string()),
+                        created_at: task.created_at.to_rfc3339(),
+                        completed_at: Some(Utc::now().to_rfc3339()),
                     });
                 }
                 if let Some(rec) = rec_opt {

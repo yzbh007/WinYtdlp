@@ -241,7 +241,13 @@ pub struct DownloadOptions {
     pub retries: String,
     pub playlist_mode: PlaylistMode,
     pub playlist_items: String,
+    #[serde(default = "default_playlist_end")]
+    pub playlist_end: String,
     pub extra_args: String,
+}
+
+fn default_playlist_end() -> String {
+    "25".to_string()
 }
 
 impl Default for DownloadOptions {
@@ -290,6 +296,7 @@ impl Default for DownloadOptions {
             retries: "10".to_string(),
             playlist_mode: PlaylistMode::Auto,
             playlist_items: String::new(),
+            playlist_end: default_playlist_end(),
             extra_args: String::new(),
         }
     }

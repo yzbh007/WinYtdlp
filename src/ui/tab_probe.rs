@@ -2,7 +2,11 @@ use egui::{Color32, CornerRadius, RichText, Stroke, Vec2};
 use egui_extras::{Column, TableBuilder};
 
 use crate::config::{DownloadOptions, QualityPreset};
-use crate::models::{EngineKind, VideoInfo, format_bytes, format_duration};
+use crate::models::{
+    EngineKind, VideoInfo, extract_url_query_param, format_bytes, format_duration,
+    format_subtitle_summary, format_view_count, has_list_param, is_rd_playlist_url,
+    strip_playlist_params,
+};
 use crate::ui::theme::{
     Palette, badge, card_frame, elevated_card_frame, primary_button, primary_button_enabled,
     secondary_button, secondary_button_enabled,
@@ -392,7 +396,15 @@ pub fn render_probe_tab(
     }
 
     if let Some(info) = &mut state.probed_info {
-        render_probed_info(ui, palette, info, &mut state.stream_filter, options, &mut actions);
+        render_probed_info(
+            ui,
+            palette,
+            info,
+            &mut state.url_input,
+            &mut state.stream_filter,
+            options,
+            &mut actions,
+        );
     } else if state.probe_error.is_none() {
         elevated_card_frame(palette).show(ui, |ui| {
             ui.vertical_centered(|ui| {
@@ -420,15 +432,16 @@ fn render_probed_info(
     ui: &mut egui::Ui,
     palette: Palette,
     info: &mut VideoInfo,
+    url_input: &mut String,
     stream_filter: &mut StreamFilter,
     options: &mut DownloadOptions,
     actions: &mut Vec<ProbeAction>,
 ) {
     // Metadata card
     card_frame(palette).show(ui, |ui| {
-        ui.horizontal_top(|ui| {
+        ui.horizontal(|ui| {
             // Thumbnail block
-            let thumb_size = Vec2::new(240.0, 135.0);
+            let thumb_size = Vec2::new(260.0, 146.0);
             egui::Frame::NONE
                 .fill(palette.bg_card_elevated)
                 .stroke(Stroke::new(1.0, palette.border))
@@ -495,12 +508,27 @@ fn render_probed_info(
                             palette.bg_card_elevated,
                         );
                     } else {
+                        let is_rd = is_rd_playlist_url(url_input)
+                            || is_rd_playlist_url(&info.webpage_url);
+                        let list_label = if is_rd {
+                            format!("自动推荐播放列表 (共 {} 项)", info.entries.len())
+                        } else {
+                            format!("播放列表 (共 {} 项)", info.entries.len())
+                        };
                         badge(
                             ui,
-                            &format!("播放列表 ({} 项)", info.entries.len()),
+                            &list_label,
                             palette.warning,
                             palette.warning.gamma_multiply(0.16),
                         );
+                        if has_list_param(url_input)
+                            && extract_url_query_param(url_input, "v").is_some()
+                            && secondary_button(ui, palette, "仅解析当前视频").clicked()
+                        {
+                            let single_url = strip_playlist_params(url_input);
+                            *url_input = single_url.clone();
+                            actions.push(ProbeAction::StartProbe(single_url));
+                        }
                     }
                     if info.is_live {
                         badge(
@@ -524,21 +552,16 @@ fn render_probed_info(
                     }
                     if let Some(views) = info.view_count {
                         ui.label(
-                            RichText::new(format!("• 播放量: {views}"))
+                            RichText::new(format!("• 播放量: {}", format_view_count(views)))
                                 .size(12.5)
                                 .color(palette.text_muted),
                         );
                     }
                     let sub_langs = info.subtitle_languages();
                     if !sub_langs.is_empty() {
-                        let preview: String = sub_langs
-                            .iter()
-                            .take(5)
-                            .cloned()
-                            .collect::<Vec<_>>()
-                            .join(", ");
+                        let summary = format_subtitle_summary(&sub_langs);
                         ui.label(
-                            RichText::new(format!("• 可用字幕: {preview}"))
+                            RichText::new(format!("• 可用字幕: {summary}"))
                                 .size(12.5)
                                 .color(palette.text_muted),
                         );
@@ -549,17 +572,23 @@ fn render_probed_info(
 
                 ui.horizontal_wrapped(|ui| {
                     if !info.is_playlist {
+                        let mut effective_opts = options.clone();
+                        if info.id == info.title
+                            && effective_opts.output_template.trim() == "%(title)s [%(id)s].%(ext)s"
+                        {
+                            effective_opts.output_template = "%(title)s.%(ext)s".to_string();
+                        }
                         if primary_button(ui, palette, "按当前方案立即下载").clicked() {
                             actions.push(ProbeAction::EnqueueSingle {
                                 url: info.webpage_url.clone(),
                                 title: info.title.clone(),
                                 extractor: info.extractor_key.clone().or(info.extractor.clone()),
                                 thumbnail: info.thumbnail.clone(),
-                                options: Box::new(options.clone()),
+                                options: Box::new(effective_opts.clone()),
                             });
                         }
                         if secondary_button(ui, palette, "仅提取 MP3 加入队列").clicked() {
-                            let mut audio_opts = options.clone();
+                            let mut audio_opts = effective_opts;
                             audio_opts.apply_preset(QualityPreset::AudioMp3);
                             actions.push(ProbeAction::EnqueueSingle {
                                 url: info.webpage_url.clone(),
@@ -598,7 +627,7 @@ fn render_probed_info(
         card_frame(palette).show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.label(
-                    RichText::new("播放列表 / 多P 勾选")
+                    RichText::new(format!("播放列表 (共 {} 项)", info.entries.len()))
                         .size(15.0)
                         .strong()
                         .color(palette.text_primary),
@@ -623,23 +652,30 @@ fn render_probed_info(
             });
             ui.add_space(6.0);
 
+            let list_h = (ui.available_height() - 18.0).max(260.0);
+            let row_h = 26.0;
             egui::ScrollArea::vertical()
-                .max_height(260.0)
+                .max_height(list_h)
+                .auto_shrink([false, true])
                 .id_salt("playlist_scroll")
-                .show(ui, |ui| {
-                    for entry in &mut info.entries {
-                        ui.horizontal(|ui| {
-                            ui.checkbox(&mut entry.selected, "");
+                .show_rows(ui, row_h, info.entries.len(), |ui, row_range| {
+                    for entry in &mut info.entries[row_range] {
+                        let row_resp = ui.horizontal(|ui| {
+                            ui.set_height(row_h);
+                            let cb_resp = ui.checkbox(&mut entry.selected, "");
                             badge(
                                 ui,
                                 &format!("#{:02}", entry.index),
                                 palette.accent,
                                 palette.accent_soft,
                             );
-                            ui.label(
-                                RichText::new(&entry.title)
-                                    .size(13.0)
-                                    .color(palette.text_primary),
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(&entry.title)
+                                        .size(13.0)
+                                        .color(palette.text_primary),
+                                )
+                                .selectable(false),
                             );
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
@@ -653,11 +689,32 @@ fn render_probed_info(
                                     }
                                 },
                             );
+                            cb_resp.rect
                         });
+                        let cb_rect = row_resp.inner;
+                        let row_rect = row_resp.response.rect;
+                        if row_rect.right() > cb_rect.right() {
+                            let rest_rect = egui::Rect::from_min_max(
+                                egui::pos2(cb_rect.right(), row_rect.top()),
+                                row_rect.right_bottom(),
+                            );
+                            let click_resp = ui
+                                .interact(
+                                    rest_rect,
+                                    ui.id().with(("pl_row", entry.index)),
+                                    egui::Sense::click(),
+                                )
+                                .on_hover_cursor(egui::CursorIcon::PointingHand);
+                            if click_resp.clicked() {
+                                entry.selected = !entry.selected;
+                            }
+                        }
                     }
                 });
         });
-        ui.add_space(10.0);
+        if !info.formats.is_empty() {
+            ui.add_space(10.0);
+        }
     }
 
     // Stream format selector table
@@ -715,6 +772,7 @@ fn render_probed_info(
                 })
                 .collect();
 
+            let table_h = (ui.available_height() - 42.0).max(260.0);
             egui::ScrollArea::horizontal()
                 .id_salt("streams_hscroll")
                 .show(ui, |ui| {
@@ -722,8 +780,8 @@ fn render_probed_info(
                         .striped(true)
                         .resizable(true)
                         .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
-                        .min_scrolled_height(220.0)
-                        .max_scroll_height(300.0)
+                        .min_scrolled_height(table_h)
+                        .max_scroll_height(table_h)
                         .column(Column::initial(92.0).at_least(86.0))
                         .column(Column::initial(72.0).at_least(56.0))
                         .column(Column::initial(92.0).at_least(80.0))
@@ -766,7 +824,7 @@ fn render_probed_info(
                                 body.row(28.0, |mut row| {
                                     row.col(|ui| {
                                         let label = if fmt.is_combined() {
-                                            if is_sel_v { "✓ 已选组合" } else { "选此流" }
+                                            if is_sel_v { "✓ 已选组合" } else { "选择" }
                                         } else if fmt.is_video_only() {
                                             if is_sel_v { "✓ 视频流" } else { "设为视频" }
                                         } else if fmt.is_audio_only() {
