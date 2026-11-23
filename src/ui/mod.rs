@@ -468,9 +468,19 @@ impl WinYtdlpApp {
     }
 }
 
+impl Drop for WinYtdlpApp {
+    fn drop(&mut self) {
+        self.engine.cancel_all_tasks();
+    }
+}
+
 impl eframe::App for WinYtdlpApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.render_inside(ui);
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.engine.cancel_all_tasks();
     }
 }
 
@@ -677,7 +687,8 @@ impl WinYtdlpApp {
                         is_dirty,
                     );
                     self.handle_settings_actions(actions);
-                    self.engine.set_clipboard_monitor(self.config.clipboard_monitor);
+                    self.engine
+                        .set_clipboard_monitor(self.config.clipboard_monitor);
                 } else {
                     egui::ScrollArea::vertical()
                         .auto_shrink([false, false])
@@ -768,7 +779,8 @@ impl WinYtdlpApp {
                     options,
                 } => {
                     if title == url {
-                        if self.binaries.ytdlp_path.is_none() && !looks_like_direct_media_url(&url) {
+                        if self.binaries.ytdlp_path.is_none() && !looks_like_direct_media_url(&url)
+                        {
                             self.show_toast("未检测到 yt-dlp.exe，请前往「内核与历史」一键安装");
                             self.tab = AppTab::Toolbox;
                         } else {
@@ -803,10 +815,8 @@ impl WinYtdlpApp {
             match act {
                 QueueAction::Pause(id) => {
                     self.engine.pause_task(id);
-                    if let Some(t) = self.tasks.iter_mut().find(|t| t.id == id)
-                        && matches!(t.status, TaskStatus::Queued)
-                    {
-                        t.status = TaskStatus::Paused;
+                    if let Some(t) = self.tasks.iter_mut().find(|t| t.id == id) {
+                        t.progress.stage_label = "正在暂停并清理进程...".to_string();
                     }
                 }
                 QueueAction::ResumeOrRetry(id) => {
@@ -828,14 +838,21 @@ impl WinYtdlpApp {
                 }
                 QueueAction::Cancel(id) => {
                     self.engine.cancel_task(id);
-                    if let Some(t) = self.tasks.iter_mut().find(|t| t.id == id)
-                        && matches!(t.status, TaskStatus::Queued)
-                    {
-                        t.status = TaskStatus::Cancelled;
+                    if let Some(t) = self.tasks.iter_mut().find(|t| t.id == id) {
+                        t.progress.stage_label = "正在取消并清理进程...".to_string();
                     }
                 }
                 QueueAction::Remove(id) => {
-                    self.engine.cancel_task(id);
+                    if let Some(save_dir) = self
+                        .tasks
+                        .iter()
+                        .find(|t| t.id == id)
+                        .map(|t| t.options.save_dir.clone())
+                    {
+                        self.engine.remove_task_and_cleanup(id, save_dir);
+                    } else {
+                        self.engine.cancel_task(id);
+                    }
                     self.tasks.retain(|t| t.id != id);
                 }
                 QueueAction::SaveTempAutoRename(id) => {
@@ -853,10 +870,8 @@ impl WinYtdlpApp {
                         .collect();
                     for id in ids {
                         self.engine.pause_task(id);
-                        if let Some(t) = self.tasks.iter_mut().find(|t| t.id == id)
-                            && matches!(t.status, TaskStatus::Queued)
-                        {
-                            t.status = TaskStatus::Paused;
+                        if let Some(t) = self.tasks.iter_mut().find(|t| t.id == id) {
+                            t.progress.stage_label = "正在暂停并清理进程...".to_string();
                         }
                     }
                 }
@@ -892,6 +907,13 @@ impl WinYtdlpApp {
                 }
                 QueueAction::CopyCommand(cmd) => {
                     self.copy_to_clipboard(&cmd, "已复制任务命令");
+                }
+                QueueAction::CopyLogs(logs) => {
+                    if logs.trim().is_empty() {
+                        self.show_toast("当前暂无日志可复制");
+                    } else {
+                        self.copy_to_clipboard(&logs, "已复制任务日志");
+                    }
                 }
                 QueueAction::OpenFile(path) => {
                     let _ = open::that(&path);

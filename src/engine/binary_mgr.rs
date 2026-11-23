@@ -1,6 +1,7 @@
 use futures_util::StreamExt;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 
@@ -16,12 +17,14 @@ const FFMPEG_RELEASE_URL: &str =
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-/// Configure a `tokio::process::Command` so Windows never spawns a visible CMD window.
+/// Configure a `tokio::process::Command` so Windows never spawns a visible CMD window
+/// and subprocesses (like `ffmpeg.exe`) can never hang waiting for interactive `stdin`.
 pub fn configure_subprocess(cmd: &mut Command) {
     #[cfg(windows)]
     {
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
+    cmd.stdin(Stdio::null());
     cmd.env("PYTHONIOENCODING", "utf-8");
     cmd.env("PYTHONUTF8", "1");
 }

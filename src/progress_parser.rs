@@ -89,6 +89,11 @@ pub fn parse_ytdlp_line(raw_line: &str) -> ParsedLine {
         });
     }
 
+    if let Some(rest) = line.strip_prefix("[MoveFiles] Moving file ")
+        && let Some((_, dest)) = rest.rsplit_once(" to ")
+    {
+        return ParsedLine::Destination(PathBuf::from(trim_quotes(dest)));
+    }
     if let Some(dest) = line.strip_prefix("[Merger] Merging formats into ") {
         let path = trim_quotes(dest);
         return ParsedLine::Destination(PathBuf::from(path));
@@ -135,7 +140,7 @@ fn parse_template_payload(payload: &str) -> Option<TaskProgress> {
     if parts.len() < 7 {
         return None;
     }
-    let percent = parts[0]
+    let raw_percent = parts[0]
         .trim()
         .trim_end_matches('%')
         .parse::<f32>()
@@ -149,6 +154,25 @@ fn parse_template_payload(payload: &str) -> Option<TaskProgress> {
     let eta_seconds = parse_opt_u64(parts[4]);
     let fragment_index = parse_opt_u64(parts[5]).map(|v| v as u32);
     let fragment_count = parse_opt_u64(parts[6]).map(|v| v as u32);
+
+    // For fragmented streams (HLS/DASH), yt-dlp often reports 100.0% for the first fragment
+    // when total_bytes is unknown. Use fragment_index / fragment_count instead so the bar
+    // never jumps straight to 100% at the start of a multi-fragment download.
+    let percent = if let (Some(fi), Some(fc)) = (fragment_index, fragment_count)
+        && fc > 1
+        && fi < fc
+        && (total_bytes.is_none() || raw_percent >= 99.9)
+    {
+        ((fi as f32 / fc as f32) * 100.0).clamp(0.0, 99.9)
+    } else if let Some(total) = total_bytes
+        && total > 0
+        && raw_percent >= 99.9
+        && downloaded_bytes < total
+    {
+        ((downloaded_bytes as f64 / total as f64) * 100.0).clamp(0.0, 99.9) as f32
+    } else {
+        raw_percent
+    };
 
     Some(TaskProgress {
         percent,
@@ -252,6 +276,14 @@ mod tests {
 
         let merge_line = r#"[Merger] Merging formats into "C:\Downloads\demo.mp4""#;
         match parse_ytdlp_line(merge_line) {
+            ParsedLine::Destination(path) => {
+                assert_eq!(path, PathBuf::from(r"C:\Downloads\demo.mp4"));
+            }
+            other => panic!("unexpected parsed variant: {other:?}"),
+        }
+
+        let move_line = r#"[MoveFiles] Moving file "C:\Downloads\.winytdlp_tmp\123\demo.mp4" to "C:\Downloads\demo.mp4""#;
+        match parse_ytdlp_line(move_line) {
             ParsedLine::Destination(path) => {
                 assert_eq!(path, PathBuf::from(r"C:\Downloads\demo.mp4"));
             }

@@ -726,9 +726,9 @@ pub struct BinaryStatus {
     pub ffmpeg_source: String,
 }
 
-/// Format byte sizes into human-readable IEC units (e.g., `128.50 MiB`).
+/// Format byte sizes into human-readable units (e.g., `128.50 MB`).
 pub fn format_bytes(bytes: u64) -> String {
-    const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
+    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
     if bytes == 0 {
         return "0 B".to_string();
     }

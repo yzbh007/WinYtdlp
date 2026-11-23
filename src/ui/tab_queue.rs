@@ -22,6 +22,7 @@ pub enum QueueAction {
     RetryAllFailed,
     ClearCompleted,
     CopyCommand(String),
+    CopyLogs(String),
     OpenFile(PathBuf),
     RevealInExplorer(PathBuf),
     ConcurrencyChanged(usize),
@@ -63,10 +64,34 @@ pub fn render_queue_tab(
                 );
                 ui.add_space(8.0);
                 ui.horizontal_wrapped(|ui| {
-                    kpi_chip(ui, palette, "进行中", &active_count.to_string(), palette.accent);
-                    kpi_chip(ui, palette, "排队中", &queued_count.to_string(), palette.warning);
-                    kpi_chip(ui, palette, "已完成", &done_count.to_string(), palette.success);
-                    kpi_chip(ui, palette, "实时总速率", &format_speed(total_speed), palette.indigo);
+                    kpi_chip(
+                        ui,
+                        palette,
+                        "进行中",
+                        &active_count.to_string(),
+                        palette.accent,
+                    );
+                    kpi_chip(
+                        ui,
+                        palette,
+                        "排队中",
+                        &queued_count.to_string(),
+                        palette.warning,
+                    );
+                    kpi_chip(
+                        ui,
+                        palette,
+                        "已完成",
+                        &done_count.to_string(),
+                        palette.success,
+                    );
+                    kpi_chip(
+                        ui,
+                        palette,
+                        "实时总速率",
+                        &format_speed(total_speed),
+                        palette.indigo,
+                    );
                 });
                 ui.add_space(10.0);
                 ui.horizontal(|ui| {
@@ -137,10 +162,16 @@ pub fn render_queue_tab(
 
     for task in tasks.iter_mut() {
         card_frame(palette).show(ui, |ui| {
-            // Header row
+            let card_w = ui.available_width();
+            ui.set_width(card_w);
+            ui.set_max_width(card_w);
+
+            // Header row (keep 128x72 thumbnail vertically centered with metadata)
             ui.horizontal(|ui| {
+                let mut right_w = card_w;
                 if let Some(thumb) = &task.thumbnail {
                     let thumb_sz = egui::Vec2::new(128.0, 72.0);
+                    right_w = (card_w - thumb_sz.x - ui.spacing().item_spacing.x - 4.0).max(120.0);
                     egui::Frame::NONE
                         .fill(palette.bg_card_elevated)
                         .stroke(Stroke::new(1.0, palette.border))
@@ -157,14 +188,22 @@ pub fn render_queue_tab(
                 }
 
                 ui.vertical(|ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(
+                    ui.set_width(right_w);
+                    ui.set_max_width(right_w);
+
+                    ui.add(
+                        egui::Label::new(
                             RichText::new(&task.title)
                                 .size(15.0)
                                 .strong()
                                 .color(palette.text_primary),
-                        );
+                        )
+                        .wrap(),
+                    );
 
+                    ui.add_space(4.0);
+
+                    ui.horizontal_wrapped(|ui| {
                         if task.engine_kind != EngineKind::YtDlp {
                             badge(
                                 ui,
@@ -195,23 +234,19 @@ pub fn render_queue_tab(
 
                     ui.add_space(4.0);
 
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(
-                            RichText::new(&task.url)
-                                .size(11.5)
-                                .color(palette.text_muted),
-                        );
-                        ui.label(
-                            RichText::new(format!("• 方案: {}", task.options.format_summary()))
-                                .size(11.5)
-                                .color(palette.text_secondary),
-                        );
-                        ui.label(
-                            RichText::new(format!("• 目录: {}", task.options.save_dir.display()))
-                                .size(11.5)
-                                .color(palette.text_secondary),
-                        );
-                    });
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(format!(
+                                "{}  •  方案: {}  •  目录: {}",
+                                task.url,
+                                task.options.format_summary(),
+                                task.options.save_dir.display()
+                            ))
+                            .size(11.5)
+                            .color(palette.text_secondary),
+                        )
+                        .wrap(),
+                    );
                 });
             });
 
@@ -247,134 +282,142 @@ pub fn render_queue_tab(
 
             ui.add_space(6.0);
 
-            // Telemetry + Action buttons row
-            ui.horizontal_wrapped(|ui| {
-                let downloaded = format_bytes(task.progress.downloaded_bytes);
-                let total = task
-                    .progress
-                    .total_bytes
-                    .map(format_bytes)
-                    .unwrap_or_else(|| "未知".to_string());
-                ui.label(
-                    RichText::new(format!("体积: {downloaded} / {total}"))
-                        .size(12.0)
-                        .color(palette.text_secondary),
+            // Telemetry + Action buttons row (anchored Sides on wide screens,
+            // two-row stacked layout on narrow screens so buttons never overlap text).
+            let downloaded = format_bytes(task.progress.downloaded_bytes);
+            let total = task
+                .progress
+                .total_bytes
+                .map(format_bytes)
+                .unwrap_or_else(|| "未知".to_string());
+            let mut telemetry_parts = vec![format!("体积: {downloaded} / {total}")];
+
+            if let Some(spd) = task.progress.speed_bytes_per_sec {
+                telemetry_parts.push(format!("速度: {}", format_speed(spd)));
+            }
+            if matches!(task.status, TaskStatus::Completed) {
+                if let Some(done_at) = task.completed_at {
+                    let elapsed = (done_at - task.created_at).num_seconds().max(0) as f64;
+                    let local_done = done_at.with_timezone(&chrono::Local).format("%H:%M:%S");
+                    telemetry_parts.push(format!(
+                        "完成于 {local_done} (耗时 {})",
+                        format_duration(elapsed)
+                    ));
+                }
+            } else if let Some(eta) = task.progress.eta_seconds {
+                telemetry_parts.push(format!("剩余: {}", format_eta(eta)));
+            }
+            if let (Some(fi), Some(fc)) =
+                (task.progress.fragment_index, task.progress.fragment_count)
+            {
+                telemetry_parts.push(format!("分片: {fi}/{fc}"));
+            }
+            let telemetry_text = telemetry_parts.join("  •  ");
+
+            let render_telemetry = |ui: &mut egui::Ui| {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(&telemetry_text)
+                            .size(12.0)
+                            .color(palette.text_secondary),
+                    )
+                    .wrap(),
                 );
+            };
 
-                if let Some(spd) = task.progress.speed_bytes_per_sec {
-                    ui.label(
-                        RichText::new(format!("• 速度: {}", format_speed(spd)))
-                            .size(12.0)
-                            .color(palette.accent),
-                    );
+            let render_buttons = |ui: &mut egui::Ui,
+                                  task: &mut DownloadTask,
+                                  actions: &mut Vec<QueueAction>| {
+                let log_label = if task.show_logs {
+                    format!("收起日志 ({})", task.logs.len())
+                } else {
+                    format!("日志 ({})", task.logs.len())
+                };
+                let log_btn = egui::Button::new(
+                    RichText::new(&log_label)
+                        .size(12.5)
+                        .color(palette.text_primary),
+                )
+                .fill(palette.bg_card_elevated)
+                .stroke(Stroke::new(1.0, palette.border))
+                .corner_radius(CornerRadius::same(7))
+                .min_size(egui::Vec2::new(86.0, 26.0));
+                if ui.add(log_btn).clicked() {
+                    task.show_logs = !task.show_logs;
                 }
 
-                if matches!(task.status, TaskStatus::Completed) {
-                    if let Some(done_at) = task.completed_at {
-                        let elapsed = (done_at - task.created_at).num_seconds().max(0) as f64;
-                        let local_done =
-                            done_at.with_timezone(&chrono::Local).format("%H:%M:%S");
-                        ui.label(
-                            RichText::new(format!(
-                                "• 完成于 {local_done} (耗时 {})",
-                                format_duration(elapsed)
-                            ))
-                            .size(12.0)
-                            .color(palette.text_secondary),
-                        );
+                match &task.status {
+                    TaskStatus::Queued
+                    | TaskStatus::Probing
+                    | TaskStatus::Downloading
+                    | TaskStatus::PostProcessing(_) => {
+                        if danger_button(ui, palette, "取消").clicked() {
+                            actions.push(QueueAction::Cancel(task.id));
+                        }
+                        if secondary_button(ui, palette, "暂停").clicked() {
+                            actions.push(QueueAction::Pause(task.id));
+                        }
                     }
-                } else if let Some(eta) = task.progress.eta_seconds {
-                    ui.label(
-                        RichText::new(format!("• 剩余: {}", format_eta(eta)))
-                            .size(12.0)
-                            .color(palette.text_secondary),
-                    );
+                    TaskStatus::Paused | TaskStatus::Failed(_) | TaskStatus::Cancelled => {
+                        if danger_button(ui, palette, "移除").clicked() {
+                            actions.push(QueueAction::Remove(task.id));
+                        }
+                        if primary_button(ui, palette, "继续 / 重试").clicked() {
+                            actions.push(QueueAction::ResumeOrRetry(task.id));
+                        }
+                    }
+                    TaskStatus::FileLocked { temp_path, .. } => {
+                        if danger_button(ui, palette, "移除").clicked() {
+                            actions.push(QueueAction::Remove(task.id));
+                        }
+                        if secondary_button(ui, palette, "重试覆盖").clicked() {
+                            actions.push(QueueAction::ResumeOrRetry(task.id));
+                        }
+                        if temp_path.as_ref().is_some_and(|p| p.exists()) {
+                            if secondary_button(ui, palette, "另存为...").clicked() {
+                                actions.push(QueueAction::SaveTempAs(task.id));
+                            }
+                            if primary_button(ui, palette, "自动另存为 (1)").clicked() {
+                                actions.push(QueueAction::SaveTempAutoRename(task.id));
+                            }
+                        }
+                    }
+                    TaskStatus::Completed => {
+                        if secondary_button(ui, palette, "移除").clicked() {
+                            actions.push(QueueAction::Remove(task.id));
+                        }
+                        if let Some(path) = &task.output_path {
+                            if secondary_button(ui, palette, "打开目录").clicked() {
+                                actions.push(QueueAction::RevealInExplorer(path.clone()));
+                            }
+                            if primary_button(ui, palette, "播放 / 打开").clicked() {
+                                actions.push(QueueAction::OpenFile(path.clone()));
+                            }
+                        } else if secondary_button(ui, palette, "打开输出文件夹").clicked() {
+                            actions.push(QueueAction::OpenFile(task.options.save_dir.clone()));
+                        }
+                    }
                 }
+            };
 
-                if let (Some(fi), Some(fc)) =
-                    (task.progress.fragment_index, task.progress.fragment_count)
-                {
-                    ui.label(
-                        RichText::new(format!("• 分片: {fi}/{fc}"))
-                            .size(12.0)
-                            .color(palette.text_muted),
-                    );
-                }
-
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let log_label = if task.show_logs {
-                        format!("收起日志 ({})", task.logs.len())
-                    } else {
-                        format!("日志 ({})", task.logs.len())
-                    };
-                    if secondary_button(ui, palette, &log_label).clicked() {
-                        task.show_logs = !task.show_logs;
-                    }
-
-                    if secondary_button(ui, palette, "复制命令").clicked() {
-                        actions.push(QueueAction::CopyCommand(task.command_preview.clone()));
-                    }
-
-                    match &task.status {
-                        TaskStatus::Queued
-                        | TaskStatus::Probing
-                        | TaskStatus::Downloading
-                        | TaskStatus::PostProcessing(_) => {
-                            if danger_button(ui, palette, "取消").clicked() {
-                                actions.push(QueueAction::Cancel(task.id));
-                            }
-                            if secondary_button(ui, palette, "暂停").clicked() {
-                                actions.push(QueueAction::Pause(task.id));
-                            }
-                        }
-                        TaskStatus::Paused | TaskStatus::Failed(_) | TaskStatus::Cancelled => {
-                            if danger_button(ui, palette, "移除").clicked() {
-                                actions.push(QueueAction::Remove(task.id));
-                            }
-                            if primary_button(ui, palette, "继续 / 重试").clicked() {
-                                actions.push(QueueAction::ResumeOrRetry(task.id));
-                            }
-                        }
-                        TaskStatus::FileLocked { temp_path, .. } => {
-                            if danger_button(ui, palette, "移除").clicked() {
-                                actions.push(QueueAction::Remove(task.id));
-                            }
-                            if secondary_button(ui, palette, "重试覆盖").clicked() {
-                                actions.push(QueueAction::ResumeOrRetry(task.id));
-                            }
-                            if temp_path.as_ref().is_some_and(|p| p.exists()) {
-                                if secondary_button(ui, palette, "另存为...").clicked() {
-                                    actions.push(QueueAction::SaveTempAs(task.id));
-                                }
-                                if primary_button(ui, palette, "自动另存为 (1)").clicked() {
-                                    actions.push(QueueAction::SaveTempAutoRename(task.id));
-                                }
-                            }
-                        }
-                        TaskStatus::Completed => {
-                            if secondary_button(ui, palette, "移除").clicked() {
-                                actions.push(QueueAction::Remove(task.id));
-                            }
-                            if let Some(path) = &task.output_path {
-                                if secondary_button(ui, palette, "打开所在目录").clicked() {
-                                    actions.push(QueueAction::RevealInExplorer(path.clone()));
-                                }
-                                if primary_button(ui, palette, "播放 / 打开").clicked() {
-                                    actions.push(QueueAction::OpenFile(path.clone()));
-                                }
-                            } else if secondary_button(ui, palette, "打开输出文件夹").clicked() {
-                                actions.push(QueueAction::OpenFile(task.options.save_dir.clone()));
-                            }
-                        }
-                    }
-                });
-            });
+            egui::Sides::new().shrink_left().show(
+                ui,
+                |ui| {
+                    render_telemetry(ui);
+                },
+                |ui| {
+                    render_buttons(ui, task, &mut actions);
+                },
+            );
 
             if let Some(path) = &task.output_path {
-                ui.label(
-                    RichText::new(format!("输出路径: {}", path.display()))
-                        .size(11.5)
-                        .color(palette.text_muted),
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(format!("输出路径: {}", path.display()))
+                            .size(11.5)
+                            .color(palette.text_muted),
+                    )
+                    .wrap(),
                 );
             }
 
@@ -443,11 +486,14 @@ pub fn render_queue_tab(
                     .corner_radius(CornerRadius::same(8))
                     .inner_margin(egui::Margin::same(10))
                     .show(ui, |ui| {
-                        ui.label(
-                            RichText::new(format!("$ {}", task.command_preview))
-                                .monospace()
-                                .size(11.5)
-                                .color(palette.accent),
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(format!("$ {}", task.command_preview))
+                                    .monospace()
+                                    .size(11.5)
+                                    .color(palette.accent),
+                            )
+                            .wrap(),
                         );
                         ui.separator();
                         egui::ScrollArea::vertical()
@@ -474,6 +520,24 @@ pub fn render_queue_tab(
                                 }
                             });
                     });
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.set_width(ui.available_width());
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if secondary_button(ui, palette, "复制日志").clicked() {
+                            let logs_text = task
+                                .logs
+                                .iter()
+                                .cloned()
+                                .collect::<Vec<_>>()
+                                .join("\n");
+                            actions.push(QueueAction::CopyLogs(logs_text));
+                        }
+                        if secondary_button(ui, palette, "复制命令").clicked() {
+                            actions.push(QueueAction::CopyCommand(task.command_preview.clone()));
+                        }
+                    });
+                });
             }
         });
         ui.add_space(8.0);

@@ -50,7 +50,7 @@ pub fn build_download_args(
         args.push("utf-8".to_string());
         args.push("--progress-template".to_string());
         args.push(format!(
-            "download:{PROGRESS_MARKER}|%(progress._percent_str)s|%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.speed)s|%(progress.eta)s|%(progress.fragment_index)s|%(progress.fragment_count)s"
+            "download:{PROGRESS_MARKER}|%(progress._percent_str)s|%(progress.downloaded_bytes)s|%(progress.total_bytes,progress.total_bytes_estimate)s|%(progress.speed)s|%(progress.eta)s|%(progress.fragment_index)s|%(progress.fragment_count)s"
         ));
     }
 

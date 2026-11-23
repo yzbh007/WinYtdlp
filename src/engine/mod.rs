@@ -1,10 +1,11 @@
 pub mod binary_mgr;
 pub mod downloader;
 pub mod prober;
+pub mod process_guard;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::runtime::Runtime;
 use tokio::sync::{Notify, mpsc};
@@ -53,6 +54,7 @@ pub enum EngineEvent {
 }
 
 struct ActiveControl {
+    run_id: u64,
     cancel_token: CancellationToken,
     pause_flag: Arc<AtomicBool>,
 }
@@ -112,6 +114,8 @@ pub struct EngineHandle {
     event_tx: mpsc::UnboundedSender<EngineEvent>,
     repaint_ctx: Arc<Mutex<Option<egui::Context>>>,
     controls: Arc<Mutex<HashMap<Uuid, ActiveControl>>>,
+    task_locks: Arc<Mutex<HashMap<Uuid, Arc<tokio::sync::Mutex<()>>>>>,
+    run_seq: Arc<AtomicU64>,
     gate: Arc<ConcurrencyGate>,
     history: Arc<tokio::sync::OnceCell<Option<HistoryStore>>>,
     clipboard_monitor: Arc<AtomicBool>,
@@ -136,6 +140,8 @@ impl EngineHandle {
                 event_tx,
                 repaint_ctx: Arc::new(Mutex::new(None)),
                 controls: Arc::new(Mutex::new(HashMap::new())),
+                task_locks: Arc::new(Mutex::new(HashMap::new())),
+                run_seq: Arc::new(AtomicU64::new(1)),
                 gate: Arc::new(ConcurrencyGate::new(max_concurrent)),
                 history: Arc::new(tokio::sync::OnceCell::new()),
                 clipboard_monitor: Arc::new(AtomicBool::new(false)),
@@ -343,20 +349,58 @@ impl EngineHandle {
         ytdlp_path: Option<PathBuf>,
         ffmpeg_path: Option<PathBuf>,
     ) {
+        let run_id = self.run_seq.fetch_add(1, Ordering::SeqCst);
         let cancel_token = CancellationToken::new();
         let pause_flag = Arc::new(AtomicBool::new(false));
-        if let Ok(mut map) = self.controls.lock() {
-            map.insert(
+        if let Ok(mut map) = self.controls.lock()
+            && let Some(prev) = map.insert(
                 task_id,
                 ActiveControl {
+                    run_id,
                     cancel_token: cancel_token.clone(),
                     pause_flag: pause_flag.clone(),
                 },
-            );
+            )
+        {
+            prev.pause_flag.store(false, Ordering::SeqCst);
+            prev.cancel_token.cancel();
         }
+
+        let task_lock = self
+            .task_locks
+            .lock()
+            .map(|mut map| {
+                map.entry(task_id)
+                    .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+                    .clone()
+            })
+            .unwrap_or_else(|_| Arc::new(tokio::sync::Mutex::new(())));
 
         let this = self.clone();
         self.runtime.spawn(async move {
+            // Serialize runs for the same task_id so a Resume can never overlap with a
+            // still-terminating Pause/Cancel process tree touching the same files.
+            let _task_guard = tokio::select! {
+                guard = task_lock.lock_owned() => guard,
+                _ = cancel_token.cancelled() => {
+                    let was_paused = pause_flag.load(Ordering::SeqCst);
+                    this.emit(EngineEvent::Worker(WorkerEvent::Finished {
+                        task_id,
+                        final_path: None,
+                        file_size: None,
+                        error: None,
+                        was_paused,
+                        was_cancelled: !was_paused,
+                    }));
+                    if let Ok(mut map) = this.controls.lock()
+                        && map.get(&task_id).is_some_and(|c| c.run_id == run_id)
+                    {
+                        map.remove(&task_id);
+                    }
+                    return;
+                }
+            };
+
             let acquired = this.gate.acquire(&cancel_token).await;
             if !acquired {
                 let was_paused = pause_flag.load(Ordering::SeqCst);
@@ -368,7 +412,9 @@ impl EngineHandle {
                     was_paused,
                     was_cancelled: !was_paused,
                 }));
-                if let Ok(mut map) = this.controls.lock() {
+                if let Ok(mut map) = this.controls.lock()
+                    && map.get(&task_id).is_some_and(|c| c.run_id == run_id)
+                {
                     map.remove(&task_id);
                 }
                 return;
@@ -399,7 +445,9 @@ impl EngineHandle {
 
             let _ = relay_handle.await;
             this.gate.release();
-            if let Ok(mut map) = this.controls.lock() {
+            if let Ok(mut map) = this.controls.lock()
+                && map.get(&task_id).is_some_and(|c| c.run_id == run_id)
+            {
                 map.remove(&task_id);
             }
         });
@@ -420,6 +468,30 @@ impl EngineHandle {
         {
             ctrl.pause_flag.store(false, Ordering::SeqCst);
             ctrl.cancel_token.cancel();
+        }
+    }
+
+    pub fn remove_task_and_cleanup(&self, task_id: Uuid, save_dir: PathBuf) {
+        self.cancel_task(task_id);
+        let task_lock = self
+            .task_locks
+            .lock()
+            .ok()
+            .and_then(|mut map| map.remove(&task_id));
+        self.runtime.spawn(async move {
+            if let Some(lock) = task_lock {
+                let _guard = lock.lock_owned().await;
+            }
+            downloader::cleanup_task_temp_dir(&save_dir, task_id);
+        });
+    }
+
+    pub fn cancel_all_tasks(&self) {
+        if let Ok(map) = self.controls.lock() {
+            for ctrl in map.values() {
+                ctrl.pause_flag.store(false, Ordering::SeqCst);
+                ctrl.cancel_token.cancel();
+            }
         }
     }
 

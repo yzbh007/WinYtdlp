@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::mpsc;
@@ -16,6 +16,7 @@ use crate::command_builder::build_download_args;
 use crate::config::{DownloadOptions, OverwriteMode};
 use crate::engine::binary_mgr::configure_subprocess;
 use crate::engine::prober::infer_filename_from_url;
+use crate::engine::process_guard::{ProcessJobGuard, attach_job_guard, mark_dir_hidden};
 use crate::models::{EngineKind, TaskProgress, TaskStatus};
 use crate::progress_parser::{ParsedLine, parse_ytdlp_line};
 
@@ -142,6 +143,24 @@ fn reserve_available_path(target: &Path) -> ReservedPathGuard {
     }
 }
 
+const TEMP_ROOT_NAME: &str = ".winytdlp_tmp";
+
+pub fn task_temp_dir(save_dir: &Path, task_id: Uuid) -> PathBuf {
+    save_dir.join(TEMP_ROOT_NAME).join(task_id.to_string())
+}
+
+pub fn cleanup_task_temp_dir(save_dir: &Path, task_id: Uuid) {
+    let dir = task_temp_dir(save_dir, task_id);
+    if dir.exists() {
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    let root = save_dir.join(TEMP_ROOT_NAME);
+    if root.exists() {
+        // Only removes the hidden temp root once no active/paused task folders remain.
+        let _ = std::fs::remove_dir(&root);
+    }
+}
+
 enum YtdlpRunOutcome {
     Finished,
     NeedsAutoRename(PathBuf),
@@ -180,6 +199,10 @@ async fn run_ytdlp_process(
                 task_id: job.task_id,
                 path: next_path,
             });
+            let _ = tx.send(WorkerEvent::StatusChanged {
+                task_id: job.task_id,
+                status: TaskStatus::Downloading,
+            });
             let _ = tx.send(WorkerEvent::Progress {
                 task_id: job.task_id,
                 progress: TaskProgress {
@@ -200,12 +223,25 @@ async fn run_ytdlp_once(
     tx: &mpsc::UnboundedSender<WorkerEvent>,
     allow_auto_rename: bool,
 ) -> YtdlpRunOutcome {
-    let args = build_download_args(
+    let mut args = build_download_args(
         &job.url,
         options,
         job.ffmpeg_path.as_deref(),
         false,
     );
+
+    // Isolate all temporary downloads (.part, unmerged .fXXX.mp4, .webp/.png thumbnails,
+    // and ffmpeg muxing temps) inside a hidden per-task subfolder on the same drive so
+    // Windows Explorer never scans or locks incomplete/corrupted MP4 files in `save_dir`.
+    let temp_root = options.save_dir.join(TEMP_ROOT_NAME);
+    let temp_dir = task_temp_dir(&options.save_dir, job.task_id);
+    let using_temp_dir = tokio::fs::create_dir_all(&temp_dir).await.is_ok();
+    if using_temp_dir {
+        mark_dir_hidden(&temp_root);
+        let insert_at = args.len().saturating_sub(1);
+        args.insert(insert_at, "-P".to_string());
+        args.insert(insert_at + 1, format!("temp:{}", temp_dir.to_string_lossy()));
+    }
 
     let mut cmd = Command::new(ytdlp_exe);
     configure_subprocess(&mut cmd);
@@ -227,6 +263,8 @@ async fn run_ytdlp_once(
             return YtdlpRunOutcome::Finished;
         }
     };
+
+    let mut job_guard = attach_job_guard(&child);
 
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
@@ -275,83 +313,159 @@ async fn run_ytdlp_once(
 
     let mut last_error_line: Option<String> = None;
     let mut detected_output_path: Option<PathBuf> = None;
+    let mut tentative_output_path: Option<PathBuf> = None;
     let mut was_cancelled = false;
     let mut was_paused = false;
     let mut saw_actual_download = false;
     let mut was_already_downloaded = false;
+    let mut entered_postprocessing = false;
+    let mut stream_max_percent: f32 = 0.0;
+    let mut stream_max_downloaded: u64 = 0;
+    let mut exit_status: Option<std::io::Result<std::process::ExitStatus>> = None;
+
+    let mut handle_line = |is_err: bool, line: String| {
+        if is_err && (line.contains("ERROR:") || line.to_ascii_lowercase().contains("error")) {
+            last_error_line = Some(line.clone());
+        }
+        match parse_ytdlp_line(&line) {
+            ParsedLine::Progress(mut progress) => {
+                saw_actual_download = true;
+                // Keep per-stream progress monotonic so concurrent fragment workers (-N 4)
+                // and fluctuating total_bytes_estimate never make the bar jitter backward.
+                if let (Some(fi), Some(fc)) = (progress.fragment_index, progress.fragment_count)
+                    && fc > 1
+                    && fi < fc
+                    && progress.percent >= 99.9
+                {
+                    progress.percent = ((fi as f32 / fc as f32) * 100.0).clamp(0.0, 99.9);
+                }
+                if progress.percent < stream_max_percent {
+                    progress.percent = stream_max_percent;
+                } else {
+                    stream_max_percent = progress.percent;
+                }
+                if progress.downloaded_bytes < stream_max_downloaded {
+                    progress.downloaded_bytes = stream_max_downloaded;
+                } else {
+                    stream_max_downloaded = progress.downloaded_bytes;
+                }
+                if let Some(total) = progress.total_bytes
+                    && total < progress.downloaded_bytes
+                {
+                    progress.total_bytes = Some(progress.downloaded_bytes);
+                }
+                let _ = tx.send(WorkerEvent::Progress {
+                    task_id: job.task_id,
+                    progress,
+                });
+            }
+            ParsedLine::PostProcessing(stage) => {
+                entered_postprocessing = true;
+                let _ = tx.send(WorkerEvent::StatusChanged {
+                    task_id: job.task_id,
+                    status: TaskStatus::PostProcessing(stage),
+                });
+                let _ = tx.send(WorkerEvent::LogLine {
+                    task_id: job.task_id,
+                    line,
+                });
+            }
+            ParsedLine::Destination(path) => {
+                // Starting a new output stream (e.g. audio after video): reset per-stream high-water marks.
+                stream_max_percent = 0.0;
+                stream_max_downloaded = 0;
+                let is_temp = using_temp_dir && path.starts_with(&temp_dir);
+                if !is_temp {
+                    detected_output_path = Some(path.clone());
+                    let _ = tx.send(WorkerEvent::OutputFile {
+                        task_id: job.task_id,
+                        path,
+                    });
+                } else if detected_output_path.is_none()
+                    && let Some(fname) = path.file_name()
+                {
+                    let tentative = options.save_dir.join(fname);
+                    tentative_output_path = Some(tentative.clone());
+                    let _ = tx.send(WorkerEvent::OutputFile {
+                        task_id: job.task_id,
+                        path: tentative,
+                    });
+                }
+                let _ = tx.send(WorkerEvent::LogLine {
+                    task_id: job.task_id,
+                    line,
+                });
+            }
+            ParsedLine::AlreadyDownloaded(path) => {
+                was_already_downloaded = true;
+                let is_temp = using_temp_dir && path.starts_with(&temp_dir);
+                if !is_temp {
+                    detected_output_path = Some(path.clone());
+                    let _ = tx.send(WorkerEvent::OutputFile {
+                        task_id: job.task_id,
+                        path,
+                    });
+                }
+                let _ = tx.send(WorkerEvent::LogLine {
+                    task_id: job.task_id,
+                    line,
+                });
+            }
+            ParsedLine::Log(msg) => {
+                if !msg.is_empty() {
+                    let _ = tx.send(WorkerEvent::LogLine {
+                        task_id: job.task_id,
+                        line: msg,
+                    });
+                }
+            }
+        }
+    };
 
     loop {
         tokio::select! {
             _ = job.cancel_token.cancelled() => {
                 was_paused = job.pause_flag.load(Ordering::SeqCst);
                 was_cancelled = !was_paused;
-                terminate_child_tree(&mut child).await;
+                terminate_child_tree(&mut child, &mut job_guard).await;
+                break;
+            }
+            res = child.wait() => {
+                exit_status = Some(res);
+                // Drain remaining buffered stdout/stderr lines briefly so we don't hang if a
+                // grandchild inherited the pipe, then terminate any remaining job descendants.
+                let deadline = tokio::time::Instant::now() + Duration::from_millis(300);
+                while let Ok(Some((is_err, line))) =
+                    tokio::time::timeout_at(deadline, line_rx.recv()).await
+                {
+                    handle_line(is_err, line);
+                }
                 break;
             }
             maybe_line = line_rx.recv() => {
                 match maybe_line {
-                    Some((is_err, line)) => {
-                        if is_err && (line.contains("ERROR:") || line.to_ascii_lowercase().contains("error")) {
-                            last_error_line = Some(line.clone());
-                        }
-                        match parse_ytdlp_line(&line) {
-                            ParsedLine::Progress(progress) => {
-                                saw_actual_download = true;
-                                let _ = tx.send(WorkerEvent::Progress {
-                                    task_id: job.task_id,
-                                    progress,
-                                });
-                            }
-                            ParsedLine::PostProcessing(stage) => {
-                                let _ = tx.send(WorkerEvent::StatusChanged {
-                                    task_id: job.task_id,
-                                    status: TaskStatus::PostProcessing(stage),
-                                });
-                                let _ = tx.send(WorkerEvent::LogLine {
-                                    task_id: job.task_id,
-                                    line,
-                                });
-                            }
-                            ParsedLine::Destination(path) => {
-                                detected_output_path = Some(path.clone());
-                                let _ = tx.send(WorkerEvent::OutputFile {
-                                    task_id: job.task_id,
-                                    path,
-                                });
-                                let _ = tx.send(WorkerEvent::LogLine {
-                                    task_id: job.task_id,
-                                    line,
-                                });
-                            }
-                            ParsedLine::AlreadyDownloaded(path) => {
-                                was_already_downloaded = true;
-                                detected_output_path = Some(path.clone());
-                                let _ = tx.send(WorkerEvent::OutputFile {
-                                    task_id: job.task_id,
-                                    path,
-                                });
-                                let _ = tx.send(WorkerEvent::LogLine {
-                                    task_id: job.task_id,
-                                    line,
-                                });
-                            }
-                            ParsedLine::Log(msg) => {
-                                if !msg.is_empty() {
-                                    let _ = tx.send(WorkerEvent::LogLine {
-                                        task_id: job.task_id,
-                                        line: msg,
-                                    });
-                                }
-                            }
-                        }
-                    }
+                    Some((is_err, line)) => handle_line(is_err, line),
                     None => break,
                 }
             }
         }
     }
 
+    // Ensure no descendant (e.g. stray ffmpeg.exe) can outlive this yt-dlp invocation or hold locks.
+    if let Some(mut guard) = job_guard.take() {
+        guard.terminate();
+    }
+
     if was_cancelled || was_paused {
+        if using_temp_dir && (was_cancelled || entered_postprocessing) {
+            cleanup_task_temp_dir(&options.save_dir, job.task_id);
+            if was_paused && entered_postprocessing {
+                let _ = tx.send(WorkerEvent::LogLine {
+                    task_id: job.task_id,
+                    line: "[WinYtdlp] 后处理阶段暂停，已清理残缺临时文件以确保下次继续时正常完成".to_string(),
+                });
+            }
+        }
         let _ = tx.send(WorkerEvent::Finished {
             task_id: job.task_id,
             final_path: detected_output_path,
@@ -363,7 +477,10 @@ async fn run_ytdlp_once(
         return YtdlpRunOutcome::Finished;
     }
 
-    let exit = child.wait().await;
+    let exit = match exit_status {
+        Some(res) => res,
+        None => child.wait().await,
+    };
     match exit {
         Ok(status) if status.success() => {
             if allow_auto_rename
@@ -373,6 +490,17 @@ async fn run_ytdlp_once(
                 && let Some(existing_path) = detected_output_path
             {
                 return YtdlpRunOutcome::NeedsAutoRename(existing_path);
+            }
+
+            if using_temp_dir {
+                cleanup_task_temp_dir(&options.save_dir, job.task_id);
+            }
+
+            if detected_output_path.is_none()
+                && let Some(tentative) = tentative_output_path
+                && tentative.exists()
+            {
+                detected_output_path = Some(tentative);
             }
 
             let file_size = detected_output_path
@@ -427,9 +555,23 @@ async fn run_ytdlp_once(
 }
 
 /// Terminate a child process and its entire descendant process tree (e.g. PyInstaller worker + ffmpeg).
-async fn terminate_child_tree(child: &mut tokio::process::Child) {
+async fn terminate_child_tree(
+    child: &mut tokio::process::Child,
+    job_guard: &mut Option<ProcessJobGuard>,
+) {
+    let used_job = if let Some(guard) = job_guard.as_mut()
+        && guard.is_assigned()
+    {
+        guard.terminate();
+        true
+    } else {
+        false
+    };
+
     #[cfg(windows)]
-    if let Some(pid) = child.id() {
+    if !used_job
+        && let Some(pid) = child.id()
+    {
         let mut kill_cmd = Command::new("taskkill");
         configure_subprocess(&mut kill_cmd);
         kill_cmd
@@ -438,8 +580,11 @@ async fn terminate_child_tree(child: &mut tokio::process::Child) {
             .stderr(Stdio::null());
         let _ = kill_cmd.status().await;
     }
+
     let _ = child.kill().await;
-    let _ = child.wait().await;
+    let _ = tokio::time::timeout(Duration::from_secs(3), child.wait()).await;
+    // Drop job handle after waiting to guarantee kernel cleanup.
+    let _ = job_guard.take();
 }
 
 async fn run_native_http(job: &DownloadJob, tx: &mpsc::UnboundedSender<WorkerEvent>) {
