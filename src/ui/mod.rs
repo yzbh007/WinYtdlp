@@ -116,6 +116,7 @@ impl WinYtdlpApp {
     }
 
     fn copy_to_clipboard(&mut self, text: &str, toast_msg: &str) {
+        self.engine.ignore_clipboard_text(text.to_string());
         if let Some(cb) = &mut self.clipboard
             && cb.set_text(text.to_string()).is_ok()
         {
@@ -197,6 +198,24 @@ impl WinYtdlpApp {
                         }
                     }
                 }
+                EngineEvent::EnqueueValidated {
+                    url,
+                    title,
+                    extractor,
+                    thumbnail,
+                    options,
+                } => {
+                    let display_title = title.clone();
+                    self.enqueue_task(url, title, extractor, thumbnail, *options);
+                    self.tab = AppTab::Queue;
+                    self.show_toast(format!("已加入下载队列: {display_title}"));
+                }
+                EngineEvent::EnqueueRejected { url, reason } => {
+                    if self.probe_state.url_input.trim() == url {
+                        self.probe_state.probe_error = Some(reason.clone());
+                    }
+                    self.show_toast(format!("无效的媒体链接，未加入队列: {reason}"));
+                }
                 EngineEvent::ClipboardUrlDetected(url) => {
                     if !self.probe_state.probing && url != self.probe_state.url_input {
                         self.probe_state.url_input = url.clone();
@@ -239,6 +258,7 @@ impl WinYtdlpApp {
             }
             WorkerEvent::OutputFile { task_id, path } => {
                 if let Some(task) = self.tasks.iter_mut().find(|t| t.id == task_id) {
+                    update_title_from_output_path(task, &path);
                     task.output_path = Some(path);
                 }
             }
@@ -258,6 +278,7 @@ impl WinYtdlpApp {
                 let mut record_to_save: Option<HistoryRecord> = None;
                 if let Some(task) = self.tasks.iter_mut().find(|t| t.id == task_id) {
                     if let Some(p) = final_path {
+                        update_title_from_output_path(task, &p);
                         task.output_path = Some(p);
                     }
                     if was_paused {
@@ -306,7 +327,9 @@ impl WinYtdlpApp {
                         task.progress.percent = 100.0;
                         task.progress.speed_bytes_per_sec = None;
                         task.progress.eta_seconds = Some(0);
-                        task.progress.stage_label = "已完成".to_string();
+                        if !task.progress.stage_label.contains("已跳过") {
+                            task.progress.stage_label = "已完成".to_string();
+                        }
                         if let Some(sz) = file_size {
                             task.progress.downloaded_bytes = sz;
                             task.progress.total_bytes = Some(sz);
@@ -644,7 +667,8 @@ impl WinYtdlpApp {
             .show_inside(ui, |ui| {
                 if self.tab == AppTab::Settings {
                     let is_dirty = self.config.default_options != self.saved_config.default_options
-                        || self.config.saved_presets != self.saved_config.saved_presets;
+                        || self.config.saved_presets != self.saved_config.saved_presets
+                        || self.config.clipboard_monitor != self.saved_config.clipboard_monitor;
                     let actions = render_settings_tab(
                         ui,
                         palette,
@@ -743,12 +767,29 @@ impl WinYtdlpApp {
                     thumbnail,
                     options,
                 } => {
-                    self.enqueue_task(url, title, extractor, thumbnail, *options);
-                    self.tab = AppTab::Queue;
-                    self.show_toast("已加入下载队列");
+                    if title == url {
+                        if self.binaries.ytdlp_path.is_none() && !looks_like_direct_media_url(&url) {
+                            self.show_toast("未检测到 yt-dlp.exe，请前往「内核与历史」一键安装");
+                            self.tab = AppTab::Toolbox;
+                        } else {
+                            self.engine.validate_and_prepare_enqueue(
+                                url,
+                                *options,
+                                self.binaries.ytdlp_path.clone(),
+                            );
+                            self.show_toast("正在校验链接并加入下载队列...");
+                        }
+                    } else {
+                        self.enqueue_task(url, title, extractor, thumbnail, *options);
+                        self.tab = AppTab::Queue;
+                        self.show_toast("已加入下载队列");
+                    }
                 }
                 ProbeAction::EnqueuePlaylistSelected { info, options } => {
                     self.enqueue_playlist_selected(*info, *options);
+                }
+                ProbeAction::ShowToast(msg) => {
+                    self.show_toast(msg);
                 }
                 ProbeAction::OpenToolbox => {
                     self.tab = AppTab::Toolbox;
@@ -1044,6 +1085,17 @@ impl WinYtdlpApp {
                 }
             }
         }
+    }
+}
+
+fn update_title_from_output_path(task: &mut DownloadTask, path: &Path) {
+    if (task.title == task.url
+        || task.title.starts_with("http://")
+        || task.title.starts_with("https://"))
+        && let Some(stem) = path.file_stem().and_then(|s| s.to_str())
+        && !stem.trim().is_empty()
+    {
+        task.title = stem.trim().to_string();
     }
 }
 

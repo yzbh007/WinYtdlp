@@ -2,6 +2,7 @@ use egui::{Color32, CornerRadius, RichText, Stroke, Vec2};
 use egui_extras::{Column, TableBuilder};
 
 use crate::config::{DownloadOptions, QualityPreset};
+use crate::engine::prober::is_valid_http_url;
 use crate::models::{
     EngineKind, VideoInfo, extract_url_query_param, format_bytes, format_duration,
     format_subtitle_summary, format_view_count, has_list_param, is_rd_playlist_url,
@@ -51,6 +52,7 @@ pub enum ProbeAction {
         info: Box<VideoInfo>,
         options: Box<DownloadOptions>,
     },
+    ShowToast(String),
     OpenToolbox,
 }
 
@@ -152,13 +154,31 @@ pub fn render_probe_tab(
                 && !state.url_input.trim().is_empty()
             {
                 let url = state.url_input.trim().to_string();
-                actions.push(ProbeAction::EnqueueSingle {
-                    title: url.clone(),
-                    url,
-                    extractor: None,
-                    thumbnail: None,
-                    options: Box::new(options.clone()),
-                });
+                if !is_valid_http_url(&url) {
+                    actions.push(ProbeAction::ShowToast(
+                        "请输入有效的 http:// 或 https:// 链接".to_string(),
+                    ));
+                } else if let Some(info) = state
+                    .probed_info
+                    .as_ref()
+                    .filter(|i| !i.is_playlist && (i.webpage_url == url || state.url_input.trim() == url))
+                {
+                    actions.push(ProbeAction::EnqueueSingle {
+                        url: info.webpage_url.clone(),
+                        title: info.title.clone(),
+                        extractor: info.extractor_key.clone().or(info.extractor.clone()),
+                        thumbnail: info.thumbnail.clone(),
+                        options: Box::new(options.clone()),
+                    });
+                } else {
+                    actions.push(ProbeAction::EnqueueSingle {
+                        title: url.clone(),
+                        url,
+                        extractor: None,
+                        thumbnail: None,
+                        options: Box::new(options.clone()),
+                    });
+                }
             }
 
             if has_clear && secondary_button(ui, palette, "清空").clicked() {
@@ -205,23 +225,56 @@ pub fn render_probe_tab(
             );
             ui.horizontal(|ui| {
                 if primary_button(ui, palette, "全部加入下载队列").clicked() {
-                    let lines: Vec<String> = state
+                    let all_lines: Vec<String> = state
                         .batch_urls_input
                         .lines()
                         .map(|l| l.trim().to_string())
-                        .filter(|l| l.starts_with("http://") || l.starts_with("https://"))
+                        .filter(|l| !l.is_empty())
                         .collect();
-                    for url in lines {
-                        actions.push(ProbeAction::EnqueueSingle {
-                            title: url.clone(),
-                            url,
-                            extractor: None,
-                            thumbnail: None,
-                            options: Box::new(options.clone()),
-                        });
+                    let mut seen_urls = std::collections::HashSet::new();
+                    let mut valid_lines = Vec::new();
+                    let mut dup_count = 0usize;
+                    let mut invalid_count = 0usize;
+                    for line in &all_lines {
+                        if !is_valid_http_url(line) {
+                            invalid_count += 1;
+                        } else if !seen_urls.insert(line.clone()) {
+                            dup_count += 1;
+                        } else {
+                            valid_lines.push(line.clone());
+                        }
                     }
-                    state.batch_urls_input.clear();
-                    state.show_batch_box = false;
+                    if valid_lines.is_empty() {
+                        actions.push(ProbeAction::ShowToast(
+                            "未检测到有效的 http:// 或 https:// 链接".to_string(),
+                        ));
+                    } else {
+                        if invalid_count > 0 || dup_count > 0 {
+                            let mut notes = Vec::new();
+                            if invalid_count > 0 {
+                                notes.push(format!("{invalid_count} 条无效链接"));
+                            }
+                            if dup_count > 0 {
+                                notes.push(format!("{dup_count} 条重复链接"));
+                            }
+                            actions.push(ProbeAction::ShowToast(format!(
+                                "已跳过 {}，正在校验其余 {} 条...",
+                                notes.join("、"),
+                                valid_lines.len()
+                            )));
+                        }
+                        for url in valid_lines {
+                            actions.push(ProbeAction::EnqueueSingle {
+                                title: url.clone(),
+                                url,
+                                extractor: None,
+                                thumbnail: None,
+                                options: Box::new(options.clone()),
+                            });
+                        }
+                        state.batch_urls_input.clear();
+                        state.show_batch_box = false;
+                    }
                 }
             });
         }
@@ -466,7 +519,7 @@ fn render_probed_info(
     card_frame(palette).show(ui, |ui| {
         ui.horizontal(|ui| {
             // Thumbnail block
-            let thumb_size = Vec2::new(260.0, 146.0);
+            let thumb_size = Vec2::new(276.0, 155.0);
             egui::Frame::NONE
                 .fill(palette.bg_card_elevated)
                 .stroke(Stroke::new(1.0, palette.border))
@@ -505,7 +558,7 @@ fn render_probed_info(
                         .strong()
                         .color(palette.text_primary),
                 );
-                ui.add_space(4.0);
+                ui.add_space(2.0);
 
                 ui.horizontal_wrapped(|ui| {
                     if let Some(ext) = info.extractor_key.as_deref().or(info.extractor.as_deref()) {
@@ -565,7 +618,7 @@ fn render_probed_info(
                     }
                 });
 
-                ui.add_space(6.0);
+                ui.add_space(4.0);
 
                 ui.horizontal_wrapped(|ui| {
                     if let Some(up) = info.uploader.as_deref().or(info.channel.as_deref()) {
@@ -593,7 +646,7 @@ fn render_probed_info(
                     }
                 });
 
-                ui.add_space(10.0);
+                ui.add_space(6.0);
 
                 ui.horizontal_wrapped(|ui| {
                     if !info.is_playlist {

@@ -1,9 +1,10 @@
 use futures_util::StreamExt;
 use reqwest::header::{CONTENT_LENGTH, CONTENT_RANGE, RANGE};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
@@ -98,14 +99,110 @@ pub async fn run_download_job(job: DownloadJob, tx: mpsc::UnboundedSender<Worker
     }
 }
 
+static RESERVED_PATHS: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
+
+struct ReservedPathGuard(PathBuf);
+
+impl Drop for ReservedPathGuard {
+    fn drop(&mut self) {
+        if let Some(m) = RESERVED_PATHS.get()
+            && let Ok(mut set) = m.lock()
+        {
+            set.remove(&self.0);
+        }
+    }
+}
+
+/// Atomically reserve the next unused output path across concurrent download workers.
+fn reserve_available_path(target: &Path) -> ReservedPathGuard {
+    let lock = RESERVED_PATHS.get_or_init(|| Mutex::new(HashSet::new()));
+    let mut set = lock.lock().unwrap_or_else(|e| e.into_inner());
+
+    let parent = target.parent().unwrap_or_else(|| Path::new("."));
+    let stem = target
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("output");
+    let ext = target.extension().and_then(|s| s.to_str()).unwrap_or("");
+
+    let mut idx = 1usize;
+    loop {
+        let name = if ext.is_empty() {
+            format!("{stem} ({idx})")
+        } else {
+            format!("{stem} ({idx}).{ext}")
+        };
+        let candidate = parent.join(&name);
+        let part_candidate = parent.join(format!("{name}.part"));
+        if !candidate.exists() && !part_candidate.exists() && !set.contains(&candidate) {
+            set.insert(candidate.clone());
+            return ReservedPathGuard(candidate);
+        }
+        idx += 1;
+    }
+}
+
+enum YtdlpRunOutcome {
+    Finished,
+    NeedsAutoRename(PathBuf),
+}
+
 async fn run_ytdlp_process(
     job: &DownloadJob,
     ytdlp_exe: &Path,
     tx: &mpsc::UnboundedSender<WorkerEvent>,
 ) {
+    match run_ytdlp_once(job, ytdlp_exe, &job.options, tx, true).await {
+        YtdlpRunOutcome::Finished => {}
+        YtdlpRunOutcome::NeedsAutoRename(existing_path) => {
+            let guard = reserve_available_path(&existing_path);
+            let next_path = guard.0.clone();
+            let mut retry_opts = job.options.clone();
+            if let Some(parent) = next_path.parent() {
+                retry_opts.save_dir = parent.to_path_buf();
+            }
+            let stem = next_path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("video")
+                .replace('%', "%%");
+            retry_opts.output_template = format!("{stem}.%(ext)s");
+            retry_opts.overwrite_mode = OverwriteMode::SkipExisting;
+
+            let _ = tx.send(WorkerEvent::LogLine {
+                task_id: job.task_id,
+                line: format!(
+                    "[WinYtdlp] 检测到同名文件已存在，自动重命名为: {}",
+                    next_path.display()
+                ),
+            });
+            let _ = tx.send(WorkerEvent::OutputFile {
+                task_id: job.task_id,
+                path: next_path,
+            });
+            let _ = tx.send(WorkerEvent::Progress {
+                task_id: job.task_id,
+                progress: TaskProgress {
+                    stage_label: "发现同名文件，正在自动编号重下...".to_string(),
+                    ..Default::default()
+                },
+            });
+
+            let _ = run_ytdlp_once(job, ytdlp_exe, &retry_opts, tx, false).await;
+        }
+    }
+}
+
+async fn run_ytdlp_once(
+    job: &DownloadJob,
+    ytdlp_exe: &Path,
+    options: &DownloadOptions,
+    tx: &mpsc::UnboundedSender<WorkerEvent>,
+    allow_auto_rename: bool,
+) -> YtdlpRunOutcome {
     let args = build_download_args(
         &job.url,
-        &job.options,
+        options,
         job.ffmpeg_path.as_deref(),
         false,
     );
@@ -127,7 +224,7 @@ async fn run_ytdlp_process(
                 was_paused: false,
                 was_cancelled: false,
             });
-            return;
+            return YtdlpRunOutcome::Finished;
         }
     };
 
@@ -180,13 +277,15 @@ async fn run_ytdlp_process(
     let mut detected_output_path: Option<PathBuf> = None;
     let mut was_cancelled = false;
     let mut was_paused = false;
+    let mut saw_actual_download = false;
+    let mut was_already_downloaded = false;
 
     loop {
         tokio::select! {
             _ = job.cancel_token.cancelled() => {
                 was_paused = job.pause_flag.load(Ordering::SeqCst);
                 was_cancelled = !was_paused;
-                let _ = child.kill().await;
+                terminate_child_tree(&mut child).await;
                 break;
             }
             maybe_line = line_rx.recv() => {
@@ -197,6 +296,7 @@ async fn run_ytdlp_process(
                         }
                         match parse_ytdlp_line(&line) {
                             ParsedLine::Progress(progress) => {
+                                saw_actual_download = true;
                                 let _ = tx.send(WorkerEvent::Progress {
                                     task_id: job.task_id,
                                     progress,
@@ -212,7 +312,19 @@ async fn run_ytdlp_process(
                                     line,
                                 });
                             }
-                            ParsedLine::Destination(path) | ParsedLine::AlreadyDownloaded(path) => {
+                            ParsedLine::Destination(path) => {
+                                detected_output_path = Some(path.clone());
+                                let _ = tx.send(WorkerEvent::OutputFile {
+                                    task_id: job.task_id,
+                                    path,
+                                });
+                                let _ = tx.send(WorkerEvent::LogLine {
+                                    task_id: job.task_id,
+                                    line,
+                                });
+                            }
+                            ParsedLine::AlreadyDownloaded(path) => {
+                                was_already_downloaded = true;
                                 detected_output_path = Some(path.clone());
                                 let _ = tx.send(WorkerEvent::OutputFile {
                                     task_id: job.task_id,
@@ -248,16 +360,37 @@ async fn run_ytdlp_process(
             was_paused,
             was_cancelled,
         });
-        return;
+        return YtdlpRunOutcome::Finished;
     }
 
     let exit = child.wait().await;
     match exit {
         Ok(status) if status.success() => {
+            if allow_auto_rename
+                && options.overwrite_mode == OverwriteMode::AutoRename
+                && was_already_downloaded
+                && !saw_actual_download
+                && let Some(existing_path) = detected_output_path
+            {
+                return YtdlpRunOutcome::NeedsAutoRename(existing_path);
+            }
+
             let file_size = detected_output_path
                 .as_ref()
                 .and_then(|p| std::fs::metadata(p).ok())
                 .map(|m| m.len());
+            if was_already_downloaded && !saw_actual_download {
+                let _ = tx.send(WorkerEvent::Progress {
+                    task_id: job.task_id,
+                    progress: TaskProgress {
+                        percent: 100.0,
+                        downloaded_bytes: file_size.unwrap_or(0),
+                        total_bytes: file_size,
+                        stage_label: "目标文件已存在（已跳过，未重复下载）".to_string(),
+                        ..Default::default()
+                    },
+                });
+            }
             let _ = tx.send(WorkerEvent::Finished {
                 task_id: job.task_id,
                 final_path: detected_output_path,
@@ -290,34 +423,88 @@ async fn run_ytdlp_process(
             });
         }
     }
+    YtdlpRunOutcome::Finished
+}
+
+/// Terminate a child process and its entire descendant process tree (e.g. PyInstaller worker + ffmpeg).
+async fn terminate_child_tree(child: &mut tokio::process::Child) {
+    #[cfg(windows)]
+    if let Some(pid) = child.id() {
+        let mut kill_cmd = Command::new("taskkill");
+        configure_subprocess(&mut kill_cmd);
+        kill_cmd
+            .args(["/F", "/T", "/PID", &pid.to_string()])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let _ = kill_cmd.status().await;
+    }
+    let _ = child.kill().await;
+    let _ = child.wait().await;
 }
 
 async fn run_native_http(job: &DownloadJob, tx: &mpsc::UnboundedSender<WorkerEvent>) {
     let filename = infer_filename_from_url(&job.url);
-    let final_path = job.options.save_dir.join(&filename);
-    let part_path = job.options.save_dir.join(format!("{filename}.part"));
+    let mut final_path = job.options.save_dir.join(&filename);
+    let mut part_path = job.options.save_dir.join(format!("{filename}.part"));
+
+    let mut _reserved_guard: Option<ReservedPathGuard> = None;
+    if final_path.exists() {
+        match job.options.overwrite_mode {
+            OverwriteMode::AutoRename => {
+                let guard = reserve_available_path(&final_path);
+                final_path = guard.0.clone();
+                _reserved_guard = Some(guard);
+                let new_name = final_path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(&filename);
+                part_path = job.options.save_dir.join(format!("{new_name}.part"));
+                let _ = tx.send(WorkerEvent::LogLine {
+                    task_id: job.task_id,
+                    line: format!(
+                        "[NativeHTTP] 检测到同名文件，自动重命名为: {}",
+                        final_path.display()
+                    ),
+                });
+            }
+            OverwriteMode::SkipExisting => {
+                let size = std::fs::metadata(&final_path).ok().map(|m| m.len());
+                let _ = tx.send(WorkerEvent::OutputFile {
+                    task_id: job.task_id,
+                    path: final_path.clone(),
+                });
+                let _ = tx.send(WorkerEvent::LogLine {
+                    task_id: job.task_id,
+                    line: format!("[NativeHTTP] 文件已存在，跳过下载: {}", final_path.display()),
+                });
+                let _ = tx.send(WorkerEvent::Progress {
+                    task_id: job.task_id,
+                    progress: TaskProgress {
+                        percent: 100.0,
+                        downloaded_bytes: size.unwrap_or(0),
+                        total_bytes: size,
+                        stage_label: "目标文件已存在（已跳过，未重复下载）".to_string(),
+                        ..Default::default()
+                    },
+                });
+                let _ = tx.send(WorkerEvent::Finished {
+                    task_id: job.task_id,
+                    final_path: Some(final_path),
+                    file_size: size,
+                    error: None,
+                    was_paused: false,
+                    was_cancelled: false,
+                });
+                return;
+            }
+            OverwriteMode::ForceOverwrite => {}
+        }
+    }
 
     let _ = tx.send(WorkerEvent::OutputFile {
         task_id: job.task_id,
         path: final_path.clone(),
     });
-
-    if final_path.exists() && job.options.overwrite_mode != OverwriteMode::ForceOverwrite {
-        let size = std::fs::metadata(&final_path).ok().map(|m| m.len());
-        let _ = tx.send(WorkerEvent::LogLine {
-            task_id: job.task_id,
-            line: format!("[NativeHTTP] 文件已存在，跳过下载: {}", final_path.display()),
-        });
-        let _ = tx.send(WorkerEvent::Finished {
-            task_id: job.task_id,
-            final_path: Some(final_path),
-            file_size: size,
-            error: None,
-            was_paused: false,
-            was_cancelled: false,
-        });
-        return;
-    }
 
     let mut builder = reqwest::Client::builder().user_agent("WinYtdlp/0.1 (Windows; Rust)");
     if !job.options.proxy.trim().is_empty()
@@ -341,8 +528,10 @@ async fn run_native_http(job: &DownloadJob, tx: &mpsc::UnboundedSender<WorkerEve
         }
     };
 
-    let existing_len = if job.options.overwrite_mode == OverwriteMode::ContinueOrSkip
-        && part_path.exists()
+    let existing_len = if matches!(
+        job.options.overwrite_mode,
+        OverwriteMode::AutoRename | OverwriteMode::SkipExisting
+    ) && part_path.exists()
     {
         tokio::fs::metadata(&part_path)
             .await

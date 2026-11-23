@@ -1,7 +1,7 @@
 use std::path::Path;
 
 use crate::config::{DownloadOptions, OverwriteMode, PlaylistMode, QualityPreset, SponsorBlockMode};
-use crate::models::has_list_param;
+use crate::models::{extract_url_query_param, has_list_param};
 
 /// Internal marker prefix used with `--progress-template` for structured telemetry parsing.
 pub const PROGRESS_MARKER: &str = "__WINYTDLP__";
@@ -64,6 +64,12 @@ pub fn build_download_args(
     append_subtitle_metadata_args(&mut args, options);
     append_sponsorblock_and_cut_args(&mut args, options);
     append_playlist_args(&mut args, options);
+    if options.playlist_mode == PlaylistMode::Auto
+        && has_list_param(url)
+        && extract_url_query_param(url, "v").is_some()
+    {
+        args.push("--no-playlist".to_string());
+    }
     append_network_auth_args(&mut args, options, true);
 
     if !options.extra_args.trim().is_empty() {
@@ -166,10 +172,17 @@ fn append_output_args(args: &mut Vec<String>, options: &DownloadOptions, url: &s
 
     let tpl = options.output_template.trim();
     if !tpl.is_empty() {
-        let effective_tpl = if tpl == "%(title)s [%(id)s].%(ext)s"
-            && crate::engine::prober::looks_like_direct_media_url(url)
-        {
-            "%(title)s.%(ext)s"
+        let effective_tpl = if tpl == "%(title)s [%(id)s].%(ext)s" {
+            if crate::engine::prober::looks_like_direct_media_url(url) {
+                "%(title)s.%(ext)s"
+            } else {
+                match options.quality_preset {
+                    QualityPreset::CustomFormat => "%(title)s [%(id)s] [%(format_id)s].%(ext)s",
+                    QualityPreset::Compat1080p => "%(title)s [%(id)s] [1080p].%(ext)s",
+                    QualityPreset::BestMkv4K => "%(title)s [%(id)s] [4K].%(ext)s",
+                    _ => tpl,
+                }
+            }
         } else {
             tpl
         };
@@ -182,15 +195,12 @@ fn append_output_args(args: &mut Vec<String>, options: &DownloadOptions, url: &s
     }
 
     match options.overwrite_mode {
-        OverwriteMode::ContinueOrSkip => {
+        OverwriteMode::AutoRename | OverwriteMode::SkipExisting => {
             args.push("--continue".to_string());
             args.push("--no-overwrites".to_string());
         }
         OverwriteMode::ForceOverwrite => {
             args.push("--force-overwrites".to_string());
-        }
-        OverwriteMode::NoClobber => {
-            args.push("--no-overwrites".to_string());
         }
     }
 }

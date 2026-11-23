@@ -35,6 +35,17 @@ pub enum EngineEvent {
         seq: u64,
         result: Box<Result<VideoInfo, String>>,
     },
+    EnqueueValidated {
+        url: String,
+        title: String,
+        extractor: Option<String>,
+        thumbnail: Option<String>,
+        options: Box<DownloadOptions>,
+    },
+    EnqueueRejected {
+        url: String,
+        reason: String,
+    },
     ClipboardUrlDetected(String),
     Worker(WorkerEvent),
     HistoryLoaded(Vec<HistoryRecord>),
@@ -104,6 +115,7 @@ pub struct EngineHandle {
     gate: Arc<ConcurrencyGate>,
     history: Arc<tokio::sync::OnceCell<Option<HistoryStore>>>,
     clipboard_monitor: Arc<AtomicBool>,
+    ignored_clipboard_text: Arc<Mutex<Option<String>>>,
 }
 
 impl EngineHandle {
@@ -127,6 +139,7 @@ impl EngineHandle {
                 gate: Arc::new(ConcurrencyGate::new(max_concurrent)),
                 history: Arc::new(tokio::sync::OnceCell::new()),
                 clipboard_monitor: Arc::new(AtomicBool::new(false)),
+                ignored_clipboard_text: Arc::new(Mutex::new(None)),
             },
             event_rx,
         ))
@@ -134,6 +147,12 @@ impl EngineHandle {
 
     pub fn set_clipboard_monitor(&self, enabled: bool) {
         self.clipboard_monitor.store(enabled, Ordering::SeqCst);
+    }
+
+    pub fn ignore_clipboard_text(&self, text: String) {
+        if let Ok(mut guard) = self.ignored_clipboard_text.lock() {
+            *guard = Some(text);
+        }
     }
 
     pub fn start_clipboard_watcher(&self, initial_enabled: bool, initial_text: String) {
@@ -176,6 +195,23 @@ impl EngineHandle {
                     continue;
                 }
                 last_text = text.clone();
+
+                let is_self_copied = this
+                    .ignored_clipboard_text
+                    .lock()
+                    .ok()
+                    .and_then(|mut g| {
+                        if g.as_deref() == Some(text.as_str()) {
+                            *g = None;
+                            Some(true)
+                        } else {
+                            None
+                        }
+                    })
+                    .unwrap_or(false);
+                if is_self_copied {
+                    continue;
+                }
 
                 if let Some(url) = extract_url_from_text(&text)
                     && is_supported_clipboard_media_url(&url)
@@ -266,6 +302,34 @@ impl EngineHandle {
                 seq,
                 result: Box::new(result),
             });
+        });
+    }
+
+    pub fn validate_and_prepare_enqueue(
+        &self,
+        url: String,
+        options: DownloadOptions,
+        ytdlp_path: Option<PathBuf>,
+    ) {
+        let this = self.clone();
+        self.runtime.spawn(async move {
+            match prober::validate_media_url(&url, &options, ytdlp_path.as_deref()).await {
+                Ok((title, extractor, thumbnail, _kind)) => {
+                    this.emit(EngineEvent::EnqueueValidated {
+                        url,
+                        title,
+                        extractor,
+                        thumbnail,
+                        options: Box::new(options),
+                    });
+                }
+                Err(e) => {
+                    this.emit(EngineEvent::EnqueueRejected {
+                        url,
+                        reason: e.to_string(),
+                    });
+                }
+            }
         });
     }
 

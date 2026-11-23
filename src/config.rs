@@ -51,23 +51,24 @@ impl QualityPreset {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum OverwriteMode {
-    ContinueOrSkip,
+    AutoRename,
+    #[serde(alias = "ContinueOrSkip", alias = "NoClobber")]
+    SkipExisting,
     ForceOverwrite,
-    NoClobber,
 }
 
 impl OverwriteMode {
     pub const ALL: [OverwriteMode; 3] = [
-        OverwriteMode::ContinueOrSkip,
+        OverwriteMode::AutoRename,
+        OverwriteMode::SkipExisting,
         OverwriteMode::ForceOverwrite,
-        OverwriteMode::NoClobber,
     ];
 
     pub fn label(self) -> &'static str {
         match self {
-            OverwriteMode::ContinueOrSkip => "断点续传并跳过已存在",
-            OverwriteMode::ForceOverwrite => "强制覆盖已有文件",
-            OverwriteMode::NoClobber => "绝不覆盖 (--no-overwrites)",
+            OverwriteMode::AutoRename => "自动添加序号另存 (如 (1)，默认)",
+            OverwriteMode::SkipExisting => "跳过已存在文件 (未完成则续传)",
+            OverwriteMode::ForceOverwrite => "覆盖已有文件 (--force-overwrites)",
         }
     }
 }
@@ -260,7 +261,7 @@ impl Default for DownloadOptions {
             save_dir,
             output_template: "%(title)s [%(id)s].%(ext)s".to_string(),
             windows_filenames: true,
-            overwrite_mode: OverwriteMode::ContinueOrSkip,
+            overwrite_mode: OverwriteMode::AutoRename,
             quality_preset: QualityPreset::BestMp4,
             custom_format_expr: String::new(),
             selected_video_format_id: None,

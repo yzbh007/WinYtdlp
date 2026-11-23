@@ -90,6 +90,119 @@ pub async fn probe_media(
     )
 }
 
+pub fn is_valid_http_url(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if let Ok(parsed) = reqwest::Url::parse(trimmed) {
+        matches!(parsed.scheme(), "http" | "https") && parsed.host_str().is_some()
+    } else {
+        false
+    }
+}
+
+/// Lightweight pre-check before enqueueing an unprobed URL: verifies it is a valid media link
+/// and fetches its title + extractor without downloading or serializing full format lists.
+pub async fn validate_media_url(
+    url: &str,
+    options: &DownloadOptions,
+    ytdlp_path: Option<&Path>,
+) -> anyhow::Result<(String, Option<String>, Option<String>, EngineKind)> {
+    let trimmed = url.trim();
+    if !is_valid_http_url(trimmed) {
+        anyhow::bail!("请输入有效的 http:// 或 https:// 链接");
+    }
+
+    if let Some(exe) = ytdlp_path {
+        let mut args = vec![
+            "--no-playlist".to_string(),
+            "--simulate".to_string(),
+            "--no-warnings".to_string(),
+            "--encoding".to_string(),
+            "utf-8".to_string(),
+            "--print".to_string(),
+            "%(title)s\t%(extractor_key)s\t%(thumbnail)s".to_string(),
+        ];
+        if let Some(browser) = options.cookie_browser.as_cli_value() {
+            args.push("--cookies-from-browser".to_string());
+            args.push(browser.to_string());
+        }
+        if !options.cookies_file.trim().is_empty() {
+            args.push("--cookies".to_string());
+            args.push(options.cookies_file.trim().to_string());
+        }
+        if !options.proxy.trim().is_empty() {
+            args.push("--proxy".to_string());
+            args.push(options.proxy.trim().to_string());
+        }
+        args.push(trimmed.to_string());
+
+        let mut cmd = Command::new(exe);
+        configure_subprocess(&mut cmd);
+        cmd.args(&args)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        let output = cmd.output().await?;
+        if output.status.success() {
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            if let Some(line) = stdout.lines().find(|l| !l.trim().is_empty()) {
+                let mut parts = line.splitn(3, '\t');
+                let raw_title = parts.next().unwrap_or("").trim();
+                let raw_ext = parts.next().unwrap_or("").trim();
+                let raw_thumb = parts.next().unwrap_or("").trim();
+                let title = if raw_title.is_empty() || raw_title == "NA" {
+                    trimmed.to_string()
+                } else {
+                    raw_title.to_string()
+                };
+                let extractor =
+                    (!raw_ext.is_empty() && raw_ext != "NA").then(|| raw_ext.to_string());
+                let thumbnail = (!raw_thumb.is_empty()
+                    && raw_thumb != "NA"
+                    && (raw_thumb.starts_with("http://") || raw_thumb.starts_with("https://")))
+                .then(|| raw_thumb.to_string());
+                return Ok((title, extractor, thumbnail, EngineKind::YtDlp));
+            }
+            return Ok((trimmed.to_string(), None, None, EngineKind::YtDlp));
+        }
+
+        if looks_like_direct_media_url(trimmed)
+            && let Ok(direct) = probe_direct_http(trimmed, options).await
+        {
+            return Ok((
+                direct.title,
+                direct.extractor_key,
+                direct.thumbnail,
+                EngineKind::NativeHttp,
+            ));
+        }
+
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        let reason = if stderr.is_empty() {
+            format!("无法解析该链接 (退出码 {:?})", output.status.code())
+        } else {
+            stderr
+                .lines()
+                .rev()
+                .find(|l| !l.trim().is_empty())
+                .unwrap_or(&stderr)
+                .to_string()
+        };
+        anyhow::bail!("{reason}");
+    }
+
+    if looks_like_direct_media_url(trimmed) {
+        let direct = probe_direct_http(trimmed, options).await?;
+        return Ok((
+            direct.title,
+            direct.extractor_key,
+            direct.thumbnail,
+            EngineKind::NativeHttp,
+        ));
+    }
+
+    anyhow::bail!("未检测到 yt-dlp.exe 内核，无法解析网页链接")
+}
+
 pub fn looks_like_direct_media_url(url: &str) -> bool {
     let lower = url.to_ascii_lowercase();
     let base = lower.split('?').next().unwrap_or(&lower);

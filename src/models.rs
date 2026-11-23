@@ -381,9 +381,17 @@ impl VideoInfo {
                     .get("format_note")
                     .and_then(|v| v.as_str())
                     .map(|s| s.to_string());
+                let has_v = vcodec
+                    .as_deref()
+                    .is_some_and(|v| !v.is_empty() && v != "none");
+                let has_a = acodec
+                    .as_deref()
+                    .is_some_and(|a| !a.is_empty() && a != "none");
                 if ext == "mhtml"
-                    || format_note.as_deref() == Some("storyboard")
-                    || (vcodec.as_deref() == Some("none") && acodec.as_deref() == Some("none"))
+                    || format_note
+                        .as_deref()
+                        .is_some_and(|n| n.eq_ignore_ascii_case("storyboard"))
+                    || (!has_v && !has_a)
                 {
                     continue;
                 }

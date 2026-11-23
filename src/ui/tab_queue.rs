@@ -174,8 +174,19 @@ pub fn render_queue_tab(
                             );
                         }
 
-                        let (status_fg, status_bg) = status_colors(&task.status, palette);
-                        badge(ui, &task.status.display_label(), status_fg, status_bg);
+                        let is_skipped = matches!(task.status, TaskStatus::Completed)
+                            && task.progress.stage_label.contains("已跳过");
+                        let (status_fg, status_bg) = if is_skipped {
+                            (palette.warning, palette.warning.gamma_multiply(0.16))
+                        } else {
+                            status_colors(&task.status, palette)
+                        };
+                        let status_text = if is_skipped {
+                            "已存在/跳过".to_string()
+                        } else {
+                            task.status.display_label()
+                        };
+                        badge(ui, &status_text, status_fg, status_bg);
 
                         if let Some(ext) = &task.extractor {
                             badge(ui, ext, palette.text_secondary, palette.bg_card_elevated);
@@ -207,7 +218,10 @@ pub fn render_queue_tab(
             ui.add_space(8.0);
 
             // Progress bar
+            let is_skipped = matches!(task.status, TaskStatus::Completed)
+                && task.progress.stage_label.contains("已跳过");
             let bar_color = match &task.status {
+                TaskStatus::Completed if is_skipped => palette.warning,
                 TaskStatus::Completed => palette.success,
                 TaskStatus::Failed(_) => palette.danger,
                 TaskStatus::FileLocked { .. } => palette.warning,
@@ -223,15 +237,12 @@ pub fn render_queue_tab(
             } else {
                 task.progress.percent
             };
-            let overlay = format!(
-                "{:.1}%  •  {}",
-                pct_display,
-                if matches!(task.status, TaskStatus::Completed) {
-                    "全部完成"
-                } else {
-                    &task.progress.stage_label
-                }
-            );
+            let stage_txt = if matches!(task.status, TaskStatus::Completed) && !is_skipped {
+                "全部完成"
+            } else {
+                &task.progress.stage_label
+            };
+            let overlay = format!("{pct_display:.1}%  •  {stage_txt}");
             custom_progress_bar(ui, palette, pct_display, bar_color, &overlay);
 
             ui.add_space(6.0);
