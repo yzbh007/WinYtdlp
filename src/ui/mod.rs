@@ -205,12 +205,14 @@ impl WinYtdlpApp {
                     thumbnail,
                     options,
                 } => {
+                    self.probe_state.direct_enqueuing = false;
                     let display_title = title.clone();
                     self.enqueue_task(url, title, extractor, thumbnail, *options);
                     self.tab = AppTab::Queue;
                     self.show_toast(format!("已加入下载队列: {display_title}"));
                 }
                 EngineEvent::EnqueueRejected { url, reason } => {
+                    self.probe_state.direct_enqueuing = false;
                     if self.probe_state.url_input.trim() == url {
                         self.probe_state.probe_error = Some(reason.clone());
                     }
@@ -362,6 +364,13 @@ impl WinYtdlpApp {
         self.probe_state.probing = true;
         self.probe_state.probe_seq = self.probe_state.probe_seq.wrapping_add(1);
         self.probe_state.probe_error = None;
+        self.probe_state.show_stream_selector = false;
+        if self.config.default_options.selected_video_format_id.is_some()
+            || self.config.default_options.selected_audio_format_id.is_some()
+        {
+            self.config.default_options.selected_video_format_id = None;
+            self.config.default_options.selected_audio_format_id = None;
+        }
         self.engine.probe(
             self.probe_state.probe_seq,
             url,
@@ -781,6 +790,7 @@ impl WinYtdlpApp {
                     if title == url {
                         if self.binaries.ytdlp_path.is_none() && !looks_like_direct_media_url(&url)
                         {
+                            self.probe_state.direct_enqueuing = false;
                             self.show_toast("未检测到 yt-dlp.exe，请前往「内核与历史」一键安装");
                             self.tab = AppTab::Toolbox;
                         } else {

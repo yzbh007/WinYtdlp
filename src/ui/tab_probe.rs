@@ -10,7 +10,7 @@ use crate::models::{
 };
 use crate::ui::theme::{
     Palette, badge, card_frame, elevated_card_frame, primary_button, primary_button_enabled,
-    secondary_button,
+    secondary_button, secondary_button_enabled,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -61,10 +61,12 @@ pub struct ProbeTabState {
     pub batch_urls_input: String,
     pub show_batch_box: bool,
     pub probing: bool,
+    pub direct_enqueuing: bool,
     pub probe_seq: u64,
     pub probe_error: Option<String>,
     pub probed_info: Option<VideoInfo>,
     pub stream_filter: StreamFilter,
+    pub show_stream_selector: bool,
 }
 
 impl Default for ProbeTabState {
@@ -74,10 +76,12 @@ impl Default for ProbeTabState {
             batch_urls_input: String::new(),
             show_batch_box: false,
             probing: false,
+            direct_enqueuing: false,
             probe_seq: 0,
             probe_error: None,
             probed_info: None,
             stream_filter: StreamFilter::All,
+            show_stream_selector: false,
         }
     }
 }
@@ -124,7 +128,17 @@ pub fn render_probe_tab(
         let has_clear = !state.url_input.is_empty()
             || state.probed_info.is_some()
             || state.probe_error.is_some();
-        let reserved_btns_w = if has_clear { 280.0 } else { 215.0 };
+        let has_matching_probe = state.probed_info.as_ref().is_some_and(|i| {
+            let trimmed = state.url_input.trim();
+            !trimmed.is_empty() && i.webpage_url == trimmed
+        });
+        let show_direct_enqueue = !has_matching_probe;
+        let reserved_btns_w = match (show_direct_enqueue, has_clear) {
+            (true, true) => 300.0,
+            (true, false) => 235.0,
+            (false, true) => 175.0,
+            (false, false) => 110.0,
+        };
         let single_row = avail_w >= reserved_btns_w + 220.0;
 
         let render_url_input = |ui: &mut egui::Ui, url_input: &mut String, width: f32| -> bool {
@@ -143,51 +157,50 @@ pub fn render_probe_tab(
                                   options: &mut DownloadOptions,
                                   actions: &mut Vec<ProbeAction>,
                                   enter_pressed: bool| {
-            let can_probe = !state.probing && !state.url_input.trim().is_empty();
+            let can_probe =
+                !state.probing && !state.direct_enqueuing && !state.url_input.trim().is_empty();
             if primary_button_enabled(ui, palette, "解析媒体", can_probe).clicked()
                 || (enter_pressed && can_probe)
             {
                 actions.push(ProbeAction::StartProbe(state.url_input.trim().to_string()));
             }
 
-            if secondary_button(ui, palette, "加入下载队列").clicked()
-                && !state.url_input.trim().is_empty()
-            {
-                let url = state.url_input.trim().to_string();
-                if !is_valid_http_url(&url) {
-                    actions.push(ProbeAction::ShowToast(
-                        "请输入有效的 http:// 或 https:// 链接".to_string(),
-                    ));
-                } else if let Some(info) = state
-                    .probed_info
-                    .as_ref()
-                    .filter(|i| !i.is_playlist && (i.webpage_url == url || state.url_input.trim() == url))
-                {
-                    actions.push(ProbeAction::EnqueueSingle {
-                        url: info.webpage_url.clone(),
-                        title: info.title.clone(),
-                        extractor: info.extractor_key.clone().or(info.extractor.clone()),
-                        thumbnail: info.thumbnail.clone(),
-                        options: Box::new(options.clone()),
-                    });
+            if show_direct_enqueue {
+                let can_direct =
+                    !state.direct_enqueuing && !state.probing && !state.url_input.trim().is_empty();
+                let direct_label = if state.direct_enqueuing {
+                    "校验中..."
                 } else {
-                    actions.push(ProbeAction::EnqueueSingle {
-                        title: url.clone(),
-                        url,
-                        extractor: None,
-                        thumbnail: None,
-                        options: Box::new(options.clone()),
-                    });
+                    "不解析直接下载"
+                };
+                if secondary_button_enabled(ui, palette, direct_label, can_direct).clicked() {
+                    let url = state.url_input.trim().to_string();
+                    if !is_valid_http_url(&url) {
+                        actions.push(ProbeAction::ShowToast(
+                            "请输入有效的 http:// 或 https:// 链接".to_string(),
+                        ));
+                    } else {
+                        state.direct_enqueuing = true;
+                        actions.push(ProbeAction::EnqueueSingle {
+                            title: url.clone(),
+                            url,
+                            extractor: None,
+                            thumbnail: None,
+                            options: Box::new(options.clone()),
+                        });
+                    }
                 }
             }
 
             if has_clear && secondary_button(ui, palette, "清空").clicked() {
                 state.url_input.clear();
                 state.probing = false;
+                state.direct_enqueuing = false;
                 state.probe_seq = state.probe_seq.wrapping_add(1);
                 state.probe_error = None;
                 state.probed_info = None;
                 state.stream_filter = StreamFilter::All;
+                state.show_stream_selector = false;
                 options.selected_video_format_id = None;
                 options.selected_audio_format_id = None;
             }
@@ -201,8 +214,7 @@ pub fn render_probe_tab(
                 render_url_buttons(ui, state, options, &mut actions, enter_pressed);
             });
         } else {
-            let enter_pressed =
-                render_url_input(ui, &mut state.url_input, ui.available_width());
+            let enter_pressed = render_url_input(ui, &mut state.url_input, ui.available_width());
             ui.add_space(6.0);
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().interact_size.y = 32.0;
@@ -221,7 +233,9 @@ pub fn render_probe_tab(
                 egui::TextEdit::multiline(&mut state.batch_urls_input)
                     .desired_rows(4)
                     .desired_width(f32::INFINITY)
-                    .hint_text("https://www.youtube.com/watch?v=...\nhttps://www.bilibili.com/video/BV..."),
+                    .hint_text(
+                        "https://www.youtube.com/watch?v=...\nhttps://www.bilibili.com/video/BV...",
+                    ),
             );
             ui.horizontal(|ui| {
                 if primary_button(ui, palette, "全部加入下载队列").clicked() {
@@ -289,9 +303,11 @@ pub fn render_probe_tab(
                     palette.warning.gamma_multiply(0.15),
                 );
                 ui.label(
-                    RichText::new("直链媒体可直接下载；如需解析 YouTube/B站 等网页请一键安装内核：")
-                        .size(12.5)
-                        .color(palette.text_secondary),
+                    RichText::new(
+                        "直链媒体可直接下载；如需解析 YouTube/B站 等网页请一键安装内核：",
+                    )
+                    .size(12.5)
+                    .color(palette.text_secondary),
                 );
                 if secondary_button(ui, palette, "前往内核与历史安装").clicked() {
                     actions.push(ProbeAction::OpenToolbox);
@@ -304,21 +320,18 @@ pub fn render_probe_tab(
 
     // 2. Quality Preset Selector Cards
     card_frame(palette).show(ui, |ui| {
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label(
                 RichText::new("快捷画质与格式预设")
                     .size(15.0)
                     .strong()
                     .color(palette.text_primary),
             );
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                badge(
-                    ui,
-                    &format!("当前: {}", options.format_summary()),
-                    palette.accent,
-                    palette.accent_soft,
-                );
-            });
+            ui.label(
+                RichText::new("默认自动匹配最佳音画，选中后即可直接下载，无需手动挑流")
+                    .size(12.0)
+                    .color(palette.text_muted),
+            );
         });
         ui.add_space(8.0);
 
@@ -434,6 +447,9 @@ pub fn render_probe_tab(
 
                         if !disabled && resp.clicked() {
                             options.apply_preset(preset);
+                            if preset == QualityPreset::CustomFormat {
+                                state.show_stream_selector = true;
+                            }
                         }
                     }
                 });
@@ -480,6 +496,7 @@ pub fn render_probe_tab(
             info,
             &mut state.url_input,
             &mut state.stream_filter,
+            &mut state.show_stream_selector,
             options,
             &mut actions,
         );
@@ -512,52 +529,83 @@ fn render_probed_info(
     info: &mut VideoInfo,
     url_input: &mut String,
     stream_filter: &mut StreamFilter,
+    show_stream_selector: &mut bool,
     options: &mut DownloadOptions,
     actions: &mut Vec<ProbeAction>,
 ) {
-    // Metadata card
-    card_frame(palette).show(ui, |ui| {
-        ui.horizontal(|ui| {
-            // Thumbnail block
-            let thumb_size = Vec2::new(276.0, 155.0);
-            egui::Frame::NONE
-                .fill(palette.bg_card_elevated)
-                .stroke(Stroke::new(1.0, palette.border))
-                .corner_radius(CornerRadius::same(10))
-                .show(ui, |ui| {
-                    ui.set_min_size(thumb_size);
-                    ui.set_max_size(thumb_size);
-                    if let Some(thumb) = &info.thumbnail {
-                        ui.add(
-                            egui::Image::from_uri(thumb)
-                                .fit_to_exact_size(thumb_size)
-                                .corner_radius(CornerRadius::same(9)),
-                        );
-                    } else {
-                        ui.centered_and_justified(|ui| {
-                            ui.label(
-                                RichText::new(
-                                    info.extractor_key
-                                        .as_deref()
-                                        .unwrap_or("MEDIA"),
-                                )
-                                .size(16.0)
-                                .strong()
-                                .color(palette.text_muted),
+    let video_only_without_audio: Option<String> = if options.quality_preset
+        == QualityPreset::CustomFormat
+        && options.custom_format_expr.trim().is_empty()
+        && options.selected_audio_format_id.is_none()
+    {
+        options.selected_video_format_id.as_ref().and_then(|vid| {
+            info.formats
+                .iter()
+                .find(|f| f.format_id == *vid && f.is_video_only())
+                .map(|_| vid.clone())
+        })
+    } else {
+        None
+    };
+
+    // Metadata card (fixed 748px outer width, capped to available width on narrow windows)
+    const METADATA_CARD_WIDTH: f32 = 748.0;
+    let card_outer_w = ui.available_width().min(METADATA_CARD_WIDTH);
+    ui.vertical(|ui| {
+        ui.set_width(card_outer_w);
+        ui.set_max_width(card_outer_w);
+        card_frame(palette).show(ui, |ui| {
+            let inner_w = ui.available_width();
+            ui.set_width(inner_w);
+            ui.set_max_width(inner_w);
+            ui.horizontal(|ui| {
+                // Thumbnail block
+                let thumb_size = Vec2::new(276.0, 155.0);
+                egui::Frame::NONE
+                    .fill(palette.bg_card_elevated)
+                    .stroke(Stroke::new(1.0, palette.border))
+                    .corner_radius(CornerRadius::same(10))
+                    .show(ui, |ui| {
+                        ui.set_min_size(thumb_size);
+                        ui.set_max_size(thumb_size);
+                        if let Some(thumb) = &info.thumbnail {
+                            ui.add(
+                                egui::Image::from_uri(thumb)
+                                    .fit_to_exact_size(thumb_size)
+                                    .corner_radius(CornerRadius::same(9)),
                             );
-                        });
-                    }
-                });
+                        } else {
+                            ui.centered_and_justified(|ui| {
+                                ui.label(
+                                    RichText::new(
+                                        info.extractor_key
+                                            .as_deref()
+                                            .unwrap_or("MEDIA"),
+                                    )
+                                    .size(16.0)
+                                    .strong()
+                                    .color(palette.text_muted),
+                                );
+                            });
+                        }
+                    });
 
-            ui.add_space(12.0);
+                ui.add_space(12.0);
 
-            ui.vertical(|ui| {
-                ui.label(
-                    RichText::new(&info.title)
-                        .size(17.0)
-                        .strong()
-                        .color(palette.text_primary),
-                );
+                let right_w =
+                    (inner_w - thumb_size.x - 12.0 - ui.spacing().item_spacing.x * 2.0).max(160.0);
+                ui.vertical(|ui| {
+                    ui.set_width(right_w);
+                    ui.set_max_width(right_w);
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(&info.title)
+                                .size(17.0)
+                                .strong()
+                                .color(palette.text_primary),
+                        )
+                        .wrap(),
+                    );
                 ui.add_space(2.0);
 
                 ui.horizontal_wrapped(|ui| {
@@ -649,6 +697,7 @@ fn render_probed_info(
                 ui.add_space(6.0);
 
                 ui.horizontal_wrapped(|ui| {
+                    let plan_summary = options.format_summary();
                     if !info.is_playlist {
                         let mut effective_opts = options.clone();
                         if info.id == info.title
@@ -656,7 +705,9 @@ fn render_probed_info(
                         {
                             effective_opts.output_template = "%(title)s.%(ext)s".to_string();
                         }
-                        if primary_button(ui, palette, "按当前方案立即下载").clicked() {
+                        if primary_button(ui, palette, &format!("立即下载 · {plan_summary}"))
+                            .clicked()
+                        {
                             actions.push(ProbeAction::EnqueueSingle {
                                 url: info.webpage_url.clone(),
                                 title: info.title.clone(),
@@ -671,7 +722,7 @@ fn render_probed_info(
                         if primary_button(
                             ui,
                             palette,
-                            &format!("下载已选列表条目 ({selected_count} 项)"),
+                            &format!("下载已选 {selected_count} 项 · {plan_summary}"),
                         )
                         .clicked()
                             && selected_count > 0
@@ -683,8 +734,30 @@ fn render_probed_info(
                         }
                     }
                 });
+
+                if let Some(vid) = &video_only_without_audio {
+                    ui.add_space(6.0);
+                    egui::Frame::NONE
+                        .fill(palette.warning.gamma_multiply(0.12))
+                        .stroke(Stroke::new(1.0, palette.warning.gamma_multiply(0.45)))
+                        .corner_radius(CornerRadius::same(6))
+                        .inner_margin(egui::Margin::symmetric(10, 6))
+                        .show(ui, |ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(format!(
+                                        "⚠ 当前仅选择了纯视频流 (#{vid})，未选择音频流，下载出的视频将没有声音。如需声音请在下方再选一条「纯音频流」，或切回上方画质预设。"
+                                    ))
+                                    .size(12.0)
+                                    .color(palette.warning),
+                                )
+                                .wrap(),
+                            );
+                        });
+                }
             });
         });
+    });
     });
 
     ui.add_space(10.0);
@@ -784,38 +857,72 @@ fn render_probed_info(
         }
     }
 
-    // Stream format selector table
+    // Stream format selector table (collapsed by default so presets stay primary)
     if !info.formats.is_empty() {
         card_frame(palette).show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
-                ui.label(
-                    RichText::new(format!("音视频流选择器 (共 {} 条)", info.formats.len()))
-                        .size(15.0)
-                        .strong()
-                        .color(palette.text_primary),
-                );
-                ui.add_space(8.0);
-                for flt in StreamFilter::ALL {
-                    let active = *stream_filter == flt;
-                    let btn = egui::Button::new(RichText::new(flt.label()).size(12.0).color(
-                        if active {
-                            palette.accent_fg
+                let arrow = if *show_stream_selector { "▾" } else { "▸" };
+                let header_resp = ui
+                    .add(
+                        egui::Label::new(
+                            RichText::new(format!(
+                                "{arrow} 高级：音视频流选择器 (共 {} 条)",
+                                info.formats.len()
+                            ))
+                            .size(15.0)
+                            .strong()
+                            .color(palette.text_primary),
+                        )
+                        .sense(egui::Sense::click()),
+                    )
+                    .on_hover_cursor(egui::CursorIcon::PointingHand);
+                if header_resp.clicked() {
+                    *show_stream_selector = !*show_stream_selector;
+                }
+
+                if *show_stream_selector {
+                    ui.add_space(8.0);
+                    for flt in StreamFilter::ALL {
+                        let active = *stream_filter == flt;
+                        let btn = egui::Button::new(RichText::new(flt.label()).size(12.0).color(
+                            if active {
+                                palette.accent_fg
+                            } else {
+                                palette.text_secondary
+                            },
+                        ))
+                        .fill(if active {
+                            palette.accent
                         } else {
-                            palette.text_secondary
-                        },
-                    ))
-                    .fill(if active {
-                        palette.accent
-                    } else {
-                        palette.bg_card_elevated
-                    })
-                    .corner_radius(CornerRadius::same(6));
-                    if ui.add(btn).clicked() {
-                        *stream_filter = flt;
+                            palette.bg_card_elevated
+                        })
+                        .corner_radius(CornerRadius::same(6));
+                        if ui.add(btn).clicked() {
+                            *stream_filter = flt;
+                        }
                     }
+                } else {
+                    ui.label(
+                        RichText::new("默认已按上方预设自动匹配最佳音画，通常无需手动挑选")
+                            .size(12.0)
+                            .color(palette.text_muted),
+                    );
                 }
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if secondary_button(
+                        ui,
+                        palette,
+                        if *show_stream_selector {
+                            "收起"
+                        } else {
+                            "展开流列表"
+                        },
+                    )
+                    .clicked()
+                    {
+                        *show_stream_selector = !*show_stream_selector;
+                    }
                     if (options.selected_video_format_id.is_some()
                         || options.selected_audio_format_id.is_some())
                         && secondary_button(ui, palette, "清除自选流").clicked()
@@ -825,6 +932,32 @@ fn render_probed_info(
                     }
                 });
             });
+
+            if !*show_stream_selector {
+                return;
+            }
+
+            if let Some(vid) = &video_only_without_audio {
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    badge(
+                        ui,
+                        &format!("提示: 已选纯视频流 #{vid}（无声音）"),
+                        palette.warning,
+                        palette.warning.gamma_multiply(0.15),
+                    );
+                    ui.label(
+                        RichText::new("如需合并音轨，请再选择一条纯音频流：")
+                            .size(12.0)
+                            .color(palette.text_secondary),
+                    );
+                    if *stream_filter != StreamFilter::AudioOnly
+                        && secondary_button(ui, palette, "筛选纯音频流").clicked()
+                    {
+                        *stream_filter = StreamFilter::AudioOnly;
+                    }
+                });
+            }
 
             ui.add_space(6.0);
 
@@ -891,11 +1024,23 @@ fn render_probed_info(
                                 body.row(28.0, |mut row| {
                                     row.col(|ui| {
                                         let label = if fmt.is_combined() {
-                                            if is_sel_v { "✓ 已选组合" } else { "选择" }
+                                            if is_sel_v {
+                                                "✓ 已选组合"
+                                            } else {
+                                                "选择"
+                                            }
                                         } else if fmt.is_video_only() {
-                                            if is_sel_v { "✓ 视频流" } else { "设为视频" }
+                                            if is_sel_v {
+                                                "✓ 视频流"
+                                            } else {
+                                                "设为视频"
+                                            }
                                         } else if fmt.is_audio_only() {
-                                            if is_sel_a { "✓ 音频流" } else { "设为音频" }
+                                            if is_sel_a {
+                                                "✓ 音频流"
+                                            } else {
+                                                "设为音频"
+                                            }
                                         } else {
                                             "选择"
                                         };
@@ -946,9 +1091,7 @@ fn render_probed_info(
                                             palette.text_muted
                                         };
                                         ui.label(
-                                            RichText::new(fmt.kind_label())
-                                                .size(11.5)
-                                                .color(color),
+                                            RichText::new(fmt.kind_label()).size(11.5).color(color),
                                         );
                                     });
 
@@ -996,10 +1139,7 @@ fn render_probed_info(
                                     });
 
                                     row.col(|ui| {
-                                        let note = fmt
-                                            .format_note
-                                            .as_deref()
-                                            .unwrap_or("-");
+                                        let note = fmt.format_note.as_deref().unwrap_or("-");
                                         ui.label(
                                             RichText::new(note)
                                                 .size(11.5)
