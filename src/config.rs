@@ -306,6 +306,10 @@ impl DownloadOptions {
     /// Apply a `QualityPreset` cleanly onto format/audio fields.
     pub fn apply_preset(&mut self, preset: QualityPreset) {
         self.quality_preset = preset;
+        if preset != QualityPreset::CustomFormat {
+            self.selected_video_format_id = None;
+            self.selected_audio_format_id = None;
+        }
         match preset {
             QualityPreset::BestMp4 => {
                 self.audio_extract = false;

@@ -72,7 +72,7 @@ pub async fn probe_media(
                 .unwrap_or(&stderr)
                 .to_string()
         };
-        anyhow::bail!("yt-dlp 解析失败: {reason}");
+        anyhow::bail!("{reason}");
     }
 
     if looks_like_direct_media_url(trimmed) {

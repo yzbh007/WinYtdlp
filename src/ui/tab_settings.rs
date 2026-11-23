@@ -236,6 +236,10 @@ fn render_output_panel(
             &mut config.default_options.windows_filenames,
             "强制兼容 Windows 安全文件名 (--windows-filenames)",
         );
+        ui.checkbox(
+            &mut config.clipboard_monitor,
+            "剪贴板链接自动监听（自动捕获视频/媒体链接并解析）",
+        );
 
         ui.horizontal(|ui| {
             ui.spacing_mut().interact_size.y = ROW_HEIGHT;

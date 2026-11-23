@@ -13,10 +13,10 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
 use crate::command_builder::{build_download_args, format_command_preview};
-use crate::config::{AppConfig, DownloadOptions};
+use crate::config::{AppConfig, DownloadOptions, QualityPreset};
 use crate::engine::downloader::WorkerEvent;
 use crate::engine::prober::looks_like_direct_media_url;
-use crate::engine::{EngineEvent, EngineHandle, extract_url_from_text};
+use crate::engine::{EngineEvent, EngineHandle};
 use crate::models::{
     BinaryStatus, DownloadTask, EngineKind, HistoryRecord, TaskStatus, VideoInfo,
     next_available_path, parse_file_lock_error,
@@ -55,8 +55,6 @@ pub struct WinYtdlpApp {
     last_speed_sample: Instant,
 
     clipboard: Option<arboard::Clipboard>,
-    last_clipboard_text: String,
-    last_clipboard_poll: Instant,
 
     toast: Option<(String, Instant)>,
 }
@@ -84,6 +82,7 @@ impl WinYtdlpApp {
             .as_mut()
             .and_then(|cb| cb.get_text().ok())
             .unwrap_or_default();
+        engine.start_clipboard_watcher(config.clipboard_monitor, initial_clip);
 
         let mut speed_history = VecDeque::with_capacity(60);
         for _ in 0..30 {
@@ -108,8 +107,6 @@ impl WinYtdlpApp {
             speed_history,
             last_speed_sample: Instant::now(),
             clipboard,
-            last_clipboard_text: initial_clip,
-            last_clipboard_poll: Instant::now(),
             toast: None,
         }
     }
@@ -122,42 +119,7 @@ impl WinYtdlpApp {
         if let Some(cb) = &mut self.clipboard
             && cb.set_text(text.to_string()).is_ok()
         {
-            self.last_clipboard_text = text.to_string();
             self.show_toast(toast_msg);
-        }
-    }
-
-    fn poll_clipboard_if_enabled(&mut self) {
-        if !self.config.clipboard_monitor || self.probe_state.probing {
-            return;
-        }
-        if self.last_clipboard_poll.elapsed() < Duration::from_millis(850) {
-            return;
-        }
-        self.last_clipboard_poll = Instant::now();
-
-        let Some(cb) = &mut self.clipboard else {
-            return;
-        };
-        let Ok(text) = cb.get_text() else {
-            return;
-        };
-        if text == self.last_clipboard_text {
-            return;
-        }
-        self.last_clipboard_text = text.clone();
-
-        if let Some(url) = extract_url_from_text(&text)
-            && url != self.probe_state.url_input
-        {
-            self.probe_state.url_input = url.clone();
-            if self.config.auto_probe_on_paste {
-                self.start_probe(url);
-                self.tab = AppTab::Probe;
-                self.show_toast("已捕获剪贴板链接并开始解析");
-            } else {
-                self.show_toast("已自动填入剪贴板链接");
-            }
         }
     }
 
@@ -220,7 +182,10 @@ impl WinYtdlpApp {
                         }
                     }
                 }
-                EngineEvent::ProbeFinished { url, result } => {
+                EngineEvent::ProbeFinished { seq, result } => {
+                    if seq != self.probe_state.probe_seq {
+                        continue;
+                    }
                     self.probe_state.probing = false;
                     match *result {
                         Ok(info) => {
@@ -228,7 +193,19 @@ impl WinYtdlpApp {
                             self.probe_state.probed_info = Some(info);
                         }
                         Err(err) => {
-                            self.probe_state.probe_error = Some(format!("{url}: {err}"));
+                            self.probe_state.probe_error = Some(err);
+                        }
+                    }
+                }
+                EngineEvent::ClipboardUrlDetected(url) => {
+                    if !self.probe_state.probing && url != self.probe_state.url_input {
+                        self.probe_state.url_input = url.clone();
+                        if self.config.auto_probe_on_paste {
+                            self.start_probe(url);
+                            self.tab = AppTab::Probe;
+                            self.show_toast("已捕获剪贴板链接并开始解析");
+                        } else {
+                            self.show_toast("已自动填入剪贴板链接");
                         }
                     }
                 }
@@ -360,8 +337,10 @@ impl WinYtdlpApp {
 
     fn start_probe(&mut self, url: String) {
         self.probe_state.probing = true;
+        self.probe_state.probe_seq = self.probe_state.probe_seq.wrapping_add(1);
         self.probe_state.probe_error = None;
         self.engine.probe(
+            self.probe_state.probe_seq,
             url,
             self.config.default_options.clone(),
             self.binaries.ytdlp_path.clone(),
@@ -418,10 +397,16 @@ impl WinYtdlpApp {
         );
     }
 
-    fn enqueue_playlist_selected(&mut self, info: VideoInfo, options: DownloadOptions) {
+    fn enqueue_playlist_selected(&mut self, info: VideoInfo, mut options: DownloadOptions) {
         let selected: Vec<_> = info.entries.iter().filter(|e| e.selected).collect();
         if selected.is_empty() {
             return;
+        }
+        if options.quality_preset != QualityPreset::CustomFormat
+            || options.custom_format_expr.trim().is_empty()
+        {
+            options.selected_video_format_id = None;
+            options.selected_audio_format_id = None;
         }
         for entry in selected {
             let entry_url = if entry.url.starts_with("http://") || entry.url.starts_with("https://")
@@ -476,11 +461,9 @@ impl WinYtdlpApp {
     fn render_inside(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         self.drain_engine_events();
-        self.poll_clipboard_if_enabled();
         self.sample_bandwidth();
 
         if self.tasks.iter().any(|t| t.status.is_active())
-            || self.config.clipboard_monitor
             || self.toolbox_state.installing_ytdlp
             || self.toolbox_state.installing_ffmpeg
         {
@@ -670,6 +653,7 @@ impl WinYtdlpApp {
                         is_dirty,
                     );
                     self.handle_settings_actions(actions);
+                    self.engine.set_clipboard_monitor(self.config.clipboard_monitor);
                 } else {
                     egui::ScrollArea::vertical()
                         .auto_shrink([false, false])
@@ -682,7 +666,6 @@ impl WinYtdlpApp {
                                     palette,
                                     &mut self.probe_state,
                                     &mut self.config.default_options,
-                                    &mut self.config.clipboard_monitor,
                                     ytdlp_ready,
                                 );
                                 self.handle_probe_actions(actions);
@@ -752,20 +735,6 @@ impl WinYtdlpApp {
             match act {
                 ProbeAction::StartProbe(url) => {
                     self.start_probe(url);
-                }
-                ProbeAction::PasteAndProbe => {
-                    let clip_txt = self
-                        .clipboard
-                        .as_mut()
-                        .and_then(|cb| cb.get_text().ok())
-                        .unwrap_or_default();
-                    if let Some(url) = extract_url_from_text(&clip_txt) {
-                        self.last_clipboard_text = clip_txt;
-                        self.probe_state.url_input = url.clone();
-                        self.start_probe(url);
-                    } else {
-                        self.show_toast("剪贴板中未找到有效 HTTP/HTTPS 链接");
-                    }
                 }
                 ProbeAction::EnqueueSingle {
                     url,
@@ -984,6 +953,7 @@ impl WinYtdlpApp {
                 SettingsAction::DiscardChanges => {
                     self.config.default_options = self.saved_config.default_options.clone();
                     self.config.saved_presets = self.saved_config.saved_presets.clone();
+                    self.config.clipboard_monitor = self.saved_config.clipboard_monitor;
                     self.show_toast("已取消未保存的更改");
                 }
                 SettingsAction::ResetDefaults => {

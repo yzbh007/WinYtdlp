@@ -9,7 +9,7 @@ use crate::models::{
 };
 use crate::ui::theme::{
     Palette, badge, card_frame, elevated_card_frame, primary_button, primary_button_enabled,
-    secondary_button, secondary_button_enabled,
+    secondary_button,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -40,7 +40,6 @@ impl StreamFilter {
 
 pub enum ProbeAction {
     StartProbe(String),
-    PasteAndProbe,
     EnqueueSingle {
         url: String,
         title: String,
@@ -60,6 +59,7 @@ pub struct ProbeTabState {
     pub batch_urls_input: String,
     pub show_batch_box: bool,
     pub probing: bool,
+    pub probe_seq: u64,
     pub probe_error: Option<String>,
     pub probed_info: Option<VideoInfo>,
     pub stream_filter: StreamFilter,
@@ -72,6 +72,7 @@ impl Default for ProbeTabState {
             batch_urls_input: String::new(),
             show_batch_box: false,
             probing: false,
+            probe_seq: 0,
             probe_error: None,
             probed_info: None,
             stream_filter: StreamFilter::All,
@@ -84,7 +85,6 @@ pub fn render_probe_tab(
     palette: Palette,
     state: &mut ProbeTabState,
     options: &mut DownloadOptions,
-    clipboard_monitor: &mut bool,
     ytdlp_ready: bool,
 ) -> Vec<ProbeAction> {
     let mut actions = Vec::new();
@@ -100,10 +100,6 @@ pub fn render_probe_tab(
                     .color(palette.text_primary),
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.add_sized(
-                    [0.0, 32.0],
-                    egui::Checkbox::new(clipboard_monitor, "剪贴板链接自动监听"),
-                );
                 if secondary_button(
                     ui,
                     palette,
@@ -123,8 +119,10 @@ pub fn render_probe_tab(
         ui.add_space(8.0);
 
         let avail_w = ui.available_width();
-        let has_clear = !state.url_input.is_empty();
-        let reserved_btns_w = if has_clear { 360.0 } else { 295.0 };
+        let has_clear = !state.url_input.is_empty()
+            || state.probed_info.is_some()
+            || state.probe_error.is_some();
+        let reserved_btns_w = if has_clear { 280.0 } else { 215.0 };
         let single_row = avail_w >= reserved_btns_w + 220.0;
 
         let render_url_input = |ui: &mut egui::Ui, url_input: &mut String, width: f32| -> bool {
@@ -140,7 +138,7 @@ pub fn render_probe_tab(
 
         let render_url_buttons = |ui: &mut egui::Ui,
                                   state: &mut ProbeTabState,
-                                  options: &DownloadOptions,
+                                  options: &mut DownloadOptions,
                                   actions: &mut Vec<ProbeAction>,
                                   enter_pressed: bool| {
             let can_probe = !state.probing && !state.url_input.trim().is_empty();
@@ -150,11 +148,7 @@ pub fn render_probe_tab(
                 actions.push(ProbeAction::StartProbe(state.url_input.trim().to_string()));
             }
 
-            if secondary_button_enabled(ui, palette, "粘贴并解析", !state.probing).clicked() {
-                actions.push(ProbeAction::PasteAndProbe);
-            }
-
-            if secondary_button(ui, palette, "直接加入队列").clicked()
+            if secondary_button(ui, palette, "加入下载队列").clicked()
                 && !state.url_input.trim().is_empty()
             {
                 let url = state.url_input.trim().to_string();
@@ -167,9 +161,15 @@ pub fn render_probe_tab(
                 });
             }
 
-            if !state.url_input.is_empty() && secondary_button(ui, palette, "清空").clicked() {
+            if has_clear && secondary_button(ui, palette, "清空").clicked() {
                 state.url_input.clear();
+                state.probing = false;
+                state.probe_seq = state.probe_seq.wrapping_add(1);
                 state.probe_error = None;
+                state.probed_info = None;
+                state.stream_filter = StreamFilter::All;
+                options.selected_video_format_id = None;
+                options.selected_audio_format_id = None;
             }
         };
 
@@ -280,18 +280,26 @@ pub fn render_probe_tab(
         let card_h = 74.0_f32;
         let card_pad = 12.0_f32;
 
+        let is_playlist_without_expr = state
+            .probed_info
+            .as_ref()
+            .is_some_and(|i| i.is_playlist)
+            && options.custom_format_expr.trim().is_empty();
+
         ui.vertical(|ui| {
             ui.spacing_mut().item_spacing.y = spacing;
             for row_presets in QualityPreset::ALL.chunks(cols) {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = spacing;
                     for &preset in row_presets {
-                        let selected = options.quality_preset == preset;
+                        let disabled =
+                            preset == QualityPreset::CustomFormat && is_playlist_without_expr;
+                        let selected = !disabled && options.quality_preset == preset;
                         let (rect, _) = ui.allocate_exact_size(
                             Vec2::new(card_w, card_h),
                             egui::Sense::empty(),
                         );
-                        let hovered = ui.rect_contains_pointer(rect);
+                        let hovered = !disabled && ui.rect_contains_pointer(rect);
                         let border = if selected {
                             Stroke::new(1.5, palette.accent)
                         } else if hovered {
@@ -299,7 +307,9 @@ pub fn render_probe_tab(
                         } else {
                             Stroke::new(1.0, palette.border)
                         };
-                        let fill = if selected {
+                        let fill = if disabled {
+                            palette.bg_card_elevated.gamma_multiply(0.6)
+                        } else if selected {
                             palette.accent_soft
                         } else if hovered {
                             palette.bg_card_elevated.gamma_multiply(1.05)
@@ -328,7 +338,9 @@ pub fn render_probe_tab(
                                 RichText::new(preset.label())
                                     .strong()
                                     .size(13.5)
-                                    .color(if selected {
+                                    .color(if disabled {
+                                        palette.text_muted
+                                    } else if selected {
                                         palette.accent
                                     } else {
                                         palette.text_primary
@@ -338,23 +350,36 @@ pub fn render_probe_tab(
                         );
                         child_ui.add(
                             egui::Label::new(
-                                RichText::new(preset.subtitle())
-                                    .size(11.0)
-                                    .color(palette.text_muted),
+                                RichText::new(if disabled {
+                                    "播放列表不支持单视频流选择，请在进阶配置填写 -f 表达式"
+                                } else {
+                                    preset.subtitle()
+                                })
+                                .size(11.0)
+                                .color(palette.text_muted),
                             )
                             .wrap()
                             .selectable(false),
                         );
 
-                        let resp = ui
-                            .interact(
-                                rect,
-                                ui.id().with(("quality_preset_card", preset as usize)),
-                                egui::Sense::click(),
-                            )
-                            .on_hover_cursor(egui::CursorIcon::PointingHand);
+                        let mut resp = ui.interact(
+                            rect,
+                            ui.id().with(("quality_preset_card", preset as usize)),
+                            if disabled {
+                                egui::Sense::hover()
+                            } else {
+                                egui::Sense::click()
+                            },
+                        );
+                        if !disabled {
+                            resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                        } else {
+                            resp = resp.on_hover_text(
+                                "播放列表不支持单视频流选择器；如需自定义，请在进阶配置填写 -f 表达式",
+                            );
+                        }
 
-                        if resp.clicked() {
+                        if !disabled && resp.clicked() {
                             options.apply_preset(preset);
                         }
                     }
@@ -584,18 +609,7 @@ fn render_probed_info(
                                 title: info.title.clone(),
                                 extractor: info.extractor_key.clone().or(info.extractor.clone()),
                                 thumbnail: info.thumbnail.clone(),
-                                options: Box::new(effective_opts.clone()),
-                            });
-                        }
-                        if secondary_button(ui, palette, "仅提取 MP3 加入队列").clicked() {
-                            let mut audio_opts = effective_opts;
-                            audio_opts.apply_preset(QualityPreset::AudioMp3);
-                            actions.push(ProbeAction::EnqueueSingle {
-                                url: info.webpage_url.clone(),
-                                title: format!("[Audio] {}", info.title),
-                                extractor: info.extractor_key.clone().or(info.extractor.clone()),
-                                thumbnail: info.thumbnail.clone(),
-                                options: Box::new(audio_opts),
+                                options: Box::new(effective_opts),
                             });
                         }
                     } else {

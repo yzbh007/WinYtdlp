@@ -32,9 +32,10 @@ pub enum EngineEvent {
     },
     FfmpegInstallFinished(Result<(PathBuf, String), String>),
     ProbeFinished {
-        url: String,
+        seq: u64,
         result: Box<Result<VideoInfo, String>>,
     },
+    ClipboardUrlDetected(String),
     Worker(WorkerEvent),
     HistoryLoaded(Vec<HistoryRecord>),
     HistoryError(String),
@@ -102,6 +103,7 @@ pub struct EngineHandle {
     controls: Arc<Mutex<HashMap<Uuid, ActiveControl>>>,
     gate: Arc<ConcurrencyGate>,
     history: Arc<tokio::sync::OnceCell<Option<HistoryStore>>>,
+    clipboard_monitor: Arc<AtomicBool>,
 }
 
 impl EngineHandle {
@@ -124,9 +126,64 @@ impl EngineHandle {
                 controls: Arc::new(Mutex::new(HashMap::new())),
                 gate: Arc::new(ConcurrencyGate::new(max_concurrent)),
                 history: Arc::new(tokio::sync::OnceCell::new()),
+                clipboard_monitor: Arc::new(AtomicBool::new(false)),
             },
             event_rx,
         ))
+    }
+
+    pub fn set_clipboard_monitor(&self, enabled: bool) {
+        self.clipboard_monitor.store(enabled, Ordering::SeqCst);
+    }
+
+    pub fn start_clipboard_watcher(&self, initial_enabled: bool, initial_text: String) {
+        self.clipboard_monitor
+            .store(initial_enabled, Ordering::SeqCst);
+        let this = self.clone();
+        self.runtime.spawn(async move {
+            let mut last_text = initial_text;
+            let mut was_enabled = initial_enabled;
+            loop {
+                tokio::time::sleep(std::time::Duration::from_millis(650)).await;
+                let enabled = this.clipboard_monitor.load(Ordering::SeqCst);
+                if !enabled {
+                    was_enabled = false;
+                    continue;
+                }
+
+                let text = tokio::task::spawn_blocking(|| {
+                    arboard::Clipboard::new()
+                        .ok()
+                        .and_then(|mut cb| cb.get_text().ok())
+                })
+                .await
+                .ok()
+                .flatten();
+
+                let Some(text) = text else {
+                    was_enabled = true;
+                    continue;
+                };
+
+                // Snapshot existing clipboard content when monitor is freshly turned on.
+                if !was_enabled {
+                    was_enabled = true;
+                    last_text = text;
+                    continue;
+                }
+
+                if text == last_text {
+                    continue;
+                }
+                last_text = text.clone();
+
+                if let Some(url) = extract_url_from_text(&text)
+                    && is_supported_clipboard_media_url(&url)
+                {
+                    this.emit(EngineEvent::ClipboardUrlDetected(url));
+                }
+            }
+        });
     }
 
     pub fn bind_egui_context(&self, ctx: egui::Context) {
@@ -193,14 +250,20 @@ impl EngineHandle {
         });
     }
 
-    pub fn probe(&self, url: String, options: DownloadOptions, ytdlp_path: Option<PathBuf>) {
+    pub fn probe(
+        &self,
+        seq: u64,
+        url: String,
+        options: DownloadOptions,
+        ytdlp_path: Option<PathBuf>,
+    ) {
         let this = self.clone();
         self.runtime.spawn(async move {
             let result = prober::probe_media(&url, &options, ytdlp_path.as_deref())
                 .await
                 .map_err(|e| e.to_string());
             this.emit(EngineEvent::ProbeFinished {
-                url,
+                seq,
                 result: Box::new(result),
             });
         });
@@ -345,17 +408,98 @@ impl EngineHandle {
 
 /// Extract a clean HTTP/HTTPS URL from clipboard text if present.
 pub fn extract_url_from_text(text: &str) -> Option<String> {
-    let trimmed = text.trim();
-    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
-        let first_token = trimmed.split_whitespace().next()?;
-        return Some(first_token.to_string());
+    let start = text.find("https://").or_else(|| text.find("http://"))?;
+    let rest = &text[start..];
+    let end = rest
+        .find(|c: char| {
+            c.is_whitespace()
+                || matches!(
+                    c,
+                    '"' | '\'' | '<' | '>' | '`' | '，' | '。' | '；' | '！' | '？' | '】' | '）'
+                )
+        })
+        .unwrap_or(rest.len());
+    let candidate = rest[..end].trim_end_matches([',', '.', ';', ')', ']']);
+    if candidate == "http://" || candidate == "https://" {
+        None
+    } else {
+        Some(candidate.to_string())
     }
-    for token in trimmed.split_whitespace() {
-        if token.starts_with("http://") || token.starts_with("https://") {
-            return Some(token.to_string());
-        }
+}
+
+/// Filter clipboard URLs so ordinary documentation/article web pages do not auto-probe.
+pub fn is_supported_clipboard_media_url(url: &str) -> bool {
+    let lower = url.trim().to_ascii_lowercase();
+    let Some(after_scheme) = lower
+        .strip_prefix("https://")
+        .or_else(|| lower.strip_prefix("http://"))
+    else {
+        return false;
+    };
+
+    let path_part = after_scheme.split(['?', '#']).next().unwrap_or(after_scheme);
+    const MEDIA_EXTS: &[&str] = &[
+        ".mp4", ".mkv", ".webm", ".mov", ".m4v", ".avi", ".flv", ".ts", ".mp3", ".m4a", ".flac",
+        ".wav", ".ogg", ".opus", ".aac", ".m3u8", ".mpd",
+    ];
+    if MEDIA_EXTS.iter().any(|ext| path_part.ends_with(ext)) {
+        return true;
     }
-    None
+
+    let authority = after_scheme.split(['/', '?', '#']).next().unwrap_or("");
+    let host = authority
+        .rsplit('@')
+        .next()
+        .unwrap_or(authority)
+        .split(':')
+        .next()
+        .unwrap_or("");
+
+    const VIDEO_DOMAINS: &[&str] = &[
+        "youtube.com",
+        "youtu.be",
+        "youtube-nocookie.com",
+        "bilibili.com",
+        "b23.tv",
+        "bilivideo.com",
+        "x.com",
+        "twitter.com",
+        "t.co",
+        "tiktok.com",
+        "douyin.com",
+        "iesdouyin.com",
+        "twitch.tv",
+        "vimeo.com",
+        "nicovideo.jp",
+        "nico.ms",
+        "soundcloud.com",
+        "bandcamp.com",
+        "music.163.com",
+        "y.qq.com",
+        "kugou.com",
+        "weibo.com",
+        "xiaohongshu.com",
+        "xhslink.com",
+        "ixigua.com",
+        "youku.com",
+        "iqiyi.com",
+        "v.qq.com",
+        "acfun.cn",
+        "reddit.com",
+        "v.redd.it",
+        "instagram.com",
+        "facebook.com",
+        "fb.watch",
+        "threads.net",
+        "dailymotion.com",
+        "rumble.com",
+        "odysee.com",
+        "kick.com",
+    ];
+
+    VIDEO_DOMAINS
+        .iter()
+        .any(|d| host == *d || host.ends_with(&format!(".{d}")))
 }
 
 #[cfg(test)]
@@ -368,6 +512,26 @@ mod tests {
             extract_url_from_text("分享视频: https://www.bilibili.com/video/BV1xx411c7mD 快来看看"),
             Some("https://www.bilibili.com/video/BV1xx411c7mD".to_string())
         );
+        assert_eq!(
+            extract_url_from_text("链接:https://youtu.be/dQw4w9WgXcQ，快看"),
+            Some("https://youtu.be/dQw4w9WgXcQ".to_string())
+        );
         assert_eq!(extract_url_from_text("plain text without url"), None);
+    }
+
+    #[test]
+    fn filters_clipboard_media_urls() {
+        assert!(is_supported_clipboard_media_url(
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+        ));
+        assert!(is_supported_clipboard_media_url(
+            "https://www.bilibili.com/video/BV1xx411c7mD"
+        ));
+        assert!(is_supported_clipboard_media_url(
+            "https://cdn.example.com/media/demo.mp4?token=123"
+        ));
+        assert!(!is_supported_clipboard_media_url(
+            "https://kaisery.github.io/trpl-zh-cn/ch07-04-bringing-paths-into-scope-with-the-use-keyword.html"
+        ));
     }
 }
