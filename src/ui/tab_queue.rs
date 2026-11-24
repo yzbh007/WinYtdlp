@@ -230,6 +230,13 @@ pub fn render_queue_tab(
                         if let Some(ext) = &task.extractor {
                             badge(ui, ext, palette.text_secondary, palette.bg_card_elevated);
                         }
+
+                        badge(
+                            ui,
+                            &task.options.format_summary(),
+                            palette.accent,
+                            palette.accent_soft,
+                        );
                     });
 
                     ui.add_space(4.0);
@@ -237,9 +244,8 @@ pub fn render_queue_tab(
                     ui.add(
                         egui::Label::new(
                             RichText::new(format!(
-                                "{}  •  方案: {}  •  目录: {}",
+                                "{}  •  目录: {}",
                                 task.url,
-                                task.options.format_summary(),
                                 task.options.save_dir.display()
                             ))
                             .size(11.5)
@@ -284,13 +290,19 @@ pub fn render_queue_tab(
 
             // Telemetry + Action buttons row (anchored Sides on wide screens,
             // two-row stacked layout on narrow screens so buttons never overlap text).
-            let downloaded = format_bytes(task.progress.downloaded_bytes);
-            let total = task
-                .progress
-                .total_bytes
-                .map(format_bytes)
-                .unwrap_or_else(|| "未知".to_string());
-            let mut telemetry_parts = vec![format!("体积: {downloaded} / {total}")];
+            let mut telemetry_parts = Vec::new();
+            let hide_unknown_failed_size = matches!(task.status, TaskStatus::Failed(_))
+                && task.progress.downloaded_bytes == 0
+                && task.progress.total_bytes.is_none();
+            if !hide_unknown_failed_size {
+                let downloaded = format_bytes(task.progress.downloaded_bytes);
+                let total = task
+                    .progress
+                    .total_bytes
+                    .map(format_bytes)
+                    .unwrap_or_else(|| "未知".to_string());
+                telemetry_parts.push(format!("大小: {downloaded} / {total}"));
+            }
 
             if let Some(spd) = task.progress.speed_bytes_per_sec {
                 telemetry_parts.push(format!("速度: {}", format_speed(spd)));
@@ -315,14 +327,16 @@ pub fn render_queue_tab(
             let telemetry_text = telemetry_parts.join("  •  ");
 
             let render_telemetry = |ui: &mut egui::Ui| {
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(&telemetry_text)
-                            .size(12.0)
-                            .color(palette.text_secondary),
-                    )
-                    .wrap(),
-                );
+                if !telemetry_text.is_empty() {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(&telemetry_text)
+                                .size(12.0)
+                                .color(palette.text_secondary),
+                        )
+                        .wrap(),
+                    );
+                }
             };
 
             let render_buttons = |ui: &mut egui::Ui,
@@ -386,7 +400,11 @@ pub fn render_queue_tab(
                         if secondary_button(ui, palette, "移除").clicked() {
                             actions.push(QueueAction::Remove(task.id));
                         }
-                        if let Some(path) = &task.output_path {
+                        if matches!(
+                task.status,
+                TaskStatus::Completed | TaskStatus::FileLocked { .. }
+            ) && let Some(path) = &task.output_path
+            {
                             if secondary_button(ui, palette, "打开目录").clicked() {
                                 actions.push(QueueAction::RevealInExplorer(path.clone()));
                             }
@@ -410,7 +428,11 @@ pub fn render_queue_tab(
                 },
             );
 
-            if let Some(path) = &task.output_path {
+            if matches!(
+                task.status,
+                TaskStatus::Completed | TaskStatus::FileLocked { .. }
+            ) && let Some(path) = &task.output_path
+            {
                 ui.add(
                     egui::Label::new(
                         RichText::new(format!("输出路径: {}", path.display()))

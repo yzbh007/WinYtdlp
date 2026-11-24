@@ -1,7 +1,7 @@
 use egui::{Color32, CornerRadius, RichText, Stroke, Vec2};
 use egui_extras::{Column, TableBuilder};
 
-use crate::config::{DownloadOptions, QualityPreset};
+use crate::config::{DownloadOptions, QualityPreset, SavedPreset};
 use crate::engine::prober::is_valid_http_url;
 use crate::models::{
     EngineKind, VideoInfo, extract_url_query_param, format_bytes, format_duration,
@@ -67,6 +67,8 @@ pub struct ProbeTabState {
     pub probed_info: Option<VideoInfo>,
     pub stream_filter: StreamFilter,
     pub show_stream_selector: bool,
+    pub selected_preset_name: Option<String>,
+    pub preset_options: Option<DownloadOptions>,
 }
 
 impl Default for ProbeTabState {
@@ -82,6 +84,8 @@ impl Default for ProbeTabState {
             probed_info: None,
             stream_filter: StreamFilter::All,
             show_stream_selector: false,
+            selected_preset_name: None,
+            preset_options: None,
         }
     }
 }
@@ -90,10 +94,19 @@ pub fn render_probe_tab(
     ui: &mut egui::Ui,
     palette: Palette,
     state: &mut ProbeTabState,
-    options: &mut DownloadOptions,
+    default_options: &mut DownloadOptions,
+    saved_presets: &[SavedPreset],
     ytdlp_ready: bool,
 ) -> Vec<ProbeAction> {
     let mut actions = Vec::new();
+
+    // Sync selected preset if it was deleted in settings.
+    if let Some(name) = state.selected_preset_name.as_deref()
+        && !saved_presets.iter().any(|p| p.name == name)
+    {
+        state.selected_preset_name = None;
+        state.preset_options = None;
+    }
 
     // 1. Hero URL input card
     card_frame(palette).show(ui, |ui| {
@@ -119,6 +132,32 @@ pub fn render_probe_tab(
                 {
                     state.show_batch_box = !state.show_batch_box;
                 }
+
+                ui.add_space(6.0);
+                let selected_label = state
+                    .selected_preset_name
+                    .as_deref()
+                    .unwrap_or("通用默认配置");
+                egui::ComboBox::from_id_salt("probe_preset_combo")
+                    .height(360.0)
+                    .selected_text(format!("模板: {selected_label}"))
+                    .show_ui(ui, |ui| {
+                        if ui
+                            .selectable_label(state.selected_preset_name.is_none(), "通用默认配置")
+                            .clicked()
+                        {
+                            state.selected_preset_name = None;
+                            state.preset_options = None;
+                        }
+                        for preset in saved_presets {
+                            let is_sel =
+                                state.selected_preset_name.as_deref() == Some(preset.name.as_str());
+                            if ui.selectable_label(is_sel, &preset.name).clicked() {
+                                state.selected_preset_name = Some(preset.name.clone());
+                                state.preset_options = Some(preset.options.clone());
+                            }
+                        }
+                    });
             });
         });
 
@@ -154,9 +193,10 @@ pub fn render_probe_tab(
 
         let render_url_buttons = |ui: &mut egui::Ui,
                                   state: &mut ProbeTabState,
-                                  options: &mut DownloadOptions,
+                                  default_options: &mut DownloadOptions,
                                   actions: &mut Vec<ProbeAction>,
                                   enter_pressed: bool| {
+            let options = state.preset_options.as_mut().unwrap_or(default_options);
             let can_probe =
                 !state.probing && !state.direct_enqueuing && !state.url_input.trim().is_empty();
             if primary_button_enabled(ui, palette, "解析媒体", can_probe).clicked()
@@ -211,16 +251,18 @@ pub fn render_probe_tab(
                 ui.spacing_mut().interact_size.y = 32.0;
                 let input_w = (ui.available_width() - reserved_btns_w).max(200.0);
                 let enter_pressed = render_url_input(ui, &mut state.url_input, input_w);
-                render_url_buttons(ui, state, options, &mut actions, enter_pressed);
+                render_url_buttons(ui, state, default_options, &mut actions, enter_pressed);
             });
         } else {
             let enter_pressed = render_url_input(ui, &mut state.url_input, ui.available_width());
             ui.add_space(6.0);
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().interact_size.y = 32.0;
-                render_url_buttons(ui, state, options, &mut actions, enter_pressed);
+                render_url_buttons(ui, state, default_options, &mut actions, enter_pressed);
             });
         }
+
+        let options = state.preset_options.as_mut().unwrap_or(default_options);
 
         if state.show_batch_box {
             ui.add_space(8.0);
@@ -317,6 +359,8 @@ pub fn render_probe_tab(
     });
 
     ui.add_space(10.0);
+
+    let options = state.preset_options.as_mut().unwrap_or(default_options);
 
     // 2. Quality Preset Selector Cards
     card_frame(palette).show(ui, |ui| {

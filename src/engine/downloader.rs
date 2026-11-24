@@ -384,12 +384,7 @@ async fn run_ytdlp_once(
                 } else if detected_output_path.is_none()
                     && let Some(fname) = path.file_name()
                 {
-                    let tentative = options.save_dir.join(fname);
-                    tentative_output_path = Some(tentative.clone());
-                    let _ = tx.send(WorkerEvent::OutputFile {
-                        task_id: job.task_id,
-                        path: tentative,
-                    });
+                    tentative_output_path = Some(options.save_dir.join(fname));
                 }
                 let _ = tx.send(WorkerEvent::LogLine {
                     task_id: job.task_id,
@@ -533,7 +528,7 @@ async fn run_ytdlp_once(
                 .unwrap_or_else(|| format!("yt-dlp 异常退出 (code: {:?})", status.code()));
             let _ = tx.send(WorkerEvent::Finished {
                 task_id: job.task_id,
-                final_path: detected_output_path,
+                final_path: detected_output_path.filter(|p| p.exists()),
                 file_size: None,
                 error: Some(err_msg),
                 was_paused: false,
@@ -543,7 +538,7 @@ async fn run_ytdlp_once(
         Err(e) => {
             let _ = tx.send(WorkerEvent::Finished {
                 task_id: job.task_id,
-                final_path: detected_output_path,
+                final_path: detected_output_path.filter(|p| p.exists()),
                 file_size: None,
                 error: Some(format!("等待进程结束失败: {e}")),
                 was_paused: false,

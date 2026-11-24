@@ -305,6 +305,9 @@ impl WinYtdlpApp {
                             };
                             task.progress.stage_label = "目标文件被占用".to_string();
                         } else {
+                            if task.output_path.as_ref().is_some_and(|p| !p.exists()) {
+                                task.output_path = None;
+                            }
                             task.status = TaskStatus::Failed(err);
                             task.progress.stage_label = "下载出错".to_string();
                             record_to_save = Some(HistoryRecord {
@@ -365,16 +368,22 @@ impl WinYtdlpApp {
         self.probe_state.probe_seq = self.probe_state.probe_seq.wrapping_add(1);
         self.probe_state.probe_error = None;
         self.probe_state.show_stream_selector = false;
-        if self.config.default_options.selected_video_format_id.is_some()
-            || self.config.default_options.selected_audio_format_id.is_some()
+        let active_opts = self
+            .probe_state
+            .preset_options
+            .as_mut()
+            .unwrap_or(&mut self.config.default_options);
+        if active_opts.selected_video_format_id.is_some()
+            || active_opts.selected_audio_format_id.is_some()
         {
-            self.config.default_options.selected_video_format_id = None;
-            self.config.default_options.selected_audio_format_id = None;
+            active_opts.selected_video_format_id = None;
+            active_opts.selected_audio_format_id = None;
         }
+        let probe_opts = active_opts.clone();
         self.engine.probe(
             self.probe_state.probe_seq,
             url,
-            self.config.default_options.clone(),
+            probe_opts,
             self.binaries.ytdlp_path.clone(),
         );
     }
@@ -615,65 +624,103 @@ impl WinYtdlpApp {
                     ui.add_space(4.0);
                 }
 
-                ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
-                    let theme_btn_label = if self.config.dark_mode {
-                        "切换为浅色主题"
-                    } else {
-                        "切换为深色主题"
-                    };
-                    if secondary_button(ui, palette, theme_btn_label).clicked() {
-                        self.config.dark_mode = !self.config.dark_mode;
-                        let new_pal = Palette::from_dark(self.config.dark_mode);
-                        apply_theme(&ctx, new_pal);
-                        let _ = self.config.save();
-                    }
+                egui::Panel::bottom("sidebar_footer")
+                    .frame(egui::Frame::NONE)
+                    .show_separator_line(false)
+                    .show_inside(ui, |ui| {
+                        let status_card_id = ui.id().with("sidebar_kernel_status_card");
+                        let status_hovered = ui
+                            .ctx()
+                            .read_response(status_card_id)
+                            .is_some_and(|r| r.hovered());
+                        let status_stroke = if status_hovered {
+                            Stroke::new(1.0, palette.accent.gamma_multiply(0.7))
+                        } else {
+                            Stroke::new(1.0, palette.border)
+                        };
+                        let status_frame_resp = egui::Frame::NONE
+                            .fill(palette.bg_card)
+                            .stroke(status_stroke)
+                            .corner_radius(CornerRadius::same(8))
+                            .inner_margin(Margin::same(10))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new("内核状态")
+                                            .size(11.5)
+                                            .strong()
+                                            .color(palette.text_secondary),
+                                    )
+                                    .selectable(false),
+                                );
+                                let ytdlp_lbl = if self.binaries.ytdlp_path.is_some() {
+                                    "● yt-dlp 已就绪"
+                                } else {
+                                    "○ yt-dlp 未安装"
+                                };
+                                let ytdlp_col = if self.binaries.ytdlp_path.is_some() {
+                                    palette.success
+                                } else {
+                                    palette.warning
+                                };
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(ytdlp_lbl).size(11.5).color(ytdlp_col),
+                                    )
+                                    .selectable(false),
+                                );
 
-                    ui.add_space(6.0);
-                    ui.label(
-                        RichText::new(format!("渲染: {}", self.render_mode))
-                            .size(11.0)
-                            .color(palette.text_muted),
-                    );
+                                let ff_lbl = if self.binaries.ffmpeg_path.is_some() {
+                                    "● ffmpeg 已就绪"
+                                } else {
+                                    "○ ffmpeg 未安装"
+                                };
+                                let ff_col = if self.binaries.ffmpeg_path.is_some() {
+                                    palette.success
+                                } else {
+                                    palette.warning
+                                };
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(ff_lbl).size(11.5).color(ff_col),
+                                    )
+                                    .selectable(false),
+                                );
+                            });
+                        if ui
+                            .interact(
+                                status_frame_resp.response.rect,
+                                status_card_id,
+                                egui::Sense::click(),
+                            )
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .on_hover_text("点击前往「内核与历史」")
+                            .clicked()
+                        {
+                            self.tab = AppTab::Toolbox;
+                        }
 
-                    ui.add_space(8.0);
-                    egui::Frame::NONE
-                        .fill(palette.bg_card)
-                        .stroke(Stroke::new(1.0, palette.border))
-                        .corner_radius(CornerRadius::same(8))
-                        .inner_margin(Margin::same(10))
-                        .show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            ui.label(
-                                RichText::new("内核状态")
-                                    .size(11.5)
-                                    .strong()
-                                    .color(palette.text_secondary),
-                            );
-                            let ytdlp_lbl = if self.binaries.ytdlp_path.is_some() {
-                                "● yt-dlp 已就绪"
-                            } else {
-                                "○ yt-dlp 未安装"
-                            };
-                            let ytdlp_col = if self.binaries.ytdlp_path.is_some() {
-                                palette.success
-                            } else {
-                                palette.warning
-                            };
-                            ui.label(RichText::new(ytdlp_lbl).size(11.5).color(ytdlp_col));
+                        ui.add_space(8.0);
+                        ui.label(
+                            RichText::new(format!("渲染: {}", self.render_mode))
+                                .size(11.0)
+                                .color(palette.text_muted),
+                        );
 
-                            let ff_lbl = if self.binaries.ffmpeg_path.is_some() {
-                                "● ffmpeg 已就绪"
-                            } else {
-                                "○ ffmpeg 未安装"
-                            };
-                            let ff_col = if self.binaries.ffmpeg_path.is_some() {
-                                palette.success
-                            } else {
-                                palette.warning
-                            };
-                            ui.label(RichText::new(ff_lbl).size(11.5).color(ff_col));
-                        });
-                });
+                        ui.add_space(6.0);
+                        let theme_btn_label = if self.config.dark_mode {
+                            "切换为浅色主题"
+                        } else {
+                            "切换为深色主题"
+                        };
+                        if secondary_button(ui, palette, theme_btn_label).clicked() {
+                            self.config.dark_mode = !self.config.dark_mode;
+                            let new_pal = Palette::from_dark(self.config.dark_mode);
+                            apply_theme(&ctx, new_pal);
+                            let _ = self.config.save();
+                        }
+                    });
             });
 
         // Main central panel
@@ -710,6 +757,7 @@ impl WinYtdlpApp {
                                     palette,
                                     &mut self.probe_state,
                                     &mut self.config.default_options,
+                                    &self.config.saved_presets,
                                     ytdlp_ready,
                                 );
                                 self.handle_probe_actions(actions);
@@ -1019,7 +1067,11 @@ impl WinYtdlpApp {
                 SettingsAction::SaveGlobalConfig => match self.config.save() {
                     Ok(()) => {
                         self.saved_config = self.config.clone();
-                        self.show_toast("全局配置已保存到本地");
+                        let msg = match self.settings_state.editing_preset_name.as_deref() {
+                            Some(name) => format!("模板「{name}」配置已保存到本地"),
+                            None => "「通用默认配置」已保存到本地".to_string(),
+                        };
+                        self.show_toast(msg);
                     }
                     Err(e) => self.show_toast(format!("保存配置失败: {e}")),
                 },
