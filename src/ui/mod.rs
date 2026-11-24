@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
 use crate::command_builder::{build_download_args, format_command_preview};
-use crate::config::{AppConfig, DownloadOptions, QualityPreset};
+use crate::config::{AppConfig, DownloadOptions, QualityPreset, SavedPreset};
 use crate::engine::downloader::WorkerEvent;
 use crate::engine::prober::looks_like_direct_media_url;
 use crate::engine::{EngineEvent, EngineHandle};
@@ -1075,6 +1075,26 @@ impl WinYtdlpApp {
                     }
                     Err(e) => self.show_toast(format!("保存配置失败: {e}")),
                 },
+                SettingsAction::SaveAsPreset { name, options } => {
+                    // Revert unsaved edits on the source template so saving as a new preset
+                    // never pollutes 通用默认配置 or the source template.
+                    self.config.default_options = self.saved_config.default_options.clone();
+                    self.config.saved_presets = self.saved_config.saved_presets.clone();
+                    self.config.clipboard_monitor = self.saved_config.clipboard_monitor;
+                    self.config.saved_presets.retain(|p| p.name != name);
+                    self.config.saved_presets.push(SavedPreset {
+                        name: name.clone(),
+                        options,
+                    });
+                    match self.config.save() {
+                        Ok(()) => {
+                            self.saved_config = self.config.clone();
+                            self.settings_state.editing_preset_name = Some(name.clone());
+                            self.show_toast(format!("已保存模板: {name}"));
+                        }
+                        Err(e) => self.show_toast(format!("保存模板失败: {e}")),
+                    }
+                }
                 SettingsAction::DiscardChanges => {
                     self.config.default_options = self.saved_config.default_options.clone();
                     self.config.saved_presets = self.saved_config.saved_presets.clone();

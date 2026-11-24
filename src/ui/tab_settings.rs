@@ -2,8 +2,7 @@ use egui::{CornerRadius, Margin, RichText};
 
 use crate::config::{
     AppConfig, CookieBrowser, DownloadOptions, OUTPUT_TEMPLATE_PRESETS, OverwriteMode,
-    PlaylistMode, QualityPreset, SPONSORBLOCK_CATEGORIES, SavedPreset, SponsorBlockMode,
-    TEMPLATE_VARIABLES,
+    PlaylistMode, QualityPreset, SPONSORBLOCK_CATEGORIES, SponsorBlockMode, TEMPLATE_VARIABLES,
 };
 use crate::ui::theme::{
     Palette, badge, card_frame, danger_button, danger_button_enabled, primary_button,
@@ -16,6 +15,10 @@ const ROW_HEIGHT: f32 = 32.0;
 
 pub enum SettingsAction {
     SaveGlobalConfig,
+    SaveAsPreset {
+        name: String,
+        options: DownloadOptions,
+    },
     DiscardChanges,
     ResetDefaults,
     OpenDirectory(std::path::PathBuf),
@@ -729,16 +732,12 @@ fn render_presets_panel(
                             split_active_options(config, state.editing_preset_name.as_deref())
                                 .0
                                 .clone();
-                        config.saved_presets.retain(|p| p.name != name);
-                        config.saved_presets.push(SavedPreset {
-                            name: name.clone(),
-                            options: source_options,
-                        });
-                        state.editing_preset_name = Some(name.clone());
                         state.new_preset_name.clear();
                         state.busy = true;
-                        actions.push(SettingsAction::SaveGlobalConfig);
-                        actions.push(SettingsAction::ShowToast(format!("已保存模板: {name}")));
+                        actions.push(SettingsAction::SaveAsPreset {
+                            name,
+                            options: source_options,
+                        });
                     }
                 }
                 let input_w = ui.available_width().max(140.0);
