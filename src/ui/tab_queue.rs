@@ -8,7 +8,7 @@ use crate::models::{
 };
 use crate::ui::theme::{
     Palette, badge, card_frame, custom_progress_bar, danger_button, elevated_card_frame,
-    primary_button, secondary_button, speed_sparkline,
+    primary_button, secondary_button, secondary_button_enabled, speed_sparkline,
 };
 
 pub enum QueueAction {
@@ -19,6 +19,7 @@ pub enum QueueAction {
     SaveTempAutoRename(Uuid),
     SaveTempAs(Uuid),
     PauseAll,
+    ResumeAllPaused,
     RetryAllFailed,
     ClearCompleted,
     CopyCommand(String),
@@ -42,6 +43,14 @@ pub fn render_queue_tab(
         .iter()
         .filter(|t| matches!(t.status, TaskStatus::Queued))
         .count();
+    let paused_count = tasks
+        .iter()
+        .filter(|t| matches!(t.status, TaskStatus::Paused))
+        .count();
+    let failed_count = tasks
+        .iter()
+        .filter(|t| matches!(t.status, TaskStatus::Failed(_)))
+        .count();
     let done_count = tasks
         .iter()
         .filter(|t| matches!(t.status, TaskStatus::Completed))
@@ -52,85 +61,103 @@ pub fn render_queue_tab(
         .filter_map(|t| t.progress.speed_bytes_per_sec)
         .sum();
 
-    // 1. Telemetry + Bandwidth Chart Card
+    // 1. Compact Telemetry + Bandwidth Chart Card
     card_frame(palette).show(ui, |ui| {
-        ui.columns(2, |cols| {
-            cols[0].vertical(|ui| {
-                ui.label(
-                    RichText::new("实时任务监控与带宽遥测")
-                        .size(16.0)
-                        .strong()
-                        .color(palette.text_primary),
+        ui.horizontal(|ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                kpi_chip(
+                    ui,
+                    palette,
+                    "进行中",
+                    &active_count.to_string(),
+                    palette.accent,
                 );
-                ui.add_space(8.0);
-                ui.horizontal_wrapped(|ui| {
+                kpi_chip(
+                    ui,
+                    palette,
+                    "排队中",
+                    &queued_count.to_string(),
+                    palette.warning,
+                );
+                kpi_chip(
+                    ui,
+                    palette,
+                    "已完成",
+                    &done_count.to_string(),
+                    palette.success,
+                );
+                if paused_count > 0 {
                     kpi_chip(
                         ui,
                         palette,
-                        "进行中",
-                        &active_count.to_string(),
-                        palette.accent,
-                    );
-                    kpi_chip(
-                        ui,
-                        palette,
-                        "排队中",
-                        &queued_count.to_string(),
+                        "已暂停",
+                        &paused_count.to_string(),
                         palette.warning,
                     );
+                }
+                if failed_count > 0 {
                     kpi_chip(
                         ui,
                         palette,
-                        "已完成",
-                        &done_count.to_string(),
-                        palette.success,
+                        "失败",
+                        &failed_count.to_string(),
+                        palette.danger,
                     );
-                    kpi_chip(
-                        ui,
-                        palette,
-                        "实时总速率",
-                        &format_speed(total_speed),
-                        palette.indigo,
-                    );
-                });
-                ui.add_space(10.0);
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new("最大并发任务数:")
-                            .size(12.5)
-                            .color(palette.text_secondary),
-                    );
-                    let mut conc = *max_concurrent;
-                    if ui.add(egui::Slider::new(&mut conc, 1..=8)).changed() {
-                        *max_concurrent = conc;
-                        actions.push(QueueAction::ConcurrencyChanged(conc));
-                    }
-                });
+                }
+                kpi_chip(
+                    ui,
+                    palette,
+                    "总速率",
+                    &format_speed(total_speed),
+                    palette.indigo,
+                );
             });
 
-            cols[1].vertical(|ui| {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let mut conc = *max_concurrent;
+                ui.spacing_mut().slider_width = 90.0;
+                if ui.add(egui::Slider::new(&mut conc, 1..=8)).changed() {
+                    *max_concurrent = conc;
+                    actions.push(QueueAction::ConcurrencyChanged(conc));
+                }
                 ui.label(
-                    RichText::new("下行带宽趋势 (60s)")
-                        .size(12.5)
+                    RichText::new("最大并发:")
+                        .size(12.0)
                         .color(palette.text_secondary),
                 );
-                ui.add_space(4.0);
-                speed_sparkline(ui, palette, speed_history);
             });
         });
 
-        ui.add_space(8.0);
-        ui.separator();
-        ui.add_space(6.0);
+        if active_count > 0 || queued_count > 0 {
+            ui.add_space(8.0);
+            speed_sparkline(ui, palette, speed_history);
+        }
 
+        ui.add_space(8.0);
         ui.horizontal_wrapped(|ui| {
-            if secondary_button(ui, palette, "全部暂停").clicked() {
+            let can_pause_all = tasks
+                .iter()
+                .any(|t| t.status.is_active() || matches!(t.status, TaskStatus::Queued));
+            let can_resume_paused = tasks.iter().any(|t| matches!(t.status, TaskStatus::Paused));
+            let can_retry_failed = tasks
+                .iter()
+                .any(|t| matches!(t.status, TaskStatus::Failed(_)));
+            let can_clear_completed = tasks.iter().any(|t| t.status.is_terminal());
+
+            if secondary_button_enabled(ui, palette, "全部暂停", can_pause_all).clicked() {
                 actions.push(QueueAction::PauseAll);
             }
-            if secondary_button(ui, palette, "重试全部失败/暂停").clicked() {
+            if secondary_button_enabled(ui, palette, "全部继续", can_resume_paused).clicked() {
+                actions.push(QueueAction::ResumeAllPaused);
+            }
+            if secondary_button_enabled(ui, palette, "全部重试失败", can_retry_failed).clicked()
+            {
                 actions.push(QueueAction::RetryAllFailed);
             }
-            if secondary_button(ui, palette, "清理已完成/已取消").clicked() {
+            if secondary_button_enabled(ui, palette, "清理已完成/已取消", can_clear_completed)
+                .clicked()
+            {
                 actions.push(QueueAction::ClearCompleted);
             }
         });
@@ -376,7 +403,12 @@ pub fn render_queue_tab(
                         if danger_button(ui, palette, "移除").clicked() {
                             actions.push(QueueAction::Remove(task.id));
                         }
-                        if primary_button(ui, palette, "继续 / 重试").clicked() {
+                        let resume_label = if matches!(task.status, TaskStatus::Paused) {
+                            "继续"
+                        } else {
+                            "重试"
+                        };
+                        if primary_button(ui, palette, resume_label).clicked() {
                             actions.push(QueueAction::ResumeOrRetry(task.id));
                         }
                     }
@@ -573,11 +605,12 @@ fn kpi_chip(ui: &mut egui::Ui, palette: Palette, label: &str, value: &str, accen
         .fill(palette.bg_card_elevated)
         .stroke(Stroke::new(1.0, palette.border))
         .corner_radius(CornerRadius::same(8))
-        .inner_margin(egui::Margin::symmetric(12, 6))
+        .inner_margin(egui::Margin::symmetric(10, 4))
         .show(ui, |ui| {
-            ui.vertical(|ui| {
-                ui.label(RichText::new(label).size(11.0).color(palette.text_muted));
-                ui.label(RichText::new(value).size(15.0).strong().color(accent));
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 5.0;
+                ui.label(RichText::new(label).size(11.5).color(palette.text_muted));
+                ui.label(RichText::new(value).size(13.0).strong().color(accent));
             });
         });
 }

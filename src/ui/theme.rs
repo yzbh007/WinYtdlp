@@ -301,7 +301,7 @@ pub fn custom_progress_bar(
 }
 
 pub fn speed_sparkline(ui: &mut egui::Ui, palette: Palette, samples: &VecDeque<f64>) {
-    let desired = Vec2::new(ui.available_width(), 64.0);
+    let desired = Vec2::new(ui.available_width(), 44.0);
     let (rect, _resp) = ui.allocate_exact_size(desired, Sense::hover());
     let painter = ui.painter_at(rect);
 
@@ -353,20 +353,32 @@ pub fn speed_sparkline(ui: &mut egui::Ui, palette: Palette, samples: &VecDeque<f
     }
 
     if points.len() >= 2 {
-        let mut poly = points.clone();
-        poly.push(Pos2::new(inner.right(), inner.bottom()));
-        poly.push(Pos2::new(inner.left(), inner.bottom()));
-        painter.add(egui::Shape::convex_polygon(
-            poly,
-            palette.accent.gamma_multiply(0.16),
-            Stroke::NONE,
-        ));
+        let fill_color = palette.accent.gamma_multiply(0.16);
+        let mut mesh = egui::epaint::Mesh::default();
+        for &pt in &points {
+            mesh.colored_vertex(pt, fill_color);
+            mesh.colored_vertex(Pos2::new(pt.x, inner.bottom()), fill_color);
+        }
+        for i in 0..(points.len() - 1) {
+            let base = (i * 2) as u32;
+            mesh.add_triangle(base, base + 1, base + 2);
+            mesh.add_triangle(base + 1, base + 3, base + 2);
+        }
+        painter.add(egui::Shape::mesh(mesh));
         painter.add(egui::Shape::line(points, Stroke::new(2.0, palette.accent)));
     }
 
+    painter.text(
+        Pos2::new(rect.left() + 8.0, rect.top() + 6.0),
+        egui::Align2::LEFT_TOP,
+        "下行带宽 (60s)",
+        egui::FontId::proportional(10.5),
+        palette.text_muted,
+    );
+
     let peak_text = format!("峰值 {}", crate::models::format_speed(max_val));
     painter.text(
-        Pos2::new(rect.right() - 8.0, rect.top() + 8.0),
+        Pos2::new(rect.right() - 8.0, rect.top() + 6.0),
         egui::Align2::RIGHT_TOP,
         peak_text,
         egui::FontId::proportional(10.5),

@@ -483,6 +483,22 @@ fn render_format_panel(ui: &mut egui::Ui, palette: Palette, options: &mut Downlo
         );
         ui.add_space(6.0);
 
+        ui.horizontal(|ui| {
+            ui.spacing_mut().interact_size.y = ROW_HEIGHT;
+            ui.label("默认画质与格式:");
+            egui::ComboBox::from_id_salt("settings_quality_preset_combo")
+                .selected_text(options.quality_preset.label())
+                .show_ui(ui, |ui| {
+                    for preset in QualityPreset::ALL {
+                        let selected = options.quality_preset == preset;
+                        if ui.selectable_label(selected, preset.label()).clicked() {
+                            options.apply_preset(preset);
+                        }
+                    }
+                });
+        });
+        ui.add_space(6.0);
+
         field_label(ui, palette, "手动 -f 表达式:");
         let expr_w = ui.available_width();
         if styled_text_edit(

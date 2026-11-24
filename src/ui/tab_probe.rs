@@ -94,7 +94,7 @@ pub fn render_probe_tab(
     ui: &mut egui::Ui,
     palette: Palette,
     state: &mut ProbeTabState,
-    default_options: &mut DownloadOptions,
+    default_options: &DownloadOptions,
     saved_presets: &[SavedPreset],
     ytdlp_ready: bool,
 ) -> Vec<ProbeAction> {
@@ -105,7 +105,10 @@ pub fn render_probe_tab(
         && !saved_presets.iter().any(|p| p.name == name)
     {
         state.selected_preset_name = None;
-        state.preset_options = None;
+        state.preset_options = Some(default_options.clone());
+    }
+    if state.preset_options.is_none() {
+        state.preset_options = Some(default_options.clone());
     }
 
     // 1. Hero URL input card
@@ -147,7 +150,7 @@ pub fn render_probe_tab(
                             .clicked()
                         {
                             state.selected_preset_name = None;
-                            state.preset_options = None;
+                            state.preset_options = Some(default_options.clone());
                         }
                         for preset in saved_presets {
                             let is_sel =
@@ -193,10 +196,12 @@ pub fn render_probe_tab(
 
         let render_url_buttons = |ui: &mut egui::Ui,
                                   state: &mut ProbeTabState,
-                                  default_options: &mut DownloadOptions,
+                                  default_options: &DownloadOptions,
                                   actions: &mut Vec<ProbeAction>,
                                   enter_pressed: bool| {
-            let options = state.preset_options.as_mut().unwrap_or(default_options);
+            let options = state
+                .preset_options
+                .get_or_insert_with(|| default_options.clone());
             let can_probe =
                 !state.probing && !state.direct_enqueuing && !state.url_input.trim().is_empty();
             if primary_button_enabled(ui, palette, "解析媒体", can_probe).clicked()
@@ -262,7 +267,9 @@ pub fn render_probe_tab(
             });
         }
 
-        let options = state.preset_options.as_mut().unwrap_or(default_options);
+        let options = state
+            .preset_options
+            .get_or_insert_with(|| default_options.clone());
 
         if state.show_batch_box {
             ui.add_space(8.0);
@@ -360,7 +367,9 @@ pub fn render_probe_tab(
 
     ui.add_space(10.0);
 
-    let options = state.preset_options.as_mut().unwrap_or(default_options);
+    let options = state
+        .preset_options
+        .get_or_insert_with(|| default_options.clone());
 
     // 2. Quality Preset Selector Cards
     card_frame(palette).show(ui, |ui| {

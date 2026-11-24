@@ -226,6 +226,7 @@ impl WinYtdlpApp {
                             self.tab = AppTab::Probe;
                             self.show_toast("已捕获剪贴板链接并开始解析");
                         } else {
+                            self.reset_probe_options_to_template();
                             self.show_toast("已自动填入剪贴板链接");
                         }
                     }
@@ -363,16 +364,39 @@ impl WinYtdlpApp {
         }
     }
 
+    fn reset_probe_options_to_template(&mut self) {
+        let template_opts = self
+            .probe_state
+            .selected_preset_name
+            .as_deref()
+            .and_then(|name| {
+                self.config
+                    .saved_presets
+                    .iter()
+                    .find(|p| p.name == name)
+                    .map(|p| p.options.clone())
+            })
+            .unwrap_or_else(|| self.config.default_options.clone());
+        self.probe_state.preset_options = Some(template_opts);
+    }
+
     fn start_probe(&mut self, url: String) {
+        let is_new_url = self
+            .probe_state
+            .probed_info
+            .as_ref()
+            .is_none_or(|i| i.webpage_url != url);
         self.probe_state.probing = true;
         self.probe_state.probe_seq = self.probe_state.probe_seq.wrapping_add(1);
         self.probe_state.probe_error = None;
         self.probe_state.show_stream_selector = false;
+        if is_new_url || self.probe_state.preset_options.is_none() {
+            self.reset_probe_options_to_template();
+        }
         let active_opts = self
             .probe_state
             .preset_options
-            .as_mut()
-            .unwrap_or(&mut self.config.default_options);
+            .get_or_insert_with(|| self.config.default_options.clone());
         if active_opts.selected_video_format_id.is_some()
             || active_opts.selected_audio_format_id.is_some()
         {
@@ -756,7 +780,7 @@ impl WinYtdlpApp {
                                     ui,
                                     palette,
                                     &mut self.probe_state,
-                                    &mut self.config.default_options,
+                                    &self.config.default_options,
                                     &self.config.saved_presets,
                                     ytdlp_ready,
                                 );
@@ -933,16 +957,33 @@ impl WinYtdlpApp {
                         }
                     }
                 }
+                QueueAction::ResumeAllPaused => {
+                    let to_resume: Vec<_> = self
+                        .tasks
+                        .iter_mut()
+                        .filter(|t| matches!(t.status, TaskStatus::Paused))
+                        .map(|t| {
+                            t.status = TaskStatus::Queued;
+                            t.progress.stage_label = "重新排队中".to_string();
+                            (t.id, t.url.clone(), t.options.clone(), t.engine_kind)
+                        })
+                        .collect();
+                    for (id, url, opts, kind) in to_resume {
+                        self.engine.enqueue_download(
+                            id,
+                            url,
+                            opts,
+                            kind,
+                            self.binaries.ytdlp_path.clone(),
+                            self.binaries.ffmpeg_path.clone(),
+                        );
+                    }
+                }
                 QueueAction::RetryAllFailed => {
                     let to_retry: Vec<_> = self
                         .tasks
                         .iter_mut()
-                        .filter(|t| {
-                            matches!(
-                                t.status,
-                                TaskStatus::Paused | TaskStatus::Failed(_) | TaskStatus::Cancelled
-                            )
-                        })
+                        .filter(|t| matches!(t.status, TaskStatus::Failed(_)))
                         .map(|t| {
                             t.status = TaskStatus::Queued;
                             t.progress.stage_label = "重新排队中".to_string();
@@ -981,6 +1022,7 @@ impl WinYtdlpApp {
                 }
                 QueueAction::ConcurrencyChanged(limit) => {
                     self.engine.set_max_concurrent(limit);
+                    self.saved_config.max_concurrent_downloads = limit;
                     let _ = self.config.save();
                 }
             }
@@ -1067,6 +1109,7 @@ impl WinYtdlpApp {
                 SettingsAction::SaveGlobalConfig => match self.config.save() {
                     Ok(()) => {
                         self.saved_config = self.config.clone();
+                        self.reset_probe_options_to_template();
                         let msg = match self.settings_state.editing_preset_name.as_deref() {
                             Some(name) => format!("模板「{name}」配置已保存到本地"),
                             None => "「通用默认配置」已保存到本地".to_string(),
@@ -1081,6 +1124,8 @@ impl WinYtdlpApp {
                     self.config.default_options = self.saved_config.default_options.clone();
                     self.config.saved_presets = self.saved_config.saved_presets.clone();
                     self.config.clipboard_monitor = self.saved_config.clipboard_monitor;
+                    self.config.max_concurrent_downloads =
+                        self.saved_config.max_concurrent_downloads;
                     self.config.saved_presets.retain(|p| p.name != name);
                     self.config.saved_presets.push(SavedPreset {
                         name: name.clone(),
@@ -1099,6 +1144,8 @@ impl WinYtdlpApp {
                     self.config.default_options = self.saved_config.default_options.clone();
                     self.config.saved_presets = self.saved_config.saved_presets.clone();
                     self.config.clipboard_monitor = self.saved_config.clipboard_monitor;
+                    self.config.max_concurrent_downloads =
+                        self.saved_config.max_concurrent_downloads;
                     self.show_toast("已取消未保存的更改");
                 }
                 SettingsAction::ResetDefaults => {
@@ -1106,6 +1153,7 @@ impl WinYtdlpApp {
                     if self.config.save().is_ok() {
                         self.saved_config = self.config.clone();
                     }
+                    self.reset_probe_options_to_template();
                     self.show_toast("已恢复默认下载参数");
                 }
                 SettingsAction::OpenDirectory(path) => {
