@@ -113,7 +113,7 @@ pub fn render_settings_tab(
                 .unwrap_or("通用默认配置");
             egui::ComboBox::from_id_salt("settings_editing_preset_combo")
                 .height(360.0)
-                .selected_text(format!("当前编辑: {editing_label}"))
+                .selected_text(format!("当前模板: {editing_label}"))
                 .show_ui(ui, |ui| {
                     if ui
                         .selectable_label(state.editing_preset_name.is_none(), "通用默认配置")
@@ -132,7 +132,9 @@ pub fn render_settings_tab(
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.spacing_mut().interact_size.y = ROW_HEIGHT;
                 let can_act = !state.busy;
-                if danger_button_enabled(ui, palette, "恢复默认设置", can_act).clicked() {
+                if state.editing_preset_name.is_none()
+                    && danger_button_enabled(ui, palette, "恢复默认设置", can_act).clicked()
+                {
                     state.busy = true;
                     actions.push(SettingsAction::ResetDefaults);
                 }
