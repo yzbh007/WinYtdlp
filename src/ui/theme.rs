@@ -336,18 +336,15 @@ pub fn speed_sparkline(ui: &mut egui::Ui, palette: Palette, samples: &VecDeque<f
         return;
     }
 
-    let max_val = samples
-        .iter()
-        .copied()
-        .fold(1024.0_f64, |acc, v| acc.max(v))
-        .max(1024.0);
+    let raw_peak = samples.iter().copied().fold(0.0_f64, |acc, v| acc.max(v));
+    let scale_max = raw_peak.max(1024.0);
 
     let inner = rect.shrink2(Vec2::new(6.0, 6.0));
     let n = samples.len();
     let mut points = Vec::with_capacity(n);
     for (i, &val) in samples.iter().enumerate() {
         let x = inner.left() + (i as f32 / (n - 1) as f32) * inner.width();
-        let norm = (val / max_val).clamp(0.0, 1.0) as f32;
+        let norm = (val / scale_max).clamp(0.0, 1.0) as f32;
         let y = inner.bottom() - norm * inner.height();
         points.push(Pos2::new(x, y));
     }
@@ -376,7 +373,7 @@ pub fn speed_sparkline(ui: &mut egui::Ui, palette: Palette, samples: &VecDeque<f
         palette.text_muted,
     );
 
-    let peak_text = format!("峰值 {}", crate::models::format_speed(max_val));
+    let peak_text = format!("峰值 {}", crate::models::format_speed(raw_peak));
     painter.text(
         Pos2::new(rect.right() - 8.0, rect.top() + 6.0),
         egui::Align2::RIGHT_TOP,

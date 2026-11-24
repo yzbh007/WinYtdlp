@@ -7,8 +7,9 @@ use crate::models::{
     DownloadTask, EngineKind, TaskStatus, format_bytes, format_duration, format_eta, format_speed,
 };
 use crate::ui::theme::{
-    Palette, badge, card_frame, custom_progress_bar, danger_button, elevated_card_frame,
-    primary_button, secondary_button, secondary_button_enabled, speed_sparkline,
+    Palette, badge, card_frame, custom_progress_bar, danger_button, danger_button_enabled,
+    elevated_card_frame, primary_button, secondary_button, secondary_button_enabled,
+    speed_sparkline,
 };
 
 pub enum QueueAction {
@@ -55,6 +56,10 @@ pub fn render_queue_tab(
         .iter()
         .filter(|t| matches!(t.status, TaskStatus::Completed))
         .count();
+    let cancelled_count = tasks
+        .iter()
+        .filter(|t| matches!(t.status, TaskStatus::Cancelled))
+        .count();
     let total_speed: f64 = tasks
         .iter()
         .filter(|t| t.status.is_active())
@@ -63,76 +68,127 @@ pub fn render_queue_tab(
 
     // 1. Compact Telemetry + Bandwidth Chart Card
     card_frame(palette).show(ui, |ui| {
-        ui.horizontal(|ui| {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
-                kpi_chip(
-                    ui,
-                    palette,
-                    "进行中",
-                    &active_count.to_string(),
-                    palette.accent,
-                );
-                kpi_chip(
-                    ui,
-                    palette,
-                    "排队中",
-                    &queued_count.to_string(),
-                    palette.warning,
-                );
-                kpi_chip(
-                    ui,
-                    palette,
-                    "已完成",
-                    &done_count.to_string(),
-                    palette.success,
-                );
-                if paused_count > 0 {
-                    kpi_chip(
-                        ui,
-                        palette,
-                        "已暂停",
-                        &paused_count.to_string(),
-                        palette.warning,
-                    );
-                }
-                if failed_count > 0 {
-                    kpi_chip(
-                        ui,
-                        palette,
-                        "失败",
-                        &failed_count.to_string(),
-                        palette.danger,
-                    );
-                }
-                kpi_chip(
-                    ui,
-                    palette,
-                    "总速率",
-                    &format_speed(total_speed),
-                    palette.indigo,
-                );
-            });
-
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let mut conc = *max_concurrent;
-                ui.spacing_mut().slider_width = 90.0;
-                if ui.add(egui::Slider::new(&mut conc, 1..=8)).changed() {
-                    *max_concurrent = conc;
-                    actions.push(QueueAction::ConcurrencyChanged(conc));
-                }
-                ui.label(
-                    RichText::new("最大并发:")
-                        .size(12.0)
-                        .color(palette.text_secondary),
-                );
-            });
-        });
-
-        if active_count > 0 || queued_count > 0 {
-            ui.add_space(8.0);
-            speed_sparkline(ui, palette, speed_history);
+        let mut chip_items: Vec<(&str, String, Color32)> = vec![
+            ("进行中", active_count.to_string(), palette.accent),
+            ("排队中", queued_count.to_string(), palette.warning),
+            ("已完成", done_count.to_string(), palette.success),
+        ];
+        if paused_count > 0 {
+            chip_items.push(("已暂停", paused_count.to_string(), palette.warning));
         }
+        if failed_count > 0 {
+            chip_items.push(("失败", failed_count.to_string(), palette.danger));
+        }
+        if cancelled_count > 0 {
+            chip_items.push(("已取消", cancelled_count.to_string(), palette.text_muted));
+        }
+
+        let row_w = ui.available_width();
+        let chip_spacing = 6.0;
+        let chips_w: f32 = chip_items
+            .iter()
+            .enumerate()
+            .map(|(idx, (label, val, _))| {
+                let lw = ui
+                    .painter()
+                    .layout_no_wrap(
+                        (*label).to_string(),
+                        egui::FontId::proportional(11.5),
+                        palette.text_muted,
+                    )
+                    .size()
+                    .x;
+                let vw = ui
+                    .painter()
+                    .layout_no_wrap(
+                        val.clone(),
+                        egui::FontId::proportional(13.0),
+                        palette.text_primary,
+                    )
+                    .size()
+                    .x;
+                let w = lw + vw + 5.0 + 22.0;
+                if idx > 0 { w + chip_spacing } else { w }
+            })
+            .sum();
+
+        let conc_label_w = ui
+            .painter()
+            .layout_no_wrap(
+                "最大并发:".to_string(),
+                egui::FontId::proportional(12.0),
+                palette.text_secondary,
+            )
+            .size()
+            .x;
+        let conc_w = conc_label_w + 90.0 + ui.spacing().interact_size.x + 28.0;
+
+        let render_chips = |ui: &mut egui::Ui| {
+            ui.spacing_mut().item_spacing.x = chip_spacing;
+            for (label, val, accent) in &chip_items {
+                kpi_chip(ui, palette, label, val, *accent);
+            }
+        };
+        let render_concurrency = |ui: &mut egui::Ui| {
+            let mut conc = *max_concurrent;
+            ui.spacing_mut().slider_width = 90.0;
+            if ui.add(egui::Slider::new(&mut conc, 1..=8)).changed() {
+                *max_concurrent = conc;
+                actions.push(QueueAction::ConcurrencyChanged(conc));
+            }
+            ui.label(
+                RichText::new("最大并发:")
+                    .size(12.0)
+                    .color(palette.text_secondary),
+            );
+        };
+
+        if chips_w + 12.0 + conc_w <= row_w {
+            ui.horizontal(|ui| {
+                ui.horizontal(render_chips);
+                ui.with_layout(
+                    egui::Layout::right_to_left(egui::Align::Center),
+                    render_concurrency,
+                );
+            });
+        } else {
+            ui.horizontal_wrapped(render_chips);
+            ui.add_space(4.0);
+            ui.allocate_ui_with_layout(
+                egui::vec2(row_w, 28.0),
+                egui::Layout::right_to_left(egui::Align::Center),
+                render_concurrency,
+            );
+        }
+
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            let speed_box_size = egui::vec2(132.0, 44.0);
+            let (rect, _) = ui.allocate_exact_size(speed_box_size, egui::Sense::hover());
+            let painter = ui.painter_at(rect);
+            painter.rect_filled(rect, egui::CornerRadius::same(8), palette.bg_card_elevated);
+            painter.rect_stroke(
+                rect,
+                egui::CornerRadius::same(8),
+                egui::Stroke::new(1.0, palette.border),
+                egui::StrokeKind::Inside,
+            );
+            let mut child_ui = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(rect.shrink2(egui::vec2(8.0, 4.0)))
+                    .layout(egui::Layout::top_down(egui::Align::Center)),
+            );
+            child_ui.spacing_mut().item_spacing.y = 1.0;
+            child_ui.label(RichText::new("总速率").size(11.0).color(palette.text_muted));
+            child_ui.label(
+                RichText::new(format_speed(total_speed))
+                    .size(13.5)
+                    .strong()
+                    .color(palette.indigo),
+            );
+
+            speed_sparkline(ui, palette, speed_history);
+        });
 
         ui.add_space(8.0);
         ui.horizontal_wrapped(|ui| {
@@ -155,7 +211,7 @@ pub fn render_queue_tab(
             {
                 actions.push(QueueAction::RetryAllFailed);
             }
-            if secondary_button_enabled(ui, palette, "清理已完成/已取消", can_clear_completed)
+            if danger_button_enabled(ui, palette, "清理已完成/已取消", can_clear_completed)
                 .clicked()
             {
                 actions.push(QueueAction::ClearCompleted);
@@ -429,7 +485,7 @@ pub fn render_queue_tab(
                         }
                     }
                     TaskStatus::Completed => {
-                        if secondary_button(ui, palette, "移除").clicked() {
+                        if danger_button(ui, palette, "移除").clicked() {
                             actions.push(QueueAction::Remove(task.id));
                         }
                         if matches!(

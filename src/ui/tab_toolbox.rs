@@ -392,6 +392,7 @@ pub fn render_toolbox_tab(
             for rec in filtered {
                 elevated_card_frame(palette).show(ui, |ui| {
                     ui.set_width(ui.available_width());
+                    ui.spacing_mut().item_spacing.y = 4.0;
 
                     let st_color = if rec.status == "已完成" {
                         palette.success
@@ -460,37 +461,165 @@ pub fn render_toolbox_tab(
                         ui.horizontal_wrapped(render_badges);
                     }
 
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(RichText::new(&rec.url).size(11.5).color(palette.text_muted));
-                        if let Some(sz) = rec.file_size {
-                            ui.label(
-                                RichText::new(format!("• {}", format_bytes(sz)))
-                                    .size(11.5)
-                                    .color(palette.text_secondary),
-                            );
-                        }
-                        ui.label(
-                            RichText::new(format!("• {}", format_timestamp_local(&rec.created_at)))
-                                .size(11.5)
-                                .color(palette.text_muted),
-                        );
+                    let font_meta = egui::FontId::proportional(11.5);
+                    let fmt_muted = egui::TextFormat::simple(font_meta.clone(), palette.text_muted);
+                    let fmt_secondary =
+                        egui::TextFormat::simple(font_meta.clone(), palette.text_secondary);
 
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if danger_button(ui, palette, "删除").clicked() {
-                                actions.push(ToolboxAction::DeleteHistoryItem(rec.id.clone()));
-                            }
-                            if let Some(path) = &rec.output_path {
-                                let p = PathBuf::from(path);
-                                if p.exists() && secondary_button(ui, palette, "定位文件").clicked()
-                                {
-                                    actions.push(ToolboxAction::RevealHistoryFile(p));
-                                }
-                            }
+                    let mut url_job = egui::text::LayoutJob::default();
+                    url_job.append(&rec.url, 0.0, fmt_muted.clone());
+                    url_job.append(
+                        &format!(" • 创建 {}", format_timestamp_local(&rec.created_at)),
+                        0.0,
+                        fmt_muted.clone(),
+                    );
+                    ui.add(egui::Label::new(url_job).wrap());
+
+                    let reveal_path = rec
+                        .output_path
+                        .as_deref()
+                        .filter(|s| !s.trim().is_empty())
+                        .map(PathBuf::from)
+                        .filter(|p| p.exists());
+
+                    let mut meta_job = egui::text::LayoutJob::default();
+                    let mut has_prev = false;
+                    if let Some(path) = rec.output_path.as_deref().filter(|s| !s.trim().is_empty())
+                    {
+                        meta_job.append(path, 0.0, fmt_muted.clone());
+                        has_prev = true;
+                    }
+                    if let Some(sz) = rec.file_size {
+                        if has_prev {
+                            meta_job.append(" • ", 0.0, fmt_muted.clone());
+                        }
+                        meta_job.append(&format_bytes(sz), 0.0, fmt_secondary);
+                        has_prev = true;
+                    }
+                    if rec.status == "已完成"
+                        && let Some(done_at) =
+                            rec.completed_at.as_deref().filter(|s| !s.trim().is_empty())
+                    {
+                        if has_prev {
+                            meta_job.append(" • ", 0.0, fmt_muted.clone());
+                        }
+                        meta_job.append(
+                            &format!("完成 {}", format_timestamp_local(done_at)),
+                            0.0,
+                            fmt_muted,
+                        );
+                    }
+
+                    let has_meta = !meta_job.text.is_empty();
+                    let meta_w = if has_meta {
+                        ui.painter()
+                            .layout_no_wrap(meta_job.text.clone(), font_meta, palette.text_muted)
+                            .size()
+                            .x
+                    } else {
+                        0.0
+                    };
+
+                    let btn_font = egui::TextStyle::Button.resolve(ui.style());
+                    let btn_pad_x = ui.spacing().button_padding.x * 2.0 + 2.0;
+                    let measure_btn = |label: &str| -> f32 {
+                        ui.painter()
+                            .layout_no_wrap(
+                                label.to_string(),
+                                btn_font.clone(),
+                                palette.text_primary,
+                            )
+                            .size()
+                            .x
+                            + btn_pad_x
+                    };
+                    let mut btn_count = 2usize;
+                    let mut buttons_w = measure_btn("重新下载") + measure_btn("移除");
+                    if reveal_path.is_some() {
+                        buttons_w += measure_btn("定位文件");
+                        btn_count += 1;
+                    }
+                    buttons_w += spacing * (btn_count.saturating_sub(1) as f32);
+
+                    #[derive(Clone, Copy)]
+                    enum HistoryBtn {
+                        Requeue,
+                        Reveal,
+                        Delete,
+                    }
+                    let mut render_btn = |ui: &mut egui::Ui, btn: HistoryBtn| match btn {
+                        HistoryBtn::Requeue => {
                             if secondary_button(ui, palette, "重新下载").clicked() {
                                 actions.push(ToolboxAction::RequeueFromHistory(rec.clone()));
                             }
-                        });
-                    });
+                        }
+                        HistoryBtn::Reveal => {
+                            if let Some(p) = &reveal_path
+                                && secondary_button(ui, palette, "定位文件").clicked()
+                            {
+                                actions.push(ToolboxAction::RevealHistoryFile(p.clone()));
+                            }
+                        }
+                        HistoryBtn::Delete => {
+                            if danger_button(ui, palette, "移除").clicked() {
+                                actions.push(ToolboxAction::DeleteHistoryItem(rec.id.clone()));
+                            }
+                        }
+                    };
+
+                    if meta_w + 16.0 + buttons_w <= row_w {
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(row_w, 32.0),
+                            egui::Layout::left_to_right(egui::Align::TOP),
+                            |ui| {
+                                if has_meta {
+                                    ui.add(egui::Label::new(meta_job).wrap());
+                                }
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        for btn in [
+                                            HistoryBtn::Delete,
+                                            HistoryBtn::Reveal,
+                                            HistoryBtn::Requeue,
+                                        ] {
+                                            render_btn(ui, btn);
+                                        }
+                                    },
+                                );
+                            },
+                        );
+                    } else {
+                        if has_meta {
+                            ui.add(egui::Label::new(meta_job).wrap());
+                            ui.add_space(2.0);
+                        }
+                        if buttons_w <= row_w {
+                            ui.allocate_ui_with_layout(
+                                egui::vec2(row_w, 32.0),
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    for btn in [
+                                        HistoryBtn::Delete,
+                                        HistoryBtn::Reveal,
+                                        HistoryBtn::Requeue,
+                                    ] {
+                                        render_btn(ui, btn);
+                                    }
+                                },
+                            );
+                        } else {
+                            ui.horizontal_wrapped(|ui| {
+                                for btn in [
+                                    HistoryBtn::Requeue,
+                                    HistoryBtn::Reveal,
+                                    HistoryBtn::Delete,
+                                ] {
+                                    render_btn(ui, btn);
+                                }
+                            });
+                        }
+                    }
                 });
                 ui.add_space(6.0);
             }
