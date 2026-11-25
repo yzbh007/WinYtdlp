@@ -107,6 +107,89 @@ impl ConcurrencyGate {
     }
 }
 
+#[cfg(windows)]
+fn clipboard_sequence_number() -> Option<u32> {
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn GetClipboardSequenceNumber() -> u32;
+    }
+    // SAFETY: `GetClipboardSequenceNumber` takes no arguments and is safe to call from any thread.
+    let seq = unsafe { GetClipboardSequenceNumber() };
+    (seq != 0).then_some(seq)
+}
+
+#[cfg(not(windows))]
+fn clipboard_sequence_number() -> Option<u32> {
+    None
+}
+
+async fn read_clipboard_text() -> Option<String> {
+    tokio::task::spawn_blocking(|| {
+        arboard::Clipboard::new()
+            .ok()
+            .and_then(|mut cb| cb.get_text().ok())
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ClipboardPollAction {
+    Skip,
+    SnapshotTextOnly,
+    Process { dedup_by_text: bool },
+}
+
+#[derive(Debug, Clone)]
+struct ClipboardWatcherState {
+    was_enabled: bool,
+    last_seq: Option<u32>,
+    last_text: String,
+}
+
+impl ClipboardWatcherState {
+    fn new(initial_enabled: bool, initial_seq: Option<u32>, initial_text: String) -> Self {
+        Self {
+            was_enabled: initial_enabled,
+            last_seq: initial_seq,
+            last_text: initial_text,
+        }
+    }
+
+    fn on_tick(&mut self, enabled: bool, current_seq: Option<u32>) -> ClipboardPollAction {
+        if !enabled {
+            self.was_enabled = false;
+            return ClipboardPollAction::Skip;
+        }
+
+        if !self.was_enabled {
+            self.was_enabled = true;
+            self.last_seq = current_seq;
+            return if current_seq.is_some() {
+                ClipboardPollAction::Skip
+            } else {
+                ClipboardPollAction::SnapshotTextOnly
+            };
+        }
+
+        if let (Some(cur), Some(prev)) = (current_seq, self.last_seq) {
+            if cur == prev {
+                return ClipboardPollAction::Skip;
+            }
+            self.last_seq = Some(cur);
+            ClipboardPollAction::Process {
+                dedup_by_text: false,
+            }
+        } else {
+            self.last_seq = current_seq;
+            ClipboardPollAction::Process {
+                dedup_by_text: true,
+            }
+        }
+    }
+}
+
 /// Thread-safe handle to spawn and control background async tasks.
 #[derive(Clone)]
 pub struct EngineHandle {
@@ -164,43 +247,46 @@ impl EngineHandle {
     pub fn start_clipboard_watcher(&self, initial_enabled: bool, initial_text: String) {
         self.clipboard_monitor
             .store(initial_enabled, Ordering::SeqCst);
+        let initial_seq = clipboard_sequence_number();
         let this = self.clone();
         self.runtime.spawn(async move {
-            let mut last_text = initial_text;
-            let mut was_enabled = initial_enabled;
+            let mut state = ClipboardWatcherState::new(initial_enabled, initial_seq, initial_text);
             loop {
                 tokio::time::sleep(std::time::Duration::from_millis(650)).await;
                 let enabled = this.clipboard_monitor.load(Ordering::SeqCst);
-                if !enabled {
-                    was_enabled = false;
-                    continue;
+                let current_seq = if enabled {
+                    clipboard_sequence_number()
+                } else {
+                    None
+                };
+                let was_enabled_before = state.was_enabled;
+                let action = state.on_tick(enabled, current_seq);
+
+                if (!enabled || !was_enabled_before)
+                    && let Ok(mut guard) = this.ignored_clipboard_text.lock()
+                {
+                    *guard = None;
                 }
 
-                let text = tokio::task::spawn_blocking(|| {
-                    arboard::Clipboard::new()
-                        .ok()
-                        .and_then(|mut cb| cb.get_text().ok())
-                })
-                .await
-                .ok()
-                .flatten();
+                let dedup_by_text = match action {
+                    ClipboardPollAction::Skip => continue,
+                    ClipboardPollAction::SnapshotTextOnly => {
+                        if let Some(text) = read_clipboard_text().await {
+                            state.last_text = text;
+                        }
+                        continue;
+                    }
+                    ClipboardPollAction::Process { dedup_by_text } => dedup_by_text,
+                };
 
-                let Some(text) = text else {
-                    was_enabled = true;
+                let Some(text) = read_clipboard_text().await else {
                     continue;
                 };
 
-                // Snapshot existing clipboard content when monitor is freshly turned on.
-                if !was_enabled {
-                    was_enabled = true;
-                    last_text = text;
+                if dedup_by_text && text == state.last_text {
                     continue;
                 }
-
-                if text == last_text {
-                    continue;
-                }
-                last_text = text.clone();
+                state.last_text = text.clone();
 
                 let is_self_copied = this
                     .ignored_clipboard_text
@@ -573,7 +659,10 @@ pub fn is_supported_clipboard_media_url(url: &str) -> bool {
         return false;
     };
 
-    let path_part = after_scheme.split(['?', '#']).next().unwrap_or(after_scheme);
+    let path_part = after_scheme
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(after_scheme);
     const MEDIA_EXTS: &[&str] = &[
         ".mp4", ".mkv", ".webm", ".mov", ".m4v", ".avi", ".flv", ".ts", ".mp3", ".m4a", ".flac",
         ".wav", ".ogg", ".opus", ".aac", ".m3u8", ".mpd",
@@ -669,5 +758,40 @@ mod tests {
         assert!(!is_supported_clipboard_media_url(
             "https://kaisery.github.io/trpl-zh-cn/ch07-04-bringing-paths-into-scope-with-the-use-keyword.html"
         ));
+    }
+
+    #[test]
+    fn clipboard_watcher_detects_recopy_via_sequence_number() {
+        // 1. Copy URL while disabled -> enable monitor -> snapshots seq 10 without emitting.
+        let mut state = ClipboardWatcherState::new(false, Some(9), String::new());
+        assert_eq!(state.on_tick(false, Some(10)), ClipboardPollAction::Skip);
+        assert_eq!(state.on_tick(true, Some(10)), ClipboardPollAction::Skip);
+        // No change yet
+        assert_eq!(state.on_tick(true, Some(10)), ClipboardPollAction::Skip);
+        // 2. Re-copying the exact same URL increments seq to 11 -> must process without text dedup.
+        assert_eq!(
+            state.on_tick(true, Some(11)),
+            ClipboardPollAction::Process {
+                dedup_by_text: false
+            }
+        );
+        // Next tick at seq 11 skips
+        assert_eq!(state.on_tick(true, Some(11)), ClipboardPollAction::Skip);
+    }
+
+    #[test]
+    fn clipboard_watcher_falls_back_to_text_diff_without_sequence() {
+        let mut state = ClipboardWatcherState::new(false, None, String::new());
+        assert_eq!(state.on_tick(false, None), ClipboardPollAction::Skip);
+        assert_eq!(
+            state.on_tick(true, None),
+            ClipboardPollAction::SnapshotTextOnly
+        );
+        assert_eq!(
+            state.on_tick(true, None),
+            ClipboardPollAction::Process {
+                dedup_by_text: true
+            }
+        );
     }
 }

@@ -219,7 +219,13 @@ impl WinYtdlpApp {
                     self.show_toast(format!("无效的媒体链接，未加入队列: {reason}"));
                 }
                 EngineEvent::ClipboardUrlDetected(url) => {
-                    if !self.probe_state.probing && url != self.probe_state.url_input {
+                    let already_in_input = url == self.probe_state.url_input.trim();
+                    let already_probed = self
+                        .probe_state
+                        .probed_info
+                        .as_ref()
+                        .is_some_and(|i| i.webpage_url == url);
+                    if !self.probe_state.probing && !already_in_input && !already_probed {
                         self.probe_state.url_input = url.clone();
                         if self.config.auto_probe_on_paste {
                             self.start_probe(url);
@@ -767,8 +773,6 @@ impl WinYtdlpApp {
                         is_dirty,
                     );
                     self.handle_settings_actions(actions);
-                    self.engine
-                        .set_clipboard_monitor(self.config.clipboard_monitor);
                 } else {
                     egui::ScrollArea::vertical()
                         .auto_shrink([false, false])
@@ -1109,6 +1113,8 @@ impl WinYtdlpApp {
                 SettingsAction::SaveGlobalConfig => match self.config.save() {
                     Ok(()) => {
                         self.saved_config = self.config.clone();
+                        self.engine
+                            .set_clipboard_monitor(self.saved_config.clipboard_monitor);
                         self.reset_probe_options_to_template();
                         let msg = match self.settings_state.editing_preset_name.as_deref() {
                             Some(name) => format!("模板「{name}」配置已保存到本地"),
@@ -1152,6 +1158,8 @@ impl WinYtdlpApp {
                     self.config.default_options = DownloadOptions::default();
                     if self.config.save().is_ok() {
                         self.saved_config = self.config.clone();
+                        self.engine
+                            .set_clipboard_monitor(self.saved_config.clipboard_monitor);
                     }
                     self.reset_probe_options_to_template();
                     self.show_toast("已恢复默认下载参数");
