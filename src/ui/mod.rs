@@ -14,13 +14,14 @@ use tokio::sync::mpsc;
 
 use crate::command_builder::{build_download_args, format_command_preview};
 use crate::config::{AppConfig, DownloadOptions, QualityPreset, SavedPreset};
-use crate::engine::downloader::WorkerEvent;
+use crate::engine::downloader::{WorkerEvent, cleanup_task_temp_dir};
 use crate::engine::prober::looks_like_direct_media_url;
 use crate::engine::{EngineEvent, EngineHandle};
 use crate::models::{
     BinaryStatus, DownloadTask, EngineKind, HistoryRecord, TaskStatus, VideoInfo,
     next_available_path, parse_file_lock_error,
 };
+use crate::storage::normalize_restored_task;
 use crate::ui::tab_probe::{ProbeAction, ProbeTabState, render_probe_tab};
 use crate::ui::tab_queue::{QueueAction, render_queue_tab};
 use crate::ui::tab_settings::{SettingsAction, SettingsTabState, render_settings_tab};
@@ -53,6 +54,9 @@ pub struct WinYtdlpApp {
     history: Vec<HistoryRecord>,
     speed_history: VecDeque<f64>,
     last_speed_sample: Instant,
+    queue_progress_dirty: bool,
+    last_queue_progress_flush: Instant,
+    shut_down: bool,
 
     clipboard: Option<arboard::Clipboard>,
 
@@ -76,6 +80,21 @@ impl WinYtdlpApp {
             config.custom_ffmpeg_path.clone(),
         );
         engine.load_history();
+
+        let mut tasks = engine.load_queue_sync();
+        let mut normalized_any = false;
+        for task in &mut tasks {
+            let (changed, needs_cleanup) = normalize_restored_task(task);
+            if changed {
+                normalized_any = true;
+            }
+            if needs_cleanup {
+                cleanup_task_temp_dir(&task.options.save_dir, task.id);
+            }
+        }
+        if normalized_any {
+            engine.schedule_queue_save(tasks.clone());
+        }
 
         let mut clipboard = arboard::Clipboard::new().ok();
         let initial_clip = clipboard
@@ -102,13 +121,55 @@ impl WinYtdlpApp {
             probe_state: ProbeTabState::default(),
             settings_state: SettingsTabState::default(),
             toolbox_state: ToolboxTabState::default(),
-            tasks: Vec::new(),
+            tasks,
             history: Vec::new(),
             speed_history,
             last_speed_sample: Instant::now(),
+            queue_progress_dirty: false,
+            last_queue_progress_flush: Instant::now(),
+            shut_down: false,
             clipboard,
             toast: None,
         }
+    }
+
+    fn persist_queue_now(&mut self) {
+        self.queue_progress_dirty = false;
+        self.last_queue_progress_flush = Instant::now();
+        self.engine.schedule_queue_save(self.tasks.clone());
+    }
+
+    fn can_resume_engine(&mut self, kind: EngineKind) -> bool {
+        if kind == EngineKind::YtDlp {
+            if !self.binaries_checked {
+                self.show_toast("正在检测内核环境，请稍候片刻再继续");
+                return false;
+            }
+            if self.binaries.ytdlp_path.is_none() {
+                self.show_toast("未检测到 yt-dlp.exe，请前往「内核与历史」一键安装");
+                self.tab = AppTab::Toolbox;
+                return false;
+            }
+        }
+        true
+    }
+
+    fn shutdown(&mut self) {
+        if self.shut_down {
+            return;
+        }
+        self.shut_down = true;
+        self.engine.pause_all_for_shutdown();
+        self.drain_engine_events();
+
+        let mut snapshot = self.tasks.clone();
+        for task in &mut snapshot {
+            let (_, needs_cleanup) = normalize_restored_task(task);
+            if needs_cleanup {
+                cleanup_task_temp_dir(&task.options.save_dir, task.id);
+            }
+        }
+        self.engine.flush_queue_sync(snapshot);
     }
 
     fn show_toast(&mut self, msg: impl Into<String>) {
@@ -258,17 +319,20 @@ impl WinYtdlpApp {
                         task.progress.stage_label = stage.clone();
                     }
                     task.status = status;
+                    self.persist_queue_now();
                 }
             }
             WorkerEvent::Progress { task_id, progress } => {
                 if let Some(task) = self.tasks.iter_mut().find(|t| t.id == task_id) {
                     task.progress = progress;
+                    self.queue_progress_dirty = true;
                 }
             }
             WorkerEvent::OutputFile { task_id, path } => {
                 if let Some(task) = self.tasks.iter_mut().find(|t| t.id == task_id) {
                     update_title_from_output_path(task, &path);
                     task.output_path = Some(path);
+                    self.persist_queue_now();
                 }
             }
             WorkerEvent::LogLine { task_id, line } => {
@@ -285,7 +349,9 @@ impl WinYtdlpApp {
                 was_cancelled,
             } => {
                 let mut record_to_save: Option<HistoryRecord> = None;
+                let mut found = false;
                 if let Some(task) = self.tasks.iter_mut().find(|t| t.id == task_id) {
+                    found = true;
                     if let Some(p) = final_path {
                         update_title_from_output_path(task, &p);
                         task.output_path = Some(p);
@@ -293,13 +359,16 @@ impl WinYtdlpApp {
                     if was_paused {
                         task.status = TaskStatus::Paused;
                         task.progress.speed_bytes_per_sec = None;
+                        task.progress.eta_seconds = None;
                         task.progress.stage_label = "已暂停（支持断点续传）".to_string();
                     } else if was_cancelled {
                         task.status = TaskStatus::Cancelled;
                         task.progress.speed_bytes_per_sec = None;
+                        task.progress.eta_seconds = None;
                         task.progress.stage_label = "已取消".to_string();
                     } else if let Some(err) = error {
                         task.progress.speed_bytes_per_sec = None;
+                        task.progress.eta_seconds = None;
                         task.push_log(format!("[ERROR] {err}"));
 
                         if let Some((target_path, temp_path)) =
@@ -362,6 +431,9 @@ impl WinYtdlpApp {
                             completed_at: Some(Utc::now().to_rfc3339()),
                         });
                     }
+                }
+                if found {
+                    self.persist_queue_now();
                 }
                 if let Some(rec) = record_to_save {
                     self.engine.upsert_history(rec);
@@ -457,6 +529,7 @@ impl WinYtdlpApp {
         );
         let task_id = task.id;
         self.tasks.insert(0, task);
+        self.persist_queue_now();
 
         self.engine.enqueue_download(
             task_id,
@@ -518,7 +591,7 @@ impl WinYtdlpApp {
 
 impl Drop for WinYtdlpApp {
     fn drop(&mut self) {
-        self.engine.cancel_all_tasks();
+        self.shutdown();
     }
 }
 
@@ -528,7 +601,7 @@ impl eframe::App for WinYtdlpApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        self.engine.cancel_all_tasks();
+        self.shutdown();
     }
 }
 
@@ -543,6 +616,12 @@ impl WinYtdlpApp {
         let ctx = ui.ctx().clone();
         self.drain_engine_events();
         self.sample_bandwidth();
+
+        if self.queue_progress_dirty
+            && self.last_queue_progress_flush.elapsed() >= Duration::from_secs(2)
+        {
+            self.persist_queue_now();
+        }
 
         if self.tasks.iter().any(|t| t.status.is_active())
             || self.toolbox_state.installing_ytdlp
@@ -560,7 +639,7 @@ impl WinYtdlpApp {
             .frame(
                 egui::Frame::NONE
                     .fill(palette.bg_sidebar)
-                    .stroke(Stroke::new(1.0, palette.border))
+                    .stroke(Stroke::new(1.0_f32, palette.border))
                     .inner_margin(Margin::same(14)),
             )
             .show_inside(ui, |ui| {
@@ -609,11 +688,11 @@ impl WinYtdlpApp {
                         egui::Color32::TRANSPARENT
                     };
                     let stroke = if selected {
-                        Stroke::new(1.2, palette.accent)
+                        Stroke::new(1.2_f32, palette.accent)
                     } else if hovered {
-                        Stroke::new(1.2, palette.accent.gamma_multiply(0.6))
+                        Stroke::new(1.2_f32, palette.accent.gamma_multiply(0.6))
                     } else {
-                        Stroke::new(1.2, egui::Color32::TRANSPARENT)
+                        Stroke::new(1.2_f32, egui::Color32::TRANSPARENT)
                     };
                     let text_col = if selected {
                         palette.accent
@@ -664,9 +743,9 @@ impl WinYtdlpApp {
                             .read_response(status_card_id)
                             .is_some_and(|r| r.hovered());
                         let status_stroke = if status_hovered {
-                            Stroke::new(1.0, palette.accent.gamma_multiply(0.7))
+                            Stroke::new(1.0_f32, palette.accent.gamma_multiply(0.7))
                         } else {
-                            Stroke::new(1.0, palette.border)
+                            Stroke::new(1.0_f32, palette.border)
                         };
                         let status_frame_resp = egui::Frame::NONE
                             .fill(palette.bg_card)
@@ -827,7 +906,7 @@ impl WinYtdlpApp {
                     .show(&ctx, |ui| {
                         egui::Frame::NONE
                             .fill(palette.bg_card)
-                            .stroke(Stroke::new(1.0, palette.success.gamma_multiply(0.6)))
+                            .stroke(Stroke::new(1.0_f32, palette.success.gamma_multiply(0.6)))
                             .corner_radius(CornerRadius::same(8))
                             .inner_margin(Margin::symmetric(12, 8))
                             .show(ui, |ui| {
@@ -906,12 +985,24 @@ impl WinYtdlpApp {
                     }
                 }
                 QueueAction::ResumeOrRetry(id) => {
+                    let Some(kind) = self
+                        .tasks
+                        .iter()
+                        .find(|t| t.id == id)
+                        .map(|t| t.engine_kind)
+                    else {
+                        continue;
+                    };
+                    if !self.can_resume_engine(kind) {
+                        continue;
+                    }
                     let requeue = self.tasks.iter_mut().find(|t| t.id == id).map(|t| {
                         t.status = TaskStatus::Queued;
                         t.progress.stage_label = "重新排队中".to_string();
                         (t.url.clone(), t.options.clone(), t.engine_kind)
                     });
                     if let Some((url, opts, kind)) = requeue {
+                        self.persist_queue_now();
                         self.engine.enqueue_download(
                             id,
                             url,
@@ -940,6 +1031,7 @@ impl WinYtdlpApp {
                         self.engine.cancel_task(id);
                     }
                     self.tasks.retain(|t| t.id != id);
+                    self.persist_queue_now();
                 }
                 QueueAction::SaveTempAutoRename(id) => {
                     self.resolve_locked_task(id, false);
@@ -962,6 +1054,12 @@ impl WinYtdlpApp {
                     }
                 }
                 QueueAction::ResumeAllPaused => {
+                    let needs_ytdlp = self.tasks.iter().any(|t| {
+                        matches!(t.status, TaskStatus::Paused) && t.engine_kind == EngineKind::YtDlp
+                    });
+                    if needs_ytdlp && !self.can_resume_engine(EngineKind::YtDlp) {
+                        continue;
+                    }
                     let to_resume: Vec<_> = self
                         .tasks
                         .iter_mut()
@@ -972,18 +1070,28 @@ impl WinYtdlpApp {
                             (t.id, t.url.clone(), t.options.clone(), t.engine_kind)
                         })
                         .collect();
-                    for (id, url, opts, kind) in to_resume {
-                        self.engine.enqueue_download(
-                            id,
-                            url,
-                            opts,
-                            kind,
-                            self.binaries.ytdlp_path.clone(),
-                            self.binaries.ffmpeg_path.clone(),
-                        );
+                    if !to_resume.is_empty() {
+                        self.persist_queue_now();
+                        for (id, url, opts, kind) in to_resume {
+                            self.engine.enqueue_download(
+                                id,
+                                url,
+                                opts,
+                                kind,
+                                self.binaries.ytdlp_path.clone(),
+                                self.binaries.ffmpeg_path.clone(),
+                            );
+                        }
                     }
                 }
                 QueueAction::RetryAllFailed => {
+                    let needs_ytdlp = self.tasks.iter().any(|t| {
+                        matches!(t.status, TaskStatus::Failed(_))
+                            && t.engine_kind == EngineKind::YtDlp
+                    });
+                    if needs_ytdlp && !self.can_resume_engine(EngineKind::YtDlp) {
+                        continue;
+                    }
                     let to_retry: Vec<_> = self
                         .tasks
                         .iter_mut()
@@ -994,19 +1102,32 @@ impl WinYtdlpApp {
                             (t.id, t.url.clone(), t.options.clone(), t.engine_kind)
                         })
                         .collect();
-                    for (id, url, opts, kind) in to_retry {
-                        self.engine.enqueue_download(
-                            id,
-                            url,
-                            opts,
-                            kind,
-                            self.binaries.ytdlp_path.clone(),
-                            self.binaries.ffmpeg_path.clone(),
-                        );
+                    if !to_retry.is_empty() {
+                        self.persist_queue_now();
+                        for (id, url, opts, kind) in to_retry {
+                            self.engine.enqueue_download(
+                                id,
+                                url,
+                                opts,
+                                kind,
+                                self.binaries.ytdlp_path.clone(),
+                                self.binaries.ffmpeg_path.clone(),
+                            );
+                        }
                     }
                 }
                 QueueAction::ClearCompleted => {
+                    let removed: Vec<_> = self
+                        .tasks
+                        .iter()
+                        .filter(|t| t.status.is_terminal())
+                        .map(|t| (t.id, t.options.save_dir.clone()))
+                        .collect();
+                    for (id, save_dir) in removed {
+                        self.engine.remove_task_and_cleanup(id, save_dir);
+                    }
                     self.tasks.retain(|t| !t.status.is_terminal());
+                    self.persist_queue_now();
                 }
                 QueueAction::CopyCommand(cmd) => {
                     self.copy_to_clipboard(&cmd, "已复制任务命令");
@@ -1019,7 +1140,11 @@ impl WinYtdlpApp {
                     }
                 }
                 QueueAction::OpenFile(path) => {
-                    let _ = open::that(&path);
+                    if !path.exists() {
+                        self.show_toast("目标文件或目录不存在（可能已被移动或删除）");
+                    } else {
+                        let _ = open::that(&path);
+                    }
                 }
                 QueueAction::RevealInExplorer(path) => {
                     reveal_in_explorer(&path);
@@ -1071,7 +1196,9 @@ impl WinYtdlpApp {
         match move_temp_file(&temp_path, &dest) {
             Ok(file_size) => {
                 let mut rec_opt = None;
+                let mut updated = false;
                 if let Some(task) = self.tasks.iter_mut().find(|t| t.id == id) {
+                    updated = true;
                     task.output_path = Some(dest.clone());
                     task.status = TaskStatus::Completed;
                     task.completed_at = Some(Utc::now());
@@ -1091,6 +1218,9 @@ impl WinYtdlpApp {
                         created_at: task.created_at.to_rfc3339(),
                         completed_at: Some(Utc::now().to_rfc3339()),
                     });
+                }
+                if updated {
+                    self.persist_queue_now();
                 }
                 if let Some(rec) = rec_opt {
                     self.engine.upsert_history(rec);

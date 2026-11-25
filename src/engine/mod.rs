@@ -14,7 +14,7 @@ use uuid::Uuid;
 
 use crate::config::DownloadOptions;
 use crate::engine::downloader::{DownloadJob, WorkerEvent, run_download_job};
-use crate::models::{BinaryStatus, EngineKind, HistoryRecord, VideoInfo};
+use crate::models::{BinaryStatus, DownloadTask, EngineKind, HistoryRecord, VideoInfo};
 use crate::storage::HistoryStore;
 
 /// Events delivered from the background Tokio engine to the GUI thread.
@@ -201,6 +201,10 @@ pub struct EngineHandle {
     run_seq: Arc<AtomicU64>,
     gate: Arc<ConcurrencyGate>,
     history: Arc<tokio::sync::OnceCell<Option<HistoryStore>>>,
+    queue_pending: Arc<Mutex<Option<Vec<DownloadTask>>>>,
+    queue_notify: Arc<Notify>,
+    queue_write_lock: Arc<tokio::sync::Mutex<()>>,
+    queue_writer_stop: Arc<AtomicBool>,
     clipboard_monitor: Arc<AtomicBool>,
     ignored_clipboard_text: Arc<Mutex<Option<String>>>,
 }
@@ -217,6 +221,43 @@ impl EngineHandle {
         );
         let (event_tx, event_rx) = mpsc::unbounded_channel();
 
+        let history = Arc::new(tokio::sync::OnceCell::new());
+        let queue_pending: Arc<Mutex<Option<Vec<DownloadTask>>>> = Arc::new(Mutex::new(None));
+        let queue_notify = Arc::new(Notify::new());
+        let queue_write_lock = Arc::new(tokio::sync::Mutex::new(()));
+        let queue_writer_stop = Arc::new(AtomicBool::new(false));
+
+        // Dedicated serialized background writer that coalesces rapid queue snapshots.
+        {
+            let history = history.clone();
+            let pending = queue_pending.clone();
+            let notify = queue_notify.clone();
+            let write_lock = queue_write_lock.clone();
+            let stop = queue_writer_stop.clone();
+            runtime.spawn(async move {
+                loop {
+                    let snapshot = pending.lock().ok().and_then(|mut slot| slot.take());
+                    if let Some(tasks) = snapshot {
+                        let _guard = write_lock.lock().await;
+                        let store = history
+                            .get_or_init(|| async { HistoryStore::open_default().await.ok() })
+                            .await
+                            .clone();
+                        if let Some(store) = store
+                            && let Err(e) = store.replace_queue_tasks(&tasks).await
+                        {
+                            tracing::warn!("failed to persist queue snapshot: {e}");
+                        }
+                        continue;
+                    }
+                    if stop.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    notify.notified().await;
+                }
+            });
+        }
+
         Ok((
             Self {
                 runtime,
@@ -226,7 +267,11 @@ impl EngineHandle {
                 task_locks: Arc::new(Mutex::new(HashMap::new())),
                 run_seq: Arc::new(AtomicU64::new(1)),
                 gate: Arc::new(ConcurrencyGate::new(max_concurrent)),
-                history: Arc::new(tokio::sync::OnceCell::new()),
+                history,
+                queue_pending,
+                queue_notify,
+                queue_write_lock,
+                queue_writer_stop,
                 clipboard_monitor: Arc::new(AtomicBool::new(false)),
                 ignored_clipboard_text: Arc::new(Mutex::new(None)),
             },
@@ -338,6 +383,49 @@ impl EngineHandle {
             .get_or_init(|| async { HistoryStore::open_default().await.ok() })
             .await
             .clone()
+    }
+
+    /// Synchronously load the persisted download queue at startup so the first UI frame
+    /// renders the restored tasks without flicker or races against new user actions.
+    pub fn load_queue_sync(&self) -> Vec<DownloadTask> {
+        self.runtime.block_on(async {
+            if let Some(store) = self.get_history().await {
+                match store.load_queue_tasks().await {
+                    Ok(tasks) => tasks,
+                    Err(e) => {
+                        tracing::warn!("failed to load persisted queue: {e}");
+                        Vec::new()
+                    }
+                }
+            } else {
+                Vec::new()
+            }
+        })
+    }
+
+    /// Schedule an asynchronous coalesced snapshot write of the current download queue.
+    pub fn schedule_queue_save(&self, tasks: Vec<DownloadTask>) {
+        if let Ok(mut slot) = self.queue_pending.lock() {
+            *slot = Some(tasks);
+        }
+        self.queue_notify.notify_one();
+    }
+
+    /// Synchronously flush the final queue snapshot on application shutdown.
+    pub fn flush_queue_sync(&self, tasks: Vec<DownloadTask>) {
+        self.queue_writer_stop.store(true, Ordering::SeqCst);
+        if let Ok(mut slot) = self.queue_pending.lock() {
+            *slot = None;
+        }
+        self.queue_notify.notify_one();
+        self.runtime.block_on(async {
+            let _guard = self.queue_write_lock.lock().await;
+            if let Some(store) = self.get_history().await
+                && let Err(e) = store.replace_queue_tasks(&tasks).await
+            {
+                tracing::warn!("failed to flush persisted queue on shutdown: {e}");
+            }
+        });
     }
 
     pub fn detect_binaries(&self, custom_ytdlp: Option<PathBuf>, custom_ffmpeg: Option<PathBuf>) {
@@ -572,13 +660,33 @@ impl EngineHandle {
         });
     }
 
-    pub fn cancel_all_tasks(&self) {
-        if let Ok(map) = self.controls.lock() {
+    /// Gracefully pause all running/queued workers during app shutdown so partial files
+    /// (`.part` inside `.winytdlp_tmp/<task_id>`) are preserved for resume on next launch.
+    pub fn pause_all_for_shutdown(&self) {
+        let had_active = if let Ok(map) = self.controls.lock() {
             for ctrl in map.values() {
-                ctrl.pause_flag.store(false, Ordering::SeqCst);
+                ctrl.pause_flag.store(true, Ordering::SeqCst);
                 ctrl.cancel_token.cancel();
             }
+            !map.is_empty()
+        } else {
+            false
+        };
+
+        if !had_active {
+            return;
         }
+
+        self.runtime.block_on(async {
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(1800);
+            loop {
+                let remaining = self.controls.lock().map(|m| m.len()).unwrap_or(0);
+                if remaining == 0 || tokio::time::Instant::now() >= deadline {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+        });
     }
 
     pub fn load_history(&self) {

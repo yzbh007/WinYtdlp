@@ -260,7 +260,7 @@ pub fn render_settings_tab(
             .show(&ctx, |ui| {
                 egui::Frame::NONE
                     .fill(palette.bg_card)
-                    .stroke(egui::Stroke::new(1.2, palette.border))
+                    .stroke(egui::Stroke::new(1.2_f32, palette.border))
                     .corner_radius(CornerRadius::same(12))
                     .inner_margin(Margin::same(20))
                     .shadow(egui::Shadow {

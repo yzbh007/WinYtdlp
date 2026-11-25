@@ -422,7 +422,9 @@ pub fn render_toolbox_tab(
                             .x
                             + 18.0
                     };
-                    let mut badges_w = measure_badge(&rec.format_summary) + measure_badge(&rec.status) + spacing * 2.0;
+                    let mut badges_w = measure_badge(&rec.format_summary)
+                        + measure_badge(&rec.status)
+                        + spacing * 2.0;
                     if rec.engine_kind != "yt-dlp" {
                         badges_w += measure_badge(&rec.engine_kind) + spacing;
                     }
@@ -536,7 +538,7 @@ pub fn render_toolbox_tab(
                     let mut btn_count = 2usize;
                     let mut buttons_w = measure_btn("重新下载") + measure_btn("移除");
                     if reveal_path.is_some() {
-                        buttons_w += measure_btn("定位文件");
+                        buttons_w += measure_btn("打开目录");
                         btn_count += 1;
                     }
                     buttons_w += spacing * (btn_count.saturating_sub(1) as f32);
@@ -555,7 +557,7 @@ pub fn render_toolbox_tab(
                         }
                         HistoryBtn::Reveal => {
                             if let Some(p) = &reveal_path
-                                && secondary_button(ui, palette, "定位文件").clicked()
+                                && secondary_button(ui, palette, "打开目录").clicked()
                             {
                                 actions.push(ToolboxAction::RevealHistoryFile(p.clone()));
                             }
@@ -610,11 +612,9 @@ pub fn render_toolbox_tab(
                             );
                         } else {
                             ui.horizontal_wrapped(|ui| {
-                                for btn in [
-                                    HistoryBtn::Requeue,
-                                    HistoryBtn::Reveal,
-                                    HistoryBtn::Delete,
-                                ] {
+                                for btn in
+                                    [HistoryBtn::Requeue, HistoryBtn::Reveal, HistoryBtn::Delete]
+                                {
                                     render_btn(ui, btn);
                                 }
                             });

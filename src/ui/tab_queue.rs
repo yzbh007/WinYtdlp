@@ -170,7 +170,7 @@ pub fn render_queue_tab(
             painter.rect_stroke(
                 rect,
                 egui::CornerRadius::same(8),
-                egui::Stroke::new(1.0, palette.border),
+                egui::Stroke::new(1.0_f32, palette.border),
                 egui::StrokeKind::Inside,
             );
             let mut child_ui = ui.new_child(
@@ -257,7 +257,7 @@ pub fn render_queue_tab(
                     right_w = (card_w - thumb_sz.x - ui.spacing().item_spacing.x - 4.0).max(120.0);
                     egui::Frame::NONE
                         .fill(palette.bg_card_elevated)
-                        .stroke(Stroke::new(1.0, palette.border))
+                        .stroke(Stroke::new(1.0_f32, palette.border))
                         .corner_radius(CornerRadius::same(6))
                         .show(ui, |ui| {
                             ui.set_min_size(thumb_sz);
@@ -436,7 +436,7 @@ pub fn render_queue_tab(
                         .color(palette.text_primary),
                 )
                 .fill(palette.bg_card_elevated)
-                .stroke(Stroke::new(1.0, palette.border))
+                .stroke(Stroke::new(1.0_f32, palette.border))
                 .corner_radius(CornerRadius::same(7))
                 .min_size(egui::Vec2::new(86.0, 26.0));
                 if ui.add(log_btn).clicked() {
@@ -539,7 +539,7 @@ pub fn render_queue_tab(
                     ui.add_space(6.0);
                     egui::Frame::NONE
                         .fill(palette.warning.gamma_multiply(0.12))
-                        .stroke(Stroke::new(1.0, palette.warning.gamma_multiply(0.45)))
+                        .stroke(Stroke::new(1.0_f32, palette.warning.gamma_multiply(0.45)))
                         .corner_radius(CornerRadius::same(8))
                         .inner_margin(egui::Margin::symmetric(10, 8))
                         .show(ui, |ui| {
@@ -567,7 +567,7 @@ pub fn render_queue_tab(
                     ui.add_space(6.0);
                     egui::Frame::NONE
                         .fill(palette.danger.gamma_multiply(0.10))
-                        .stroke(Stroke::new(1.0, palette.danger.gamma_multiply(0.40)))
+                        .stroke(Stroke::new(1.0_f32, palette.danger.gamma_multiply(0.40)))
                         .corner_radius(CornerRadius::same(8))
                         .inner_margin(egui::Margin::symmetric(10, 8))
                         .show(ui, |ui| {
@@ -592,7 +592,7 @@ pub fn render_queue_tab(
                     } else {
                         Color32::from_rgb(240, 244, 250)
                     })
-                    .stroke(Stroke::new(1.0, palette.border))
+                    .stroke(Stroke::new(1.0_f32, palette.border))
                     .corner_radius(CornerRadius::same(8))
                     .inner_margin(egui::Margin::same(10))
                     .show(ui, |ui| {
@@ -659,7 +659,7 @@ pub fn render_queue_tab(
 fn kpi_chip(ui: &mut egui::Ui, palette: Palette, label: &str, value: &str, accent: Color32) {
     egui::Frame::NONE
         .fill(palette.bg_card_elevated)
-        .stroke(Stroke::new(1.0, palette.border))
+        .stroke(Stroke::new(1.0_f32, palette.border))
         .corner_radius(CornerRadius::same(8))
         .inner_margin(egui::Margin::symmetric(10, 4))
         .show(ui, |ui| {

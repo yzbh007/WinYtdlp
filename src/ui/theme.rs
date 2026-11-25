@@ -93,17 +93,17 @@ pub fn apply_theme(ctx: &egui::Context, palette: Palette) {
         Color32::from_rgb(237, 242, 249)
     };
     visuals.selection.bg_fill = palette.accent_soft;
-    visuals.selection.stroke = Stroke::new(1.2, palette.accent);
+    visuals.selection.stroke = Stroke::new(1.2_f32, palette.accent);
 
     visuals.widgets.noninteractive.bg_fill = palette.bg_card;
-    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, palette.border);
-    visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, palette.text_primary);
+    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, palette.border);
+    visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, palette.text_primary);
     visuals.widgets.noninteractive.corner_radius = CornerRadius::same(8);
     visuals.widgets.noninteractive.expansion = 0.0;
 
     visuals.widgets.inactive.bg_fill = palette.bg_card_elevated;
-    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, palette.border);
-    visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, palette.text_primary);
+    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, palette.border);
+    visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, palette.text_primary);
     visuals.widgets.inactive.corner_radius = CornerRadius::same(8);
     visuals.widgets.inactive.expansion = 0.0;
 
@@ -112,14 +112,14 @@ pub fn apply_theme(ctx: &egui::Context, palette: Palette) {
     } else {
         Color32::from_rgb(228, 236, 248)
     };
-    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, palette.accent);
-    visuals.widgets.hovered.fg_stroke = Stroke::new(1.0, palette.text_primary);
+    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, palette.accent);
+    visuals.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, palette.text_primary);
     visuals.widgets.hovered.corner_radius = CornerRadius::same(8);
     visuals.widgets.hovered.expansion = 0.0;
 
     visuals.widgets.active.bg_fill = palette.accent_soft;
-    visuals.widgets.active.bg_stroke = Stroke::new(1.0, palette.accent);
-    visuals.widgets.active.fg_stroke = Stroke::new(1.0, palette.text_primary);
+    visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, palette.accent);
+    visuals.widgets.active.fg_stroke = Stroke::new(1.0_f32, palette.text_primary);
     visuals.widgets.active.corner_radius = CornerRadius::same(8);
     visuals.widgets.active.expansion = 0.0;
 
@@ -178,7 +178,7 @@ pub fn install_windows_cjk_fonts(ctx: &egui::Context) {
 pub fn card_frame(palette: Palette) -> egui::Frame {
     egui::Frame::NONE
         .fill(palette.bg_card)
-        .stroke(Stroke::new(1.0, palette.border))
+        .stroke(Stroke::new(1.0_f32, palette.border))
         .corner_radius(CornerRadius::same(12))
         .inner_margin(Margin::same(16))
 }
@@ -186,7 +186,7 @@ pub fn card_frame(palette: Palette) -> egui::Frame {
 pub fn elevated_card_frame(palette: Palette) -> egui::Frame {
     egui::Frame::NONE
         .fill(palette.bg_card_elevated)
-        .stroke(Stroke::new(1.0, palette.border))
+        .stroke(Stroke::new(1.0_f32, palette.border))
         .corner_radius(CornerRadius::same(10))
         .inner_margin(Margin::same(12))
 }
@@ -194,7 +194,7 @@ pub fn elevated_card_frame(palette: Palette) -> egui::Frame {
 pub fn badge(ui: &mut egui::Ui, text: &str, fg: Color32, bg: Color32) {
     egui::Frame::NONE
         .fill(bg)
-        .stroke(Stroke::new(0.8, fg.gamma_multiply(0.45)))
+        .stroke(Stroke::new(0.8_f32, fg.gamma_multiply(0.45)))
         .corner_radius(CornerRadius::same(6))
         .inner_margin(Margin::symmetric(8, 3))
         .show(ui, |ui| {
@@ -236,7 +236,7 @@ pub fn secondary_button_enabled(
 ) -> egui::Response {
     let btn = egui::Button::new(egui::RichText::new(label).color(palette.text_primary))
         .fill(palette.bg_card_elevated)
-        .stroke(Stroke::new(1.0, palette.border))
+        .stroke(Stroke::new(1.0_f32, palette.border))
         .corner_radius(CornerRadius::same(8))
         .min_size(Vec2::new(0.0, 32.0));
     ui.add_enabled(enabled, btn)
@@ -254,7 +254,7 @@ pub fn danger_button_enabled(
 ) -> egui::Response {
     let btn = egui::Button::new(egui::RichText::new(label).color(palette.danger))
         .fill(palette.danger.gamma_multiply(0.12))
-        .stroke(Stroke::new(1.0, palette.danger.gamma_multiply(0.45)))
+        .stroke(Stroke::new(1.0_f32, palette.danger.gamma_multiply(0.45)))
         .corner_radius(CornerRadius::same(8))
         .min_size(Vec2::new(0.0, 32.0));
     ui.add_enabled(enabled, btn)
@@ -275,7 +275,7 @@ pub fn custom_progress_bar(
     painter.rect_stroke(
         rect,
         CornerRadius::same(8),
-        Stroke::new(1.0, palette.border),
+        Stroke::new(1.0_f32, palette.border),
         egui::StrokeKind::Inside,
     );
 
@@ -309,7 +309,7 @@ pub fn speed_sparkline(ui: &mut egui::Ui, palette: Palette, samples: &VecDeque<f
     painter.rect_stroke(
         rect,
         CornerRadius::same(8),
-        Stroke::new(1.0, palette.border),
+        Stroke::new(1.0_f32, palette.border),
         egui::StrokeKind::Inside,
     );
 
@@ -321,7 +321,7 @@ pub fn speed_sparkline(ui: &mut egui::Ui, palette: Palette, samples: &VecDeque<f
                 Pos2::new(rect.left() + 4.0, y),
                 Pos2::new(rect.right() - 4.0, y),
             ],
-            Stroke::new(0.6, palette.border.gamma_multiply(0.5)),
+            Stroke::new(0.6_f32, palette.border.gamma_multiply(0.5)),
         );
     }
 
@@ -362,7 +362,7 @@ pub fn speed_sparkline(ui: &mut egui::Ui, palette: Palette, samples: &VecDeque<f
             mesh.add_triangle(base + 1, base + 3, base + 2);
         }
         painter.add(egui::Shape::mesh(mesh));
-        painter.add(egui::Shape::line(points, Stroke::new(2.0, palette.accent)));
+        painter.add(egui::Shape::line(points, Stroke::new(2.0_f32, palette.accent)));
     }
 
     painter.text(

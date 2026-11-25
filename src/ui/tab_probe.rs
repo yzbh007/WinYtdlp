@@ -344,7 +344,7 @@ pub fn render_probe_tab(
 
         if !ytdlp_ready {
             ui.add_space(6.0);
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 badge(
                     ui,
                     "提示: 未检测到 yt-dlp.exe",
@@ -420,11 +420,11 @@ pub fn render_probe_tab(
                         );
                         let hovered = !disabled && ui.rect_contains_pointer(rect);
                         let border = if selected {
-                            Stroke::new(1.5, palette.accent)
+                            Stroke::new(1.5_f32, palette.accent)
                         } else if hovered {
-                            Stroke::new(1.2, palette.accent.gamma_multiply(0.6))
+                            Stroke::new(1.2_f32, palette.accent.gamma_multiply(0.6))
                         } else {
-                            Stroke::new(1.0, palette.border)
+                            Stroke::new(1.0_f32, palette.border)
                         };
                         let fill = if disabled {
                             palette.bg_card_elevated.gamma_multiply(0.6)
@@ -529,6 +529,9 @@ pub fn render_probe_tab(
 
     if let Some(err) = &state.probe_error {
         card_frame(palette).show(ui, |ui| {
+            let card_w = ui.available_width();
+            ui.set_width(card_w);
+            ui.set_max_width(card_w);
             ui.horizontal(|ui| {
                 badge(
                     ui,
@@ -536,7 +539,12 @@ pub fn render_probe_tab(
                     palette.danger,
                     palette.danger.gamma_multiply(0.15),
                 );
-                ui.label(RichText::new(err).color(palette.danger));
+                let text_w = ui.available_width().max(120.0);
+                ui.vertical(|ui| {
+                    ui.set_width(text_w);
+                    ui.set_max_width(text_w);
+                    ui.add(egui::Label::new(RichText::new(err).color(palette.danger)).wrap());
+                });
             });
         });
         ui.add_space(10.0);
@@ -555,18 +563,27 @@ pub fn render_probe_tab(
         );
     } else if state.probe_error.is_none() {
         elevated_card_frame(palette).show(ui, |ui| {
+            let card_w = ui.available_width();
+            ui.set_width(card_w);
+            ui.set_max_width(card_w);
             ui.vertical_centered(|ui| {
                 ui.add_space(12.0);
-                ui.label(
-                    RichText::new("粘贴任意视频或播放列表链接，点击「解析媒体」查看全部可用流")
-                        .size(14.5)
-                        .strong()
-                        .color(palette.text_secondary),
+                ui.add(
+                    egui::Label::new(
+                        RichText::new("粘贴任意视频或播放列表链接，点击「解析媒体」查看全部可用流")
+                            .size(14.5)
+                            .strong()
+                            .color(palette.text_secondary),
+                    )
+                    .wrap(),
                 );
-                ui.label(
-                    RichText::new("支持分辨率/帧率/HDR/编码独立挑选、播放列表分P勾选、SponsorBlock 跳过与时间段裁剪")
-                        .size(12.5)
-                        .color(palette.text_muted),
+                ui.add(
+                    egui::Label::new(
+                        RichText::new("支持分辨率/帧率/HDR/编码独立挑选、播放列表分P勾选、SponsorBlock 跳过与时间段裁剪")
+                            .size(12.5)
+                            .color(palette.text_muted),
+                    )
+                    .wrap(),
                 );
                 ui.add_space(12.0);
             });
@@ -616,7 +633,7 @@ fn render_probed_info(
                 let thumb_size = Vec2::new(276.0, 155.0);
                 egui::Frame::NONE
                     .fill(palette.bg_card_elevated)
-                    .stroke(Stroke::new(1.0, palette.border))
+                    .stroke(Stroke::new(1.0_f32, palette.border))
                     .corner_radius(CornerRadius::same(10))
                     .show(ui, |ui| {
                         ui.set_min_size(thumb_size);
@@ -792,7 +809,7 @@ fn render_probed_info(
                     ui.add_space(6.0);
                     egui::Frame::NONE
                         .fill(palette.warning.gamma_multiply(0.12))
-                        .stroke(Stroke::new(1.0, palette.warning.gamma_multiply(0.45)))
+                        .stroke(Stroke::new(1.0_f32, palette.warning.gamma_multiply(0.45)))
                         .corner_radius(CornerRadius::same(6))
                         .inner_margin(egui::Margin::symmetric(10, 6))
                         .show(ui, |ui| {
@@ -1204,5 +1221,49 @@ fn render_probed_info(
                         });
                 });
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn probe_error_card_wraps_long_unbroken_url_within_panel() {
+        let ctx = egui::Context::default();
+        let palette = Palette::from_dark(false);
+        let mut state = ProbeTabState {
+            probe_error: Some(
+                "ERROR: [generic] ?t=10&trackid=web_pegasus_0.router-web-pegasus-2479516-f6fct.1795595895418.846&spm_id_from=333.1007.0.0&vd_source=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa: Unable to download webpage"
+                    .to_string(),
+            ),
+            ..Default::default()
+        };
+        let defaults = DownloadOptions::default();
+
+        let panel_w = 720.0_f32;
+        let mut max_content_w = 0.0_f32;
+        let _ = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(panel_w, 800.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show_inside(ctx, |ui| {
+                    let resp = ui.vertical(|ui| {
+                        let _ = render_probe_tab(ui, palette, &mut state, &defaults, &[], true);
+                    });
+                    max_content_w = resp.response.rect.width();
+                });
+            },
+        );
+
+        assert!(
+            max_content_w <= panel_w + 1.0,
+            "probe tab overflowed panel width: {max_content_w} > {panel_w}"
+        );
     }
 }
