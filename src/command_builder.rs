@@ -1,13 +1,53 @@
 use std::path::Path;
 
-use crate::config::{DownloadOptions, OverwriteMode, PlaylistMode, QualityPreset, SponsorBlockMode};
+use crate::config::{
+    DownloadOptions, OverwriteMode, PlaylistMode, QualityPreset, SponsorBlockMode,
+};
 use crate::models::{extract_url_query_param, has_list_param};
 
 /// Internal marker prefix used with `--progress-template` for structured telemetry parsing.
 pub const PROGRESS_MARKER: &str = "__WINYTDLP__";
 
+fn is_bcp47_lang_segment(seg: &str) -> bool {
+    let lower = seg.to_ascii_lowercase();
+    if let Some((lang, sub)) = lower.split_once('-') {
+        lang.len() == 2
+            && lang.bytes().all(|b| b.is_ascii_lowercase())
+            && (2..=4).contains(&sub.len())
+            && sub.bytes().all(|b| b.is_ascii_alphanumeric())
+    } else {
+        lower.len() == 2 && lower.bytes().all(|b| b.is_ascii_lowercase())
+    }
+}
+
+/// Normalize localized/non-canonical media URLs into canonical forms recognized by `yt-dlp`
+/// extractors (e.g. `www.bilibili.com/ja/video/BV...` -> `www.bilibili.com/video/BV...`).
+pub fn normalize_url_for_ytdlp(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let Ok(mut parsed) = reqwest::Url::parse(trimmed) else {
+        return trimmed.to_string();
+    };
+
+    if let Some(host) = parsed.host_str().map(|h| h.to_ascii_lowercase())
+        && host_matches_domain(&host, "bilibili.com")
+    {
+        let path = parsed.path().to_string();
+        if let Some(without_leading) = path.strip_prefix('/')
+            && let Some((first_seg, rest)) = without_leading.split_once('/')
+            && is_bcp47_lang_segment(first_seg)
+            && (rest.starts_with("video/") || rest.starts_with("bangumi/"))
+        {
+            parsed.set_path(&format!("/{rest}"));
+            return parsed.to_string();
+        }
+    }
+
+    trimmed.to_string()
+}
+
 /// Build arguments for probing media metadata (`--dump-single-json`).
 pub fn build_probe_args(url: &str, options: &DownloadOptions) -> Vec<String> {
+    let normalized_url = normalize_url_for_ytdlp(url);
     let mut args = vec![
         "--dump-single-json".to_string(),
         "--flat-playlist".to_string(),
@@ -21,14 +61,14 @@ pub fn build_probe_args(url: &str, options: &DownloadOptions) -> Vec<String> {
     if options.playlist_mode != PlaylistMode::SingleVideo
         && options.playlist_items.trim().is_empty()
         && !end.is_empty()
-        && has_list_param(url)
+        && has_list_param(&normalized_url)
     {
         args.push("--playlist-end".to_string());
         args.push(end.to_string());
     }
     append_network_auth_args(&mut args, options, false);
 
-    args.push(url.to_string());
+    args.push(normalized_url);
     args
 }
 
@@ -42,6 +82,7 @@ pub fn build_download_args(
     ffmpeg_path: Option<&Path>,
     for_display: bool,
 ) -> Vec<String> {
+    let normalized_url = normalize_url_for_ytdlp(url);
     let mut args = Vec::new();
 
     if !for_display {
@@ -60,24 +101,80 @@ pub fn build_download_args(
     }
 
     append_format_args(&mut args, options);
-    append_output_args(&mut args, options, url);
+    append_output_args(&mut args, options, &normalized_url);
     append_subtitle_metadata_args(&mut args, options);
     append_sponsorblock_and_cut_args(&mut args, options);
     append_playlist_args(&mut args, options);
     if options.playlist_mode == PlaylistMode::Auto
-        && has_list_param(url)
-        && extract_url_query_param(url, "v").is_some()
+        && has_list_param(&normalized_url)
+        && extract_url_query_param(&normalized_url, "v").is_some()
     {
         args.push("--no-playlist".to_string());
     }
     append_network_auth_args(&mut args, options, true);
 
-    if !options.extra_args.trim().is_empty() {
-        args.extend(split_shell_args(&options.extra_args));
-    }
+    let extra_args = if options.extra_args.trim().is_empty() {
+        Vec::new()
+    } else {
+        split_shell_args(&options.extra_args)
+    };
+    append_domain_default_args(&mut args, &normalized_url, &extra_args);
+    args.extend(extra_args);
 
-    args.push(url.to_string());
+    args.push(normalized_url);
     args
+}
+
+fn extract_url_host(url: &str) -> Option<String> {
+    reqwest::Url::parse(url.trim())
+        .ok()
+        .and_then(|parsed| parsed.host_str().map(|h| h.to_ascii_lowercase()))
+}
+
+fn host_matches_domain(host: &str, domain: &str) -> bool {
+    host == domain
+        || (host.len() > domain.len()
+            && host.ends_with(domain)
+            && host.as_bytes()[host.len() - domain.len() - 1] == b'.')
+}
+
+fn has_add_header(extra_args: &[String], header_name: &str) -> bool {
+    let prefix = format!("{}:", header_name.to_ascii_lowercase());
+    let mut iter = extra_args.iter().peekable();
+    while let Some(arg) = iter.next() {
+        if arg == "--add-headers" || arg == "--add-header" {
+            if let Some(val) = iter.peek()
+                && val.trim_start().to_ascii_lowercase().starts_with(&prefix)
+            {
+                return true;
+            }
+        } else if let Some(val) = arg
+            .strip_prefix("--add-headers=")
+            .or_else(|| arg.strip_prefix("--add-header="))
+            && val.trim_start().to_ascii_lowercase().starts_with(&prefix)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Automatically append site-specific default yt-dlp flags based on the URL host,
+/// so normal users do not need to configure custom presets for known quirks.
+fn append_domain_default_args(args: &mut Vec<String>, url: &str, extra_args: &[String]) {
+    let Some(host) = extract_url_host(url) else {
+        return;
+    };
+
+    const BILIBILI_DOMAINS: &[&str] = &["bilibili.com", "b23.tv", "bilivideo.com"];
+    if BILIBILI_DOMAINS
+        .iter()
+        .any(|d| host_matches_domain(&host, d))
+        && !has_add_header(extra_args, "range")
+    {
+        args.push("--add-headers".to_string());
+        args.push("Range:bytes=0-".to_string());
+    }
 }
 
 fn append_format_args(args: &mut Vec<String>, options: &DownloadOptions) {
@@ -96,7 +193,9 @@ fn append_format_args(args: &mut Vec<String>, options: &DownloadOptions) {
         }
         QualityPreset::Compat1080p => {
             args.push("-f".to_string());
-            args.push("bv*[height<=1080][vcodec^=avc]+ba[acodec^=mp4a]/b[height<=1080]".to_string());
+            args.push(
+                "bv*[height<=1080][vcodec^=avc]+ba[acodec^=mp4a]/b[height<=1080]".to_string(),
+            );
             args.push("--merge-output-format".to_string());
             args.push("mp4".to_string());
         }
@@ -260,7 +359,9 @@ fn append_sponsorblock_and_cut_args(args: &mut Vec<String>, options: &DownloadOp
 
     let raw_sec = options.download_sections.trim();
     if !raw_sec.is_empty() {
-        let normalized = if raw_sec.starts_with('*') || !raw_sec.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+        let normalized = if raw_sec.starts_with('*')
+            || !raw_sec.chars().next().is_some_and(|c| c.is_ascii_digit())
+        {
             raw_sec.to_string()
         } else {
             format!("*{raw_sec}")
@@ -420,7 +521,119 @@ mod tests {
 
         let args = build_download_args("https://example.com/v", &opts, None, true);
         assert!(args.windows(2).any(|w| w == ["-f", "137+140"]));
-        assert!(args.windows(2).any(|w| w == ["--referer", "https://example.com/a b"]));
+        assert!(
+            args.windows(2)
+                .any(|w| w == ["--referer", "https://example.com/a b"])
+        );
         assert!(args.contains(&"--no-mtime".to_string()));
+    }
+
+    #[test]
+    fn appends_range_header_automatically_for_bilibili_urls() {
+        let opts = DownloadOptions::default();
+
+        for url in [
+            "https://www.bilibili.com/video/BV1xx411c7mD",
+            "https://m.bilibili.com/video/BV1xx411c7mD",
+            "https://b23.tv/abc123",
+        ] {
+            let args = build_download_args(url, &opts, None, true);
+            assert!(
+                args.windows(2)
+                    .any(|w| w == ["--add-headers", "Range:bytes=0-"]),
+                "expected Range header for {url}, got {args:?}"
+            );
+        }
+
+        for url in [
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+            "https://notbilibili.com/video/123",
+        ] {
+            let args = build_download_args(url, &opts, None, true);
+            assert!(
+                !args.iter().any(|a| a.contains("Range:bytes=0-")),
+                "did not expect Range header for {url}, got {args:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn avoids_duplicate_range_header_when_already_in_extra_args() {
+        let mut opts = DownloadOptions {
+            extra_args: "--add-headers \"Range:bytes=0-\"".to_string(),
+            ..Default::default()
+        };
+        let args = build_download_args(
+            "https://www.bilibili.com/video/BV1xx411c7mD",
+            &opts,
+            None,
+            true,
+        );
+        let range_count = args
+            .windows(2)
+            .filter(|w| w == &["--add-headers", "Range:bytes=0-"])
+            .count();
+        assert_eq!(range_count, 1);
+
+        // Other custom headers should not suppress the automatic Range header.
+        opts.extra_args = "--add-headers \"Referer:https://www.bilibili.com\"".to_string();
+        let args_with_referer = build_download_args(
+            "https://www.bilibili.com/video/BV1xx411c7mD",
+            &opts,
+            None,
+            true,
+        );
+        assert!(
+            args_with_referer
+                .windows(2)
+                .any(|w| w == ["--add-headers", "Range:bytes=0-"])
+        );
+        assert!(
+            args_with_referer
+                .windows(2)
+                .any(|w| w == ["--add-headers", "Referer:https://www.bilibili.com"])
+        );
+    }
+
+    #[test]
+    fn normalizes_localized_bilibili_urls_for_ytdlp() {
+        assert_eq!(
+            normalize_url_for_ytdlp(
+                "https://www.bilibili.com/ja/video/BV1HUyGzPEVU/?t=10&spm_id_from=333.1007"
+            ),
+            "https://www.bilibili.com/video/BV1HUyGzPEVU/?t=10&spm_id_from=333.1007"
+        );
+        assert_eq!(
+            normalize_url_for_ytdlp("https://www.bilibili.com/zh-Hant/video/BV1HUyGzPEVU/"),
+            "https://www.bilibili.com/video/BV1HUyGzPEVU/"
+        );
+        assert_eq!(
+            normalize_url_for_ytdlp("https://www.bilibili.com/en/bangumi/play/ep12345"),
+            "https://www.bilibili.com/bangumi/play/ep12345"
+        );
+        // Normal URLs remain unchanged.
+        assert_eq!(
+            normalize_url_for_ytdlp("https://www.bilibili.com/video/BV1AjyXzEEyd?t=21.4"),
+            "https://www.bilibili.com/video/BV1AjyXzEEyd?t=21.4"
+        );
+        assert_eq!(
+            normalize_url_for_ytdlp("https://www.youtube.com/ja/watch?v=abc"),
+            "https://www.youtube.com/ja/watch?v=abc"
+        );
+
+        let args = build_download_args(
+            "https://www.bilibili.com/ja/video/BV1HUyGzPEVU/?t=10",
+            &DownloadOptions::default(),
+            None,
+            true,
+        );
+        assert_eq!(
+            args.last().map(String::as_str),
+            Some("https://www.bilibili.com/video/BV1HUyGzPEVU/?t=10")
+        );
+        assert!(
+            args.windows(2)
+                .any(|w| w == ["--add-headers", "Range:bytes=0-"])
+        );
     }
 }

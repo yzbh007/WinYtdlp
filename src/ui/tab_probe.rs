@@ -136,31 +136,36 @@ pub fn render_probe_tab(
                     state.show_batch_box = !state.show_batch_box;
                 }
 
-                ui.add_space(6.0);
-                let selected_label = state
-                    .selected_preset_name
-                    .as_deref()
-                    .unwrap_or("通用默认配置");
-                egui::ComboBox::from_id_salt("probe_preset_combo")
-                    .height(360.0)
-                    .selected_text(format!("模板: {selected_label}"))
-                    .show_ui(ui, |ui| {
-                        if ui
-                            .selectable_label(state.selected_preset_name.is_none(), "通用默认配置")
-                            .clicked()
-                        {
-                            state.selected_preset_name = None;
-                            state.preset_options = Some(default_options.clone());
-                        }
-                        for preset in saved_presets {
-                            let is_sel =
-                                state.selected_preset_name.as_deref() == Some(preset.name.as_str());
-                            if ui.selectable_label(is_sel, &preset.name).clicked() {
-                                state.selected_preset_name = Some(preset.name.clone());
-                                state.preset_options = Some(preset.options.clone());
+                if !saved_presets.is_empty() {
+                    ui.add_space(6.0);
+                    let selected_label = state
+                        .selected_preset_name
+                        .as_deref()
+                        .unwrap_or("通用默认配置");
+                    egui::ComboBox::from_id_salt("probe_preset_combo")
+                        .height(360.0)
+                        .selected_text(format!("模板: {selected_label}"))
+                        .show_ui(ui, |ui| {
+                            if ui
+                                .selectable_label(
+                                    state.selected_preset_name.is_none(),
+                                    "通用默认配置",
+                                )
+                                .clicked()
+                            {
+                                state.selected_preset_name = None;
+                                state.preset_options = Some(default_options.clone());
                             }
-                        }
-                    });
+                            for preset in saved_presets {
+                                let is_sel = state.selected_preset_name.as_deref()
+                                    == Some(preset.name.as_str());
+                                if ui.selectable_label(is_sel, &preset.name).clicked() {
+                                    state.selected_preset_name = Some(preset.name.clone());
+                                    state.preset_options = Some(preset.options.clone());
+                                }
+                            }
+                        });
+                }
             });
         });
 

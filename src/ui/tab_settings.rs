@@ -106,29 +106,31 @@ pub fn render_settings_tab(
                     .strong()
                     .color(palette.text_primary),
             );
-            ui.add_space(8.0);
-            let editing_label = state
-                .editing_preset_name
-                .as_deref()
-                .unwrap_or("通用默认配置");
-            egui::ComboBox::from_id_salt("settings_editing_preset_combo")
-                .height(360.0)
-                .selected_text(format!("当前模板: {editing_label}"))
-                .show_ui(ui, |ui| {
-                    if ui
-                        .selectable_label(state.editing_preset_name.is_none(), "通用默认配置")
-                        .clicked()
-                    {
-                        request_preset_switch(state, None, is_dirty);
-                    }
-                    for preset in &config.saved_presets {
-                        let is_sel =
-                            state.editing_preset_name.as_deref() == Some(preset.name.as_str());
-                        if ui.selectable_label(is_sel, &preset.name).clicked() {
-                            request_preset_switch(state, Some(preset.name.clone()), is_dirty);
+            if !config.saved_presets.is_empty() {
+                ui.add_space(8.0);
+                let editing_label = state
+                    .editing_preset_name
+                    .as_deref()
+                    .unwrap_or("通用默认配置");
+                egui::ComboBox::from_id_salt("settings_editing_preset_combo")
+                    .height(360.0)
+                    .selected_text(format!("当前模板: {editing_label}"))
+                    .show_ui(ui, |ui| {
+                        if ui
+                            .selectable_label(state.editing_preset_name.is_none(), "通用默认配置")
+                            .clicked()
+                        {
+                            request_preset_switch(state, None, is_dirty);
                         }
-                    }
-                });
+                        for preset in &config.saved_presets {
+                            let is_sel = state.editing_preset_name.as_deref()
+                                == Some(preset.name.as_str());
+                            if ui.selectable_label(is_sel, &preset.name).clicked() {
+                                request_preset_switch(state, Some(preset.name.clone()), is_dirty);
+                            }
+                        }
+                    });
+            }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.spacing_mut().interact_size.y = ROW_HEIGHT;
                 let can_act = !state.busy;
@@ -768,24 +770,26 @@ fn render_presets_panel(
             },
         );
 
-        ui.add_space(6.0);
-        ui.horizontal(|ui| {
-            ui.spacing_mut().interact_size.y = ROW_HEIGHT;
-            badge(ui, "通用默认配置", palette.accent, palette.accent_soft);
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        if !config.saved_presets.is_empty() {
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
                 ui.spacing_mut().interact_size.y = ROW_HEIGHT;
-                if state.editing_preset_name.is_none() {
-                    badge(
-                        ui,
-                        "编辑中",
-                        palette.success,
-                        palette.success.gamma_multiply(0.16),
-                    );
-                } else if secondary_button_enabled(ui, palette, "编辑", can_act).clicked() {
-                    request_preset_switch(state, None, is_dirty);
-                }
+                badge(ui, "通用默认配置", palette.accent, palette.accent_soft);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.spacing_mut().interact_size.y = ROW_HEIGHT;
+                    if state.editing_preset_name.is_none() {
+                        badge(
+                            ui,
+                            "编辑中",
+                            palette.success,
+                            palette.success.gamma_multiply(0.16),
+                        );
+                    } else if secondary_button_enabled(ui, palette, "编辑", can_act).clicked() {
+                        request_preset_switch(state, None, is_dirty);
+                    }
+                });
             });
-        });
+        }
 
         let mut to_edit: Option<String> = None;
         let mut to_delete: Option<usize> = None;

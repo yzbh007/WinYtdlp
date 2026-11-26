@@ -4,7 +4,7 @@ use std::path::Path;
 use std::process::Stdio;
 use tokio::process::Command;
 
-use crate::command_builder::build_probe_args;
+use crate::command_builder::{build_probe_args, normalize_url_for_ytdlp};
 use crate::config::DownloadOptions;
 use crate::engine::binary_mgr::{configure_subprocess, managed_bin_dir};
 use crate::models::{EngineKind, FormatInfo, VideoInfo};
@@ -33,7 +33,8 @@ pub async fn probe_media(
         if output.status.success() && !output.stdout.is_empty() {
             let value: serde_json::Value = serde_json::from_slice(&output.stdout)
                 .map_err(|e| anyhow::anyhow!("解析 yt-dlp JSON 失败: {e}"))?;
-            let mut info = VideoInfo::from_ytdlp_json(&value, trimmed)?;
+            let normalized = normalize_url_for_ytdlp(trimmed);
+            let mut info = VideoInfo::from_ytdlp_json(&value, &normalized)?;
             if (looks_like_direct_media_url(trimmed)
                 || info.extractor_key.as_deref() == Some("Generic"))
                 && info.duration.is_none()
@@ -133,7 +134,7 @@ pub async fn validate_media_url(
             args.push("--proxy".to_string());
             args.push(options.proxy.trim().to_string());
         }
-        args.push(trimmed.to_string());
+        args.push(normalize_url_for_ytdlp(trimmed));
 
         let mut cmd = Command::new(exe);
         configure_subprocess(&mut cmd);
