@@ -3,6 +3,7 @@ pub mod tab_queue;
 pub mod tab_settings;
 pub mod tab_toolbox;
 pub mod theme;
+pub mod toast;
 
 use chrono::Utc;
 use eframe::egui;
@@ -27,6 +28,7 @@ use crate::ui::tab_queue::{QueueAction, render_queue_tab};
 use crate::ui::tab_settings::{SettingsAction, SettingsTabState, render_settings_tab};
 use crate::ui::tab_toolbox::{ToolboxAction, ToolboxTabState, render_toolbox_tab};
 use crate::ui::theme::{Palette, apply_theme, badge, secondary_button};
+use crate::ui::toast::{ToastHost, ToastKind, ToastTheme};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AppTab {
@@ -60,7 +62,7 @@ pub struct WinYtdlpApp {
 
     clipboard: Option<arboard::Clipboard>,
 
-    toast: Option<(String, Instant)>,
+    toasts: ToastHost,
 }
 
 impl WinYtdlpApp {
@@ -129,7 +131,7 @@ impl WinYtdlpApp {
             last_queue_progress_flush: Instant::now(),
             shut_down: false,
             clipboard,
-            toast: None,
+            toasts: ToastHost::new().with_max_visible(1),
         }
     }
 
@@ -142,11 +144,14 @@ impl WinYtdlpApp {
     fn can_resume_engine(&mut self, kind: EngineKind) -> bool {
         if kind == EngineKind::YtDlp {
             if !self.binaries_checked {
-                self.show_toast("正在检测内核环境，请稍候片刻再继续");
+                self.show_toast_kind(ToastKind::Warn, "正在检测内核环境，请稍候片刻再继续");
                 return false;
             }
             if self.binaries.ytdlp_path.is_none() {
-                self.show_toast("未检测到 yt-dlp.exe，请前往「内核与历史」一键安装");
+                self.show_toast_kind(
+                    ToastKind::Warn,
+                    "未检测到 yt-dlp.exe，请前往「内核与历史」一键安装",
+                );
                 self.tab = AppTab::Toolbox;
                 return false;
             }
@@ -173,7 +178,11 @@ impl WinYtdlpApp {
     }
 
     fn show_toast(&mut self, msg: impl Into<String>) {
-        self.toast = Some((msg.into(), Instant::now()));
+        self.toasts.push_inferred(msg);
+    }
+
+    fn show_toast_kind(&mut self, kind: ToastKind, msg: impl Into<String>) {
+        self.toasts.push(kind, msg);
     }
 
     fn copy_to_clipboard(&mut self, text: &str, toast_msg: &str) {
@@ -181,7 +190,7 @@ impl WinYtdlpApp {
         if let Some(cb) = &mut self.clipboard
             && cb.set_text(text.to_string()).is_ok()
         {
-            self.show_toast(toast_msg);
+            self.show_toast_kind(ToastKind::Success, toast_msg);
         }
     }
 
@@ -205,7 +214,10 @@ impl WinYtdlpApp {
                                 "成功安装 yt-dlp.exe v{version} ({})",
                                 path.display()
                             ));
-                            self.show_toast(format!("yt-dlp.exe v{version} 已就绪"));
+                            self.show_toast_kind(
+                                ToastKind::Success,
+                                format!("yt-dlp.exe v{version} 已就绪"),
+                            );
                             self.engine.detect_binaries(
                                 self.config.custom_ytdlp_path.clone(),
                                 self.config.custom_ffmpeg_path.clone(),
@@ -232,7 +244,7 @@ impl WinYtdlpApp {
                         Ok((path, version)) => {
                             self.toolbox_state.ffmpeg_install_message =
                                 Some(format!("成功安装 {version} ({})", path.display()));
-                            self.show_toast("ffmpeg 套件已就绪");
+                            self.show_toast_kind(ToastKind::Success, "ffmpeg 套件已就绪");
                             self.engine.detect_binaries(
                                 self.config.custom_ytdlp_path.clone(),
                                 self.config.custom_ffmpeg_path.clone(),
@@ -270,14 +282,20 @@ impl WinYtdlpApp {
                     let display_title = title.clone();
                     self.enqueue_task(url, title, extractor, thumbnail, *options);
                     self.tab = AppTab::Queue;
-                    self.show_toast(format!("已加入下载队列: {display_title}"));
+                    self.show_toast_kind(
+                        ToastKind::Success,
+                        format!("已加入下载队列: {display_title}"),
+                    );
                 }
                 EngineEvent::EnqueueRejected { url, reason } => {
                     self.probe_state.direct_enqueuing = false;
                     if self.probe_state.url_input.trim() == url {
                         self.probe_state.probe_error = Some(reason.clone());
                     }
-                    self.show_toast(format!("无效的媒体链接，未加入队列: {reason}"));
+                    self.show_toast_kind(
+                        ToastKind::Error,
+                        format!("无效的媒体链接，未加入队列: {reason}"),
+                    );
                 }
                 EngineEvent::ClipboardUrlDetected(url) => {
                     let already_in_input = url == self.probe_state.url_input.trim();
@@ -291,10 +309,10 @@ impl WinYtdlpApp {
                         if self.config.auto_probe_on_paste {
                             self.start_probe(url);
                             self.tab = AppTab::Probe;
-                            self.show_toast("已捕获剪贴板链接并开始解析");
+                            self.show_toast_kind(ToastKind::Info, "已捕获剪贴板链接并开始解析");
                         } else {
                             self.reset_probe_options_to_template();
-                            self.show_toast("已自动填入剪贴板链接");
+                            self.show_toast_kind(ToastKind::Info, "已自动填入剪贴板链接");
                         }
                     }
                 }
@@ -305,7 +323,7 @@ impl WinYtdlpApp {
                     self.history = items;
                 }
                 EngineEvent::HistoryError(err) => {
-                    self.show_toast(format!("历史库错误: {err}"));
+                    self.show_toast_kind(ToastKind::Error, format!("历史库错误: {err}"));
                 }
             }
         }
@@ -503,7 +521,10 @@ impl WinYtdlpApp {
         } else if looks_like_direct_media_url(&url) {
             EngineKind::NativeHttp
         } else {
-            self.show_toast("未检测到 yt-dlp.exe，请前往「内核与历史」一键安装");
+            self.show_toast_kind(
+                ToastKind::Warn,
+                "未检测到 yt-dlp.exe，请前往「内核与历史」一键安装",
+            );
             self.tab = AppTab::Toolbox;
             return;
         };
@@ -568,7 +589,7 @@ impl WinYtdlpApp {
             );
         }
         self.tab = AppTab::Queue;
-        self.show_toast("已将选中的播放列表条目加入队列");
+        self.show_toast_kind(ToastKind::Success, "已将选中的播放列表条目加入队列");
     }
 
     fn sample_bandwidth(&mut self) {
@@ -895,36 +916,7 @@ impl WinYtdlpApp {
                 }
             });
 
-        // Floating toast notification
-        if let Some((msg, at)) = &self.toast {
-            if at.elapsed() < Duration::from_secs(4) {
-                let msg = msg.clone();
-                egui::Area::new(egui::Id::new("toast_overlay"))
-                    .anchor(egui::Align2::RIGHT_BOTTOM, egui::Vec2::new(-20.0, -20.0))
-                    .order(egui::Order::Foreground)
-                    .interactable(false)
-                    .show(&ctx, |ui| {
-                        egui::Frame::NONE
-                            .fill(palette.bg_card)
-                            .stroke(Stroke::new(1.0_f32, palette.success.gamma_multiply(0.6)))
-                            .corner_radius(CornerRadius::same(8))
-                            .inner_margin(Margin::symmetric(12, 8))
-                            .show(ui, |ui| {
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(msg)
-                                            .size(12.5)
-                                            .strong()
-                                            .color(palette.success),
-                                    )
-                                    .extend(),
-                                );
-                            });
-                    });
-            } else {
-                self.toast = None;
-            }
-        }
+        self.toasts.show(&ctx, ToastTheme::from_dark(palette.dark));
     }
 }
 
@@ -946,7 +938,10 @@ impl WinYtdlpApp {
                         if self.binaries.ytdlp_path.is_none() && !looks_like_direct_media_url(&url)
                         {
                             self.probe_state.direct_enqueuing = false;
-                            self.show_toast("未检测到 yt-dlp.exe，请前往「内核与历史」一键安装");
+                            self.show_toast_kind(
+                                ToastKind::Warn,
+                                "未检测到 yt-dlp.exe，请前往「内核与历史」一键安装",
+                            );
                             self.tab = AppTab::Toolbox;
                         } else {
                             self.engine.validate_and_prepare_enqueue(
@@ -954,12 +949,12 @@ impl WinYtdlpApp {
                                 *options,
                                 self.binaries.ytdlp_path.clone(),
                             );
-                            self.show_toast("正在校验链接并加入下载队列...");
+                            self.show_toast_kind(ToastKind::Info, "正在校验链接并加入下载队列...");
                         }
                     } else {
                         self.enqueue_task(url, title, extractor, thumbnail, *options);
                         self.tab = AppTab::Queue;
-                        self.show_toast("已加入下载队列");
+                        self.show_toast_kind(ToastKind::Success, "已加入下载队列");
                     }
                 }
                 ProbeAction::EnqueuePlaylistSelected { info, options } => {
@@ -1134,14 +1129,17 @@ impl WinYtdlpApp {
                 }
                 QueueAction::CopyLogs(logs) => {
                     if logs.trim().is_empty() {
-                        self.show_toast("当前暂无日志可复制");
+                        self.show_toast_kind(ToastKind::Warn, "当前暂无日志可复制");
                     } else {
                         self.copy_to_clipboard(&logs, "已复制任务日志");
                     }
                 }
                 QueueAction::OpenFile(path) => {
                     if !path.exists() {
-                        self.show_toast("目标文件或目录不存在（可能已被移动或删除）");
+                        self.show_toast_kind(
+                            ToastKind::Warn,
+                            "目标文件或目录不存在（可能已被移动或删除）",
+                        );
                     } else {
                         let _ = open::that(&path);
                     }
@@ -1172,7 +1170,7 @@ impl WinYtdlpApp {
         });
 
         let Some((target_path, Some(temp_path))) = locked_info else {
-            self.show_toast("未找到可用的临时下载文件");
+            self.show_toast_kind(ToastKind::Warn, "未找到可用的临时下载文件");
             return;
         };
 
@@ -1229,10 +1227,10 @@ impl WinYtdlpApp {
                     .file_name()
                     .map(|s| s.to_string_lossy().to_string())
                     .unwrap_or_else(|| dest.display().to_string());
-                self.show_toast(format!("已另存为: {name}"));
+                self.show_toast_kind(ToastKind::Success, format!("已另存为: {name}"));
             }
             Err(e) => {
-                self.show_toast(format!("另存为失败: {e}"));
+                self.show_toast_kind(ToastKind::Error, format!("另存为失败: {e}"));
             }
         }
     }
@@ -1250,9 +1248,11 @@ impl WinYtdlpApp {
                             Some(name) => format!("模板「{name}」配置已保存到本地"),
                             None => "「通用默认配置」已保存到本地".to_string(),
                         };
-                        self.show_toast(msg);
+                        self.show_toast_kind(ToastKind::Success, msg);
                     }
-                    Err(e) => self.show_toast(format!("保存配置失败: {e}")),
+                    Err(e) => {
+                        self.show_toast_kind(ToastKind::Error, format!("保存配置失败: {e}"));
+                    }
                 },
                 SettingsAction::SaveAsPreset { name, options } => {
                     // Revert unsaved edits on the source template so saving as a new preset
@@ -1271,9 +1271,11 @@ impl WinYtdlpApp {
                         Ok(()) => {
                             self.saved_config = self.config.clone();
                             self.settings_state.editing_preset_name = Some(name.clone());
-                            self.show_toast(format!("已保存模板: {name}"));
+                            self.show_toast_kind(ToastKind::Success, format!("已保存模板: {name}"));
                         }
-                        Err(e) => self.show_toast(format!("保存模板失败: {e}")),
+                        Err(e) => {
+                            self.show_toast_kind(ToastKind::Error, format!("保存模板失败: {e}"));
+                        }
                     }
                 }
                 SettingsAction::DiscardChanges => {
@@ -1282,7 +1284,7 @@ impl WinYtdlpApp {
                     self.config.clipboard_monitor = self.saved_config.clipboard_monitor;
                     self.config.max_concurrent_downloads =
                         self.saved_config.max_concurrent_downloads;
-                    self.show_toast("已取消未保存的更改");
+                    self.show_toast_kind(ToastKind::Info, "已取消未保存的更改");
                 }
                 SettingsAction::ResetDefaults => {
                     self.config.default_options = DownloadOptions::default();
@@ -1292,7 +1294,7 @@ impl WinYtdlpApp {
                             .set_clipboard_monitor(self.saved_config.clipboard_monitor);
                     }
                     self.reset_probe_options_to_template();
-                    self.show_toast("已恢复默认下载参数");
+                    self.show_toast_kind(ToastKind::Success, "已恢复默认下载参数");
                 }
                 SettingsAction::OpenDirectory(path) => {
                     let _ = std::fs::create_dir_all(&path);
@@ -1314,7 +1316,7 @@ impl WinYtdlpApp {
                         self.config.custom_ytdlp_path.clone(),
                         self.config.custom_ffmpeg_path.clone(),
                     );
-                    self.show_toast("正在重新扫描内核路径...");
+                    self.show_toast_kind(ToastKind::Info, "正在重新扫描内核路径...");
                 }
                 ToolboxAction::InstallOrUpdateYtdlp => {
                     self.toolbox_state.installing_ytdlp = true;
@@ -1361,7 +1363,7 @@ impl WinYtdlpApp {
                         self.config.default_options.clone(),
                     );
                     self.tab = AppTab::Queue;
-                    self.show_toast("已从历史记录重新加入下载队列");
+                    self.show_toast_kind(ToastKind::Success, "已从历史记录重新加入下载队列");
                 }
                 ToolboxAction::RevealHistoryFile(path) => {
                     reveal_in_explorer(&path);
@@ -1371,7 +1373,7 @@ impl WinYtdlpApp {
                 }
                 ToolboxAction::ClearHistory => {
                     self.engine.clear_history();
-                    self.show_toast("已清空历史记录");
+                    self.show_toast_kind(ToastKind::Info, "已清空历史记录");
                 }
             }
         }
