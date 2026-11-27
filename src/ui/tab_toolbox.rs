@@ -5,7 +5,7 @@ use crate::config::AppConfig;
 use crate::models::{BinaryStatus, HistoryRecord, format_bytes, format_timestamp_local};
 use crate::ui::theme::{
     Palette, badge, card_frame, custom_progress_bar, danger_button, elevated_card_frame,
-    primary_button, secondary_button,
+    primary_button, secondary_button, url_copy_icon_button,
 };
 
 pub enum ToolboxAction {
@@ -15,6 +15,7 @@ pub enum ToolboxAction {
     UpdateCustomYtdlp(Option<PathBuf>),
     UpdateCustomFfmpeg(Option<PathBuf>),
     RefreshHistory,
+    CopyUrl(String),
     RequeueFromHistory(HistoryRecord),
     RevealHistoryFile(PathBuf),
     DeleteHistoryItem(String),
@@ -475,7 +476,13 @@ pub fn render_toolbox_tab(
                         0.0,
                         fmt_muted.clone(),
                     );
-                    ui.add(egui::Label::new(url_job).wrap());
+                    ui.horizontal_top(|ui| {
+                        ui.spacing_mut().item_spacing.x = 5.0;
+                        if url_copy_icon_button(ui, palette, ("history_url_copy", &rec.id)) {
+                            actions.push(ToolboxAction::CopyUrl(rec.url.clone()));
+                        }
+                        ui.add(egui::Label::new(url_job).wrap());
+                    });
 
                     let reveal_path = rec
                         .output_path

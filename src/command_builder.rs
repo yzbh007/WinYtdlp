@@ -1,7 +1,7 @@
 use std::path::Path;
 
 use crate::config::{
-    DownloadOptions, OverwriteMode, PlaylistMode, QualityPreset, SponsorBlockMode,
+    CookieBrowser, DownloadOptions, OverwriteMode, PlaylistMode, QualityPreset, SponsorBlockMode,
 };
 use crate::models::{extract_url_query_param, has_list_param};
 
@@ -67,6 +67,7 @@ pub fn build_probe_args(url: &str, options: &DownloadOptions) -> Vec<String> {
         args.push(end.to_string());
     }
     append_network_auth_args(&mut args, options, false);
+    append_youtube_js_runtime_args(&mut args, &normalized_url, &[]);
 
     args.push(normalized_url);
     args
@@ -159,9 +160,76 @@ fn has_add_header(extra_args: &[String], header_name: &str) -> bool {
     false
 }
 
+/// Detect the first available JavaScript runtime on `PATH` for `yt-dlp --js-runtimes`.
+pub fn detect_js_runtime() -> Option<&'static str> {
+    static DETECTED: std::sync::OnceLock<Option<&'static str>> = std::sync::OnceLock::new();
+    *DETECTED.get_or_init(|| {
+        let path_var = std::env::var_os("PATH")?;
+        let dirs: Vec<std::path::PathBuf> = std::env::split_paths(&path_var).collect();
+        let candidates: &[(&str, &[&str])] = &[
+            ("deno", &["deno.exe", "deno"]),
+            ("node", &["node.exe", "node"]),
+            ("bun", &["bun.exe", "bun"]),
+            ("quickjs", &["qjs.exe", "qjs", "quickjs.exe", "quickjs"]),
+        ];
+        for (rt_name, bins) in candidates {
+            for dir in &dirs {
+                if bins.iter().any(|bin| dir.join(bin).is_file()) {
+                    return Some(*rt_name);
+                }
+            }
+        }
+        None
+    })
+}
+
+/// Return `true` when `url` points to a YouTube domain.
+pub fn is_youtube_url(url: &str) -> bool {
+    let Some(host) = extract_url_host(url) else {
+        return false;
+    };
+    const YOUTUBE_DOMAINS: &[&str] = &["youtube.com", "youtu.be", "youtube-nocookie.com"];
+    YOUTUBE_DOMAINS.iter().any(|d| host_matches_domain(&host, d))
+}
+
+/// Return `true` when `yt-dlp` failed due to YouTube's bot-check login prompt.
+pub fn is_youtube_bot_check_error(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("sign in to confirm") && lower.contains("not a bot")
+}
+
+/// Return `true` when a failed YouTube operation without cookies should auto-retry with Firefox cookies.
+pub fn can_auto_retry_with_firefox_cookies(
+    url: &str,
+    err: &str,
+    options: &DownloadOptions,
+) -> bool {
+    is_youtube_url(url)
+        && is_youtube_bot_check_error(err)
+        && options.cookie_browser == CookieBrowser::None
+        && options.cookies_file.trim().is_empty()
+}
+
+/// Append `--js-runtimes <runtime>` for YouTube URLs so `yt-dlp` can solve JS `n`/`sig` challenges
+/// even when `deno` is not installed (e.g. falling back to `node` or `bun`).
+pub fn append_youtube_js_runtime_args(args: &mut Vec<String>, url: &str, extra_args: &[String]) {
+    if !is_youtube_url(url) {
+        return;
+    }
+    let user_specified = extra_args.iter().any(|a| {
+        a == "--js-runtimes" || a.starts_with("--js-runtimes=") || a == "--no-js-runtimes"
+    });
+    if !user_specified && let Some(rt) = detect_js_runtime() {
+        args.push("--js-runtimes".to_string());
+        args.push(rt.to_string());
+    }
+}
+
 /// Automatically append site-specific default yt-dlp flags based on the URL host,
 /// so normal users do not need to configure custom presets for known quirks.
 fn append_domain_default_args(args: &mut Vec<String>, url: &str, extra_args: &[String]) {
+    append_youtube_js_runtime_args(args, url, extra_args);
+
     let Some(host) = extract_url_host(url) else {
         return;
     };
@@ -635,5 +703,34 @@ mod tests {
             args.windows(2)
                 .any(|w| w == ["--add-headers", "Range:bytes=0-"])
         );
+    }
+
+    #[test]
+    fn detects_youtube_bot_check_and_firefox_retry_eligibility() {
+        let bot_err = "ERROR: [youtube] 4jmeBMNdhlw: Sign in to confirm you’re not a bot. This helps protect our community.";
+        assert!(is_youtube_bot_check_error(bot_err));
+        assert!(is_youtube_bot_check_error(
+            "Sign in to confirm you're not a bot"
+        ));
+        assert!(!is_youtube_bot_check_error("HTTP Error 404: Not Found"));
+
+        let mut opts = DownloadOptions::default();
+        assert!(can_auto_retry_with_firefox_cookies(
+            "https://www.youtube.com/watch?v=4jmeBMNdhlw",
+            bot_err,
+            &opts,
+        ));
+        assert!(!can_auto_retry_with_firefox_cookies(
+            "https://www.bilibili.com/video/BV1xx411c7mD",
+            bot_err,
+            &opts,
+        ));
+
+        opts.cookie_browser = CookieBrowser::Firefox;
+        assert!(!can_auto_retry_with_firefox_cookies(
+            "https://www.youtube.com/watch?v=4jmeBMNdhlw",
+            bot_err,
+            &opts,
+        ));
     }
 }

@@ -12,7 +12,8 @@ use tokio::sync::{Notify, mpsc};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use crate::config::DownloadOptions;
+use crate::command_builder::can_auto_retry_with_firefox_cookies;
+use crate::config::{CookieBrowser, DownloadOptions};
 use crate::engine::downloader::{DownloadJob, WorkerEvent, run_download_job};
 use crate::models::{BinaryStatus, DownloadTask, EngineKind, HistoryRecord, VideoInfo};
 use crate::storage::HistoryStore;
@@ -35,6 +36,7 @@ pub enum EngineEvent {
     ProbeFinished {
         seq: u64,
         result: Box<Result<VideoInfo, String>>,
+        used_firefox_fallback: bool,
     },
     EnqueueValidated {
         url: String,
@@ -475,12 +477,24 @@ impl EngineHandle {
     ) {
         let this = self.clone();
         self.runtime.spawn(async move {
-            let result = prober::probe_media(&url, &options, ytdlp_path.as_deref())
+            let mut used_firefox_fallback = false;
+            let mut result = prober::probe_media(&url, &options, ytdlp_path.as_deref())
                 .await
                 .map_err(|e| e.to_string());
+            if let Err(ref err) = result
+                && can_auto_retry_with_firefox_cookies(&url, err, &options)
+            {
+                let mut firefox_opts = options.clone();
+                firefox_opts.cookie_browser = CookieBrowser::Firefox;
+                used_firefox_fallback = true;
+                result = prober::probe_media(&url, &firefox_opts, ytdlp_path.as_deref())
+                    .await
+                    .map_err(|e| e.to_string());
+            }
             this.emit(EngineEvent::ProbeFinished {
                 seq,
                 result: Box::new(result),
+                used_firefox_fallback,
             });
         });
     }
@@ -493,14 +507,23 @@ impl EngineHandle {
     ) {
         let this = self.clone();
         self.runtime.spawn(async move {
-            match prober::validate_media_url(&url, &options, ytdlp_path.as_deref()).await {
+            let mut active_opts = options;
+            let mut res =
+                prober::validate_media_url(&url, &active_opts, ytdlp_path.as_deref()).await;
+            if let Err(ref e) = res
+                && can_auto_retry_with_firefox_cookies(&url, &e.to_string(), &active_opts)
+            {
+                active_opts.cookie_browser = CookieBrowser::Firefox;
+                res = prober::validate_media_url(&url, &active_opts, ytdlp_path.as_deref()).await;
+            }
+            match res {
                 Ok((title, extractor, thumbnail, _kind)) => {
                     this.emit(EngineEvent::EnqueueValidated {
                         url,
                         title,
                         extractor,
                         thumbnail,
-                        options: Box::new(options),
+                        options: Box::new(active_opts),
                     });
                 }
                 Err(e) => {

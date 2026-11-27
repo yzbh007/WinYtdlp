@@ -13,8 +13,11 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
-use crate::command_builder::{build_download_args, format_command_preview};
-use crate::config::{AppConfig, DownloadOptions, QualityPreset, SavedPreset};
+use crate::command_builder::{
+    build_download_args, can_auto_retry_with_firefox_cookies, format_command_preview,
+    is_youtube_bot_check_error,
+};
+use crate::config::{AppConfig, CookieBrowser, DownloadOptions, QualityPreset, SavedPreset};
 use crate::engine::downloader::{WorkerEvent, cleanup_task_temp_dir};
 use crate::engine::prober::looks_like_direct_media_url;
 use crate::engine::{EngineEvent, EngineHandle};
@@ -29,6 +32,8 @@ use crate::ui::tab_settings::{SettingsAction, SettingsTabState, render_settings_
 use crate::ui::tab_toolbox::{ToolboxAction, ToolboxTabState, render_toolbox_tab};
 use crate::ui::theme::{Palette, apply_theme, badge, secondary_button};
 use crate::ui::toast::{ToastHost, ToastKind, ToastTheme};
+
+const YOUTUBE_BOT_LOGIN_TOAST: &str = "请先用 Firefox 登录 www.youtube.com 后再试";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AppTab {
@@ -185,11 +190,17 @@ impl WinYtdlpApp {
         self.toasts.push(kind, msg);
     }
 
+    fn copy_to_clipboard_raw(&mut self, text: &str, ignore_watcher: bool) -> bool {
+        if ignore_watcher {
+            self.engine.ignore_clipboard_text(text.to_string());
+        }
+        self.clipboard
+            .as_mut()
+            .is_some_and(|cb| cb.set_text(text.to_string()).is_ok())
+    }
+
     fn copy_to_clipboard(&mut self, text: &str, toast_msg: &str) {
-        self.engine.ignore_clipboard_text(text.to_string());
-        if let Some(cb) = &mut self.clipboard
-            && cb.set_text(text.to_string()).is_ok()
-        {
+        if self.copy_to_clipboard_raw(text, true) {
             self.show_toast_kind(ToastKind::Success, toast_msg);
         }
     }
@@ -256,7 +267,11 @@ impl WinYtdlpApp {
                         }
                     }
                 }
-                EngineEvent::ProbeFinished { seq, result } => {
+                EngineEvent::ProbeFinished {
+                    seq,
+                    result,
+                    used_firefox_fallback,
+                } => {
                     if seq != self.probe_state.probe_seq {
                         continue;
                     }
@@ -265,8 +280,15 @@ impl WinYtdlpApp {
                         Ok(info) => {
                             self.probe_state.probe_error = None;
                             self.probe_state.probed_info = Some(info);
+                            self.probe_state.used_firefox_cookies = used_firefox_fallback;
                         }
                         Err(err) => {
+                            self.probe_state.probed_info = None;
+                            self.probe_state.show_stream_selector = false;
+                            self.probe_state.used_firefox_cookies = false;
+                            if is_youtube_bot_check_error(&err) {
+                                self.show_toast_kind(ToastKind::Error, YOUTUBE_BOT_LOGIN_TOAST);
+                            }
                             self.probe_state.probe_error = Some(err);
                         }
                     }
@@ -290,12 +312,18 @@ impl WinYtdlpApp {
                 EngineEvent::EnqueueRejected { url, reason } => {
                     self.probe_state.direct_enqueuing = false;
                     if self.probe_state.url_input.trim() == url {
+                        self.probe_state.probed_info = None;
+                        self.probe_state.show_stream_selector = false;
                         self.probe_state.probe_error = Some(reason.clone());
                     }
-                    self.show_toast_kind(
-                        ToastKind::Error,
-                        format!("无效的媒体链接，未加入队列: {reason}"),
-                    );
+                    if is_youtube_bot_check_error(&reason) {
+                        self.show_toast_kind(ToastKind::Error, YOUTUBE_BOT_LOGIN_TOAST);
+                    } else {
+                        self.show_toast_kind(
+                            ToastKind::Error,
+                            format!("无效的媒体链接，未加入队列: {reason}"),
+                        );
+                    }
                 }
                 EngineEvent::ClipboardUrlDetected(url) => {
                     let already_in_input = url == self.probe_state.url_input.trim();
@@ -368,6 +396,7 @@ impl WinYtdlpApp {
             } => {
                 let mut record_to_save: Option<HistoryRecord> = None;
                 let mut found = false;
+                let mut show_youtube_bot_toast = false;
                 if let Some(task) = self.tasks.iter_mut().find(|t| t.id == task_id) {
                     found = true;
                     if let Some(p) = final_path {
@@ -389,6 +418,41 @@ impl WinYtdlpApp {
                         task.progress.eta_seconds = None;
                         task.push_log(format!("[ERROR] {err}"));
 
+                        if can_auto_retry_with_firefox_cookies(&task.url, &err, &task.options) {
+                            task.options.cookie_browser = CookieBrowser::Firefox;
+                            let ytdlp_exe = self
+                                .binaries
+                                .ytdlp_path
+                                .as_ref()
+                                .map(|p| p.to_string_lossy().to_string())
+                                .unwrap_or_else(|| "yt-dlp".to_string());
+                            let preview_args = build_download_args(
+                                &task.url,
+                                &task.options,
+                                self.binaries.ffmpeg_path.as_deref(),
+                                true,
+                            );
+                            task.command_preview = format_command_preview(&ytdlp_exe, &preview_args);
+                            task.status = TaskStatus::Queued;
+                            task.progress.stage_label = "使用 Firefox Cookie 重试中...".to_string();
+                            task.push_log(
+                                "[INFO] 检测到 YouTube 人机验证，自动追加 --cookies-from-browser firefox 重试",
+                            );
+                            let retry_url = task.url.clone();
+                            let retry_opts = task.options.clone();
+                            let retry_engine = task.engine_kind;
+                            self.persist_queue_now();
+                            self.engine.enqueue_download(
+                                task_id,
+                                retry_url,
+                                retry_opts,
+                                retry_engine,
+                                self.binaries.ytdlp_path.clone(),
+                                self.binaries.ffmpeg_path.clone(),
+                            );
+                            return;
+                        }
+
                         if let Some((target_path, temp_path)) =
                             parse_file_lock_error(&err, task.output_path.as_deref())
                         {
@@ -399,6 +463,9 @@ impl WinYtdlpApp {
                             };
                             task.progress.stage_label = "目标文件被占用".to_string();
                         } else {
+                            if is_youtube_bot_check_error(&err) {
+                                show_youtube_bot_toast = true;
+                            }
                             if task.output_path.as_ref().is_some_and(|p| !p.exists()) {
                                 task.output_path = None;
                             }
@@ -450,6 +517,9 @@ impl WinYtdlpApp {
                         });
                     }
                 }
+                if show_youtube_bot_toast {
+                    self.show_toast_kind(ToastKind::Error, YOUTUBE_BOT_LOGIN_TOAST);
+                }
                 if found {
                     self.persist_queue_now();
                 }
@@ -485,6 +555,7 @@ impl WinYtdlpApp {
         self.probe_state.probing = true;
         self.probe_state.probe_seq = self.probe_state.probe_seq.wrapping_add(1);
         self.probe_state.probe_error = None;
+        self.probe_state.used_firefox_cookies = false;
         self.probe_state.show_stream_selector = false;
         if is_new_url || self.probe_state.preset_options.is_none() {
             self.reset_probe_options_to_template();
@@ -952,13 +1023,27 @@ impl WinYtdlpApp {
                             self.show_toast_kind(ToastKind::Info, "正在校验链接并加入下载队列...");
                         }
                     } else {
-                        self.enqueue_task(url, title, extractor, thumbnail, *options);
+                        let mut task_opts = *options;
+                        if self.probe_state.used_firefox_cookies
+                            && task_opts.cookie_browser == CookieBrowser::None
+                            && task_opts.cookies_file.trim().is_empty()
+                        {
+                            task_opts.cookie_browser = CookieBrowser::Firefox;
+                        }
+                        self.enqueue_task(url, title, extractor, thumbnail, task_opts);
                         self.tab = AppTab::Queue;
                         self.show_toast_kind(ToastKind::Success, "已加入下载队列");
                     }
                 }
                 ProbeAction::EnqueuePlaylistSelected { info, options } => {
-                    self.enqueue_playlist_selected(*info, *options);
+                    let mut task_opts = *options;
+                    if self.probe_state.used_firefox_cookies
+                        && task_opts.cookie_browser == CookieBrowser::None
+                        && task_opts.cookies_file.trim().is_empty()
+                    {
+                        task_opts.cookie_browser = CookieBrowser::Firefox;
+                    }
+                    self.enqueue_playlist_selected(*info, task_opts);
                 }
                 ProbeAction::ShowToast(msg) => {
                     self.show_toast(msg);
@@ -1123,6 +1208,9 @@ impl WinYtdlpApp {
                     }
                     self.tasks.retain(|t| !t.status.is_terminal());
                     self.persist_queue_now();
+                }
+                QueueAction::CopyUrl(url) => {
+                    self.copy_to_clipboard_raw(&url, false);
                 }
                 QueueAction::CopyCommand(cmd) => {
                     self.copy_to_clipboard(&cmd, "已复制任务命令");
@@ -1353,6 +1441,9 @@ impl WinYtdlpApp {
                 }
                 ToolboxAction::RefreshHistory => {
                     self.engine.load_history();
+                }
+                ToolboxAction::CopyUrl(url) => {
+                    self.copy_to_clipboard_raw(&url, false);
                 }
                 ToolboxAction::RequeueFromHistory(rec) => {
                     self.enqueue_task(

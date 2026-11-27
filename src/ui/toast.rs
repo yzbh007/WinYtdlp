@@ -335,6 +335,7 @@ impl ToastItem {
         true
     }
 
+    #[cfg(test)]
     fn remaining_fraction(&self) -> f32 {
         let total = self.duration.as_secs_f32().max(0.001);
         (1.0 - self.active_elapsed.as_secs_f32() / total).clamp(0.0, 1.0)
@@ -365,17 +366,6 @@ impl ToastItem {
 
 fn ease_out_cubic(t: f32) -> f32 {
     1.0 - (1.0 - t).powi(3)
-}
-
-fn blend_color(base: Color32, target: Color32, t: f32) -> Color32 {
-    let t = t.clamp(0.0, 1.0);
-    let mix = |a: u8, b: u8| -> u8 { ((a as f32) * (1.0 - t) + (b as f32) * t).round() as u8 };
-    Color32::from_rgba_unmultiplied(
-        mix(base.r(), target.r()),
-        mix(base.g(), target.g()),
-        mix(base.b(), target.b()),
-        mix(base.a(), target.a()),
-    )
 }
 
 fn with_opacity(color: Color32, alpha: f32) -> Color32 {
@@ -426,18 +416,12 @@ fn render_toast_card(
     } else {
         Color32::from_rgb(55, 65, 81)
     };
-    let track_bg = blend_color(card_bg, accent, if is_dark { 0.22 } else { 0.20 });
-    let progress_fill = if is_dark {
-        blend_color(accent, Color32::BLACK, 0.08)
-    } else {
-        blend_color(accent, Color32::WHITE, 0.14)
-    };
     let shadow_alpha = if is_dark { 115.0_f32 } else { 36.0_f32 };
 
     let pad_left: i8 = 16;
     let pad_right: i8 = 36; // Keeps text clear of top-right close '×'
     let pad_top: i8 = 18;
-    let pad_bottom: i8 = 21; // Includes breathing room above the 4.5px bottom progress bar
+    let pad_bottom: i8 = 18;
     let horiz_pad = (pad_left as f32) + (pad_right as f32);
     let min_inner_w = (min_card_w - horiz_pad).max(160.0);
     let max_inner_w = (max_card_w - horiz_pad).max(min_inner_w);
@@ -509,39 +493,6 @@ fn render_toast_card(
 
             card_rect = frame_resp.response.rect;
             let painter = ui.painter_at(card_rect);
-
-            // Full-width flush bottom progress bar matching card bottom corner radius.
-            let bar_h = 4.5_f32;
-            let track_rect = Rect::from_min_max(
-                Pos2::new(card_rect.left(), card_rect.bottom() - bar_h),
-                Pos2::new(card_rect.right(), card_rect.bottom()),
-            );
-            let bottom_corners = CornerRadius {
-                nw: 0,
-                ne: 0,
-                sw: radius,
-                se: radius,
-            };
-            painter.rect_filled(track_rect, bottom_corners, with_opacity(track_bg, alpha));
-
-            let remaining = item.remaining_fraction();
-            if remaining > 0.001 {
-                let fill_w = (track_rect.width() * remaining).max(bar_h.min(track_rect.width()));
-                let fill_rect = Rect::from_min_max(
-                    track_rect.min,
-                    Pos2::new(
-                        (track_rect.left() + fill_w).min(track_rect.right()),
-                        track_rect.bottom(),
-                    ),
-                );
-                let fill_corners = CornerRadius {
-                    nw: 0,
-                    ne: 0,
-                    sw: radius,
-                    se: if remaining > 0.99 { radius } else { 0 },
-                };
-                painter.rect_filled(fill_rect, fill_corners, with_opacity(progress_fill, alpha));
-            }
 
             // Dedicated top-right close button ('×') matching React-Toastify placement.
             let close_hit_rect = Rect::from_min_size(

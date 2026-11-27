@@ -221,7 +221,12 @@ pub fn primary_button_enabled(
         .stroke(Stroke::NONE)
         .corner_radius(CornerRadius::same(8))
         .min_size(Vec2::new(0.0, 32.0));
-    ui.add_enabled(enabled, btn)
+    let resp = ui.add_enabled(enabled, btn);
+    if enabled {
+        resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        resp
+    }
 }
 
 pub fn secondary_button(ui: &mut egui::Ui, palette: Palette, label: &str) -> egui::Response {
@@ -239,7 +244,12 @@ pub fn secondary_button_enabled(
         .stroke(Stroke::new(1.0_f32, palette.border))
         .corner_radius(CornerRadius::same(8))
         .min_size(Vec2::new(0.0, 32.0));
-    ui.add_enabled(enabled, btn)
+    let resp = ui.add_enabled(enabled, btn);
+    if enabled {
+        resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        resp
+    }
 }
 
 pub fn danger_button(ui: &mut egui::Ui, palette: Palette, label: &str) -> egui::Response {
@@ -257,7 +267,122 @@ pub fn danger_button_enabled(
         .stroke(Stroke::new(1.0_f32, palette.danger.gamma_multiply(0.45)))
         .corner_radius(CornerRadius::same(8))
         .min_size(Vec2::new(0.0, 32.0));
-    ui.add_enabled(enabled, btn)
+    let resp = ui.add_enabled(enabled, btn);
+    if enabled {
+        resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        resp
+    }
+}
+
+/// Compute a thumbnail frame size that hugs the loaded image's aspect ratio within `max_size`.
+pub fn adaptive_thumb_size(
+    ctx: &egui::Context,
+    uri: &str,
+    max_size: Vec2,
+    min_width: f32,
+) -> Vec2 {
+    if let Ok(egui::load::TexturePoll::Ready { texture }) =
+        egui::Image::from_uri(uri).load_for_size(ctx, max_size)
+        && texture.size.x > 0.0
+        && texture.size.y > 0.0
+    {
+        let aspect = texture.size.x / texture.size.y;
+        let w = (max_size.y * aspect).clamp(min_width, max_size.x);
+        return Vec2::new(w, max_size.y);
+    }
+    max_size
+}
+
+/// Compact copy-to-clipboard icon button placed beside URLs; switches to a checkmark for 1 second after click.
+pub fn url_copy_icon_button(
+    ui: &mut egui::Ui,
+    palette: Palette,
+    id_salt: impl std::hash::Hash,
+) -> bool {
+    let id = egui::Id::new(("url_copy_btn", id_salt));
+    let now = ui.ctx().input(|i| i.time);
+    let copied_until = ui.ctx().data_mut(|d| d.get_temp::<f64>(id));
+    let is_copied = copied_until.is_some_and(|until| until > now);
+
+    if let Some(until) = copied_until {
+        if until > now {
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_secs_f64((until - now).max(0.02)));
+        } else {
+            ui.ctx().data_mut(|d| d.remove_temp::<f64>(id));
+        }
+    }
+
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::click());
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    let resp = if is_copied {
+        resp
+    } else {
+        resp.on_hover_text("复制链接")
+    };
+
+    let painter = ui.painter();
+    if is_copied {
+        let stroke = Stroke::new(1.8, palette.success);
+        let c = rect.center();
+        painter.line_segment(
+            [Pos2::new(c.x - 4.0, c.y + 0.5), Pos2::new(c.x - 1.2, c.y + 3.5)],
+            stroke,
+        );
+        painter.line_segment(
+            [Pos2::new(c.x - 1.2, c.y + 3.5), Pos2::new(c.x + 4.5, c.y - 3.0)],
+            stroke,
+        );
+
+        egui::Area::new(id.with("copied_tooltip"))
+            .order(egui::Order::Tooltip)
+            .interactable(false)
+            .fixed_pos(Pos2::new(rect.right() + 6.0, rect.center().y - 11.0))
+            .show(ui.ctx(), |ui| {
+                egui::Frame::NONE
+                    .fill(palette.bg_card_elevated)
+                    .stroke(Stroke::new(1.0, palette.border))
+                    .corner_radius(CornerRadius::same(5))
+                    .inner_margin(egui::Margin::symmetric(7, 3))
+                    .show(ui, |ui| {
+                        ui.label(
+                            egui::RichText::new("已复制")
+                                .size(11.5)
+                                .color(palette.success),
+                        );
+                    });
+            });
+    } else {
+        let color = if resp.hovered() {
+            palette.accent
+        } else {
+            palette.text_muted
+        };
+        if resp.hovered() {
+            painter.rect_filled(rect, CornerRadius::same(4), palette.accent_soft);
+        }
+        let stroke = Stroke::new(1.25, color);
+        let front = egui::Rect::from_min_max(
+            Pos2::new(rect.left() + 5.0, rect.top() + 5.0),
+            Pos2::new(rect.right() - 2.5, rect.bottom() - 2.0),
+        );
+        painter.rect_stroke(front, CornerRadius::same(1), stroke, egui::StrokeKind::Middle);
+        let back_tl = Pos2::new(rect.left() + 2.5, rect.top() + 2.5);
+        let back_tr = Pos2::new(rect.right() - 5.0, rect.top() + 2.5);
+        let back_bl = Pos2::new(rect.left() + 2.5, rect.bottom() - 4.5);
+        painter.line_segment([back_bl, back_tl], stroke);
+        painter.line_segment([back_tl, back_tr], stroke);
+    }
+
+    if resp.clicked() {
+        ui.ctx().data_mut(|d| d.insert_temp(id, now + 1.0));
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_secs(1));
+        true
+    } else {
+        false
+    }
 }
 
 pub fn custom_progress_bar(

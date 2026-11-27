@@ -4,7 +4,9 @@ use std::path::Path;
 use std::process::Stdio;
 use tokio::process::Command;
 
-use crate::command_builder::{build_probe_args, normalize_url_for_ytdlp};
+use crate::command_builder::{
+    append_youtube_js_runtime_args, build_probe_args, normalize_url_for_ytdlp,
+};
 use crate::config::DownloadOptions;
 use crate::engine::binary_mgr::{configure_subprocess, managed_bin_dir};
 use crate::models::{EngineKind, FormatInfo, VideoInfo};
@@ -113,9 +115,11 @@ pub async fn validate_media_url(
     }
 
     if let Some(exe) = ytdlp_path {
+        let normalized = normalize_url_for_ytdlp(trimmed);
         let mut args = vec![
             "--no-playlist".to_string(),
             "--simulate".to_string(),
+            "--ignore-no-formats-error".to_string(),
             "--no-warnings".to_string(),
             "--encoding".to_string(),
             "utf-8".to_string(),
@@ -134,7 +138,8 @@ pub async fn validate_media_url(
             args.push("--proxy".to_string());
             args.push(options.proxy.trim().to_string());
         }
-        args.push(normalize_url_for_ytdlp(trimmed));
+        append_youtube_js_runtime_args(&mut args, &normalized, &[]);
+        args.push(normalized);
 
         let mut cmd = Command::new(exe);
         configure_subprocess(&mut cmd);

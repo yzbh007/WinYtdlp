@@ -7,9 +7,9 @@ use crate::models::{
     DownloadTask, EngineKind, TaskStatus, format_bytes, format_duration, format_eta, format_speed,
 };
 use crate::ui::theme::{
-    Palette, badge, card_frame, custom_progress_bar, danger_button, danger_button_enabled,
-    elevated_card_frame, primary_button, secondary_button, secondary_button_enabled,
-    speed_sparkline,
+    Palette, adaptive_thumb_size, badge, card_frame, custom_progress_bar, danger_button,
+    danger_button_enabled, elevated_card_frame, primary_button, secondary_button,
+    secondary_button_enabled, speed_sparkline, url_copy_icon_button,
 };
 
 pub enum QueueAction {
@@ -23,6 +23,7 @@ pub enum QueueAction {
     ResumeAllPaused,
     RetryAllFailed,
     ClearCompleted,
+    CopyUrl(String),
     CopyCommand(String),
     CopyLogs(String),
     OpenFile(PathBuf),
@@ -253,7 +254,12 @@ pub fn render_queue_tab(
             ui.horizontal(|ui| {
                 let mut right_w = card_w;
                 if let Some(thumb) = &task.thumbnail {
-                    let thumb_sz = egui::Vec2::new(128.0, 72.0);
+                    let thumb_sz = adaptive_thumb_size(
+                        ui.ctx(),
+                        thumb,
+                        egui::Vec2::new(128.0, 72.0),
+                        42.0,
+                    );
                     right_w = (card_w - thumb_sz.x - ui.spacing().item_spacing.x - 4.0).max(120.0);
                     egui::Frame::NONE
                         .fill(palette.bg_card_elevated)
@@ -324,18 +330,24 @@ pub fn render_queue_tab(
 
                     ui.add_space(4.0);
 
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(format!(
-                                "{}  •  目录: {}",
-                                task.url,
-                                task.options.save_dir.display()
-                            ))
-                            .size(11.5)
-                            .color(palette.text_secondary),
-                        )
-                        .wrap(),
-                    );
+                    ui.horizontal_top(|ui| {
+                        ui.spacing_mut().item_spacing.x = 5.0;
+                        if url_copy_icon_button(ui, palette, ("queue_url_copy", task.id)) {
+                            actions.push(QueueAction::CopyUrl(task.url.clone()));
+                        }
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(format!(
+                                    "{}  •  目录: {}",
+                                    task.url,
+                                    task.options.save_dir.display()
+                                ))
+                                .size(11.5)
+                                .color(palette.text_secondary),
+                            )
+                            .wrap(),
+                        );
+                    });
                 });
             });
 
@@ -439,7 +451,11 @@ pub fn render_queue_tab(
                 .stroke(Stroke::new(1.0_f32, palette.border))
                 .corner_radius(CornerRadius::same(7))
                 .min_size(egui::Vec2::new(86.0, 26.0));
-                if ui.add(log_btn).clicked() {
+                if ui
+                    .add(log_btn)
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .clicked()
+                {
                     task.show_logs = !task.show_logs;
                 }
 

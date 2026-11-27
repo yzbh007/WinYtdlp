@@ -9,8 +9,8 @@ use crate::models::{
     strip_playlist_params,
 };
 use crate::ui::theme::{
-    Palette, badge, card_frame, elevated_card_frame, primary_button, primary_button_enabled,
-    secondary_button, secondary_button_enabled,
+    Palette, adaptive_thumb_size, badge, card_frame, elevated_card_frame, primary_button,
+    primary_button_enabled, secondary_button, secondary_button_enabled,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -65,6 +65,7 @@ pub struct ProbeTabState {
     pub probe_seq: u64,
     pub probe_error: Option<String>,
     pub probed_info: Option<VideoInfo>,
+    pub used_firefox_cookies: bool,
     pub stream_filter: StreamFilter,
     pub show_stream_selector: bool,
     pub selected_preset_name: Option<String>,
@@ -82,6 +83,7 @@ impl Default for ProbeTabState {
             probe_seq: 0,
             probe_error: None,
             probed_info: None,
+            used_firefox_cookies: false,
             stream_filter: StreamFilter::All,
             show_stream_selector: false,
             selected_preset_name: None,
@@ -249,6 +251,7 @@ pub fn render_probe_tab(
                 state.probe_seq = state.probe_seq.wrapping_add(1);
                 state.probe_error = None;
                 state.probed_info = None;
+                state.used_firefox_cookies = false;
                 state.stream_filter = StreamFilter::All;
                 state.show_stream_selector = false;
                 options.selected_video_format_id = None;
@@ -553,9 +556,7 @@ pub fn render_probe_tab(
             });
         });
         ui.add_space(10.0);
-    }
-
-    if let Some(info) = &mut state.probed_info {
+    } else if let Some(info) = &mut state.probed_info {
         render_probed_info(
             ui,
             palette,
@@ -566,7 +567,7 @@ pub fn render_probe_tab(
             options,
             &mut actions,
         );
-    } else if state.probe_error.is_none() {
+    } else {
         elevated_card_frame(palette).show(ui, |ui| {
             let card_w = ui.available_width();
             ui.set_width(card_w);
@@ -635,7 +636,12 @@ fn render_probed_info(
             ui.set_max_width(inner_w);
             ui.horizontal(|ui| {
                 // Thumbnail block
-                let thumb_size = Vec2::new(276.0, 155.0);
+                let max_thumb_size = Vec2::new(276.0, 155.0);
+                let thumb_size = info
+                    .thumbnail
+                    .as_deref()
+                    .map(|thumb| adaptive_thumb_size(ui.ctx(), thumb, max_thumb_size, 88.0))
+                    .unwrap_or(max_thumb_size);
                 egui::Frame::NONE
                     .fill(palette.bg_card_elevated)
                     .stroke(Stroke::new(1.0_f32, palette.border))
@@ -972,7 +978,11 @@ fn render_probed_info(
                             palette.bg_card_elevated
                         })
                         .corner_radius(CornerRadius::same(6));
-                        if ui.add(btn).clicked() {
+                        if ui
+                            .add(btn)
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .clicked()
+                        {
                             *stream_filter = flt;
                         }
                     }
@@ -1134,7 +1144,11 @@ fn render_probed_info(
                                             palette.bg_card_elevated
                                         })
                                         .corner_radius(CornerRadius::same(6));
-                                        if ui.add(btn).clicked() {
+                                        if ui
+                                            .add(btn)
+                                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                            .clicked()
+                                        {
                                             options.apply_preset(QualityPreset::CustomFormat);
                                             options.custom_format_expr.clear();
                                             if fmt.is_combined() {

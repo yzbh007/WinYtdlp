@@ -370,6 +370,7 @@ fn render_output_panel(
                         egui::Button::new(RichText::new(*label).size(11.0))
                             .corner_radius(CornerRadius::same(6)),
                     )
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
                     .clicked()
                 {
                     options.output_template = (*tpl).to_string();
@@ -391,6 +392,7 @@ fn render_output_panel(
                             .fill(palette.accent_soft)
                             .corner_radius(CornerRadius::same(6)),
                     )
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
                     .on_hover_text(*var)
                     .clicked()
                 {
