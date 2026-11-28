@@ -710,6 +710,8 @@ pub struct HistoryRecord {
     pub output_path: Option<String>,
     pub file_size: Option<u64>,
     pub status: String,
+    #[serde(default)]
+    pub error_message: Option<String>,
     pub engine_kind: String,
     pub created_at: String,
     pub completed_at: Option<String>,

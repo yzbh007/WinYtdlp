@@ -66,8 +66,8 @@ impl OverwriteMode {
 
     pub fn label(self) -> &'static str {
         match self {
-            OverwriteMode::AutoRename => "自动添加序号另存 (如 (1)，默认)",
-            OverwriteMode::SkipExisting => "跳过已存在文件 (未完成则续传)",
+            OverwriteMode::AutoRename => "自动添加数字序号另存",
+            OverwriteMode::SkipExisting => "跳过已存在文件 (--no-overwrites)",
             OverwriteMode::ForceOverwrite => "覆盖已有文件 (--force-overwrites)",
         }
     }
@@ -194,6 +194,21 @@ pub const TEMPLATE_VARIABLES: &[(&str, &str)] = &[
     ("%(ext)s", "扩展名"),
 ];
 
+/// Curated major subtitle languages for the multi-select dropdown (`yt-dlp --sub-langs`).
+pub const SUBTITLE_LANGUAGE_OPTIONS: &[(&str, &str)] = &[
+    ("zh-Hans", "简体中文"),
+    ("zh-Hant,zh-TW", "繁体中文"),
+    ("en", "英文"),
+    ("ja", "日文"),
+    ("ko", "韩文"),
+    ("fr", "法文"),
+    ("de", "德文"),
+    ("es", "西班牙文"),
+    ("ru", "俄文"),
+    ("pt", "葡萄牙文"),
+    ("ar", "阿拉伯文"),
+];
+
 pub const SPONSORBLOCK_CATEGORIES: &[(&str, &str)] = &[
     ("sponsor", "恰饭赞助 (sponsor)"),
     ("selfpromo", "自我推广 (selfpromo)"),
@@ -272,7 +287,7 @@ impl Default for DownloadOptions {
             audio_quality: "0".to_string(),
             write_subs: false,
             write_auto_subs: false,
-            sub_langs: "zh-Hans,zh-Hant,en.*,ja".to_string(),
+            sub_langs: "zh-Hans,en,ja".to_string(),
             sub_format: "srt".to_string(),
             embed_subs: false,
             embed_thumbnail: true,

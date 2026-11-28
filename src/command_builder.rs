@@ -103,7 +103,7 @@ pub fn build_download_args(
 
     append_format_args(&mut args, options);
     append_output_args(&mut args, options, &normalized_url);
-    append_subtitle_metadata_args(&mut args, options);
+    append_subtitle_metadata_args(&mut args, options, ffmpeg_path.is_some());
     append_sponsorblock_and_cut_args(&mut args, options);
     append_playlist_args(&mut args, options);
     if options.playlist_mode == PlaylistMode::Auto
@@ -372,7 +372,11 @@ fn append_output_args(args: &mut Vec<String>, options: &DownloadOptions, url: &s
     }
 }
 
-fn append_subtitle_metadata_args(args: &mut Vec<String>, options: &DownloadOptions) {
+fn append_subtitle_metadata_args(
+    args: &mut Vec<String>,
+    options: &DownloadOptions,
+    has_ffmpeg: bool,
+) {
     if options.write_subs {
         args.push("--write-subs".to_string());
     }
@@ -389,8 +393,17 @@ fn append_subtitle_metadata_args(args: &mut Vec<String>, options: &DownloadOptio
         && !options.sub_format.trim().is_empty()
         && options.sub_format.trim() != "best"
     {
+        let fmt = options.sub_format.trim();
         args.push("--sub-format".to_string());
-        args.push(options.sub_format.trim().to_string());
+        args.push(fmt.to_string());
+        if has_ffmpeg {
+            args.push("--convert-subs".to_string());
+            args.push(fmt.to_string());
+        }
+    }
+    if options.write_subs || options.write_auto_subs {
+        args.push("--sleep-subtitles".to_string());
+        args.push("2".to_string());
     }
     if options.embed_subs {
         args.push("--embed-subs".to_string());

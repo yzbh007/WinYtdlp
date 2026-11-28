@@ -335,18 +335,19 @@ pub fn render_queue_tab(
                         if url_copy_icon_button(ui, palette, ("queue_url_copy", task.id)) {
                             actions.push(QueueAction::CopyUrl(task.url.clone()));
                         }
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(format!(
-                                    "{}  •  目录: {}",
-                                    task.url,
-                                    task.options.save_dir.display()
-                                ))
-                                .size(11.5)
-                                .color(palette.text_secondary),
-                            )
-                            .wrap(),
+                        let font_meta = egui::FontId::proportional(11.5);
+                        let mut url_job = egui::text::LayoutJob::default();
+                        url_job.append(
+                            &task.url,
+                            0.0,
+                            egui::TextFormat::simple(font_meta.clone(), palette.accent),
                         );
+                        url_job.append(
+                            &format!("  •  目录: {}", task.options.save_dir.display()),
+                            0.0,
+                            egui::TextFormat::simple(font_meta, palette.text_secondary),
+                        );
+                        ui.add(egui::Label::new(url_job).wrap());
                     });
                 });
             });

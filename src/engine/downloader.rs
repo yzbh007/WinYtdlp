@@ -313,10 +313,12 @@ async fn run_ytdlp_once(
 
     let mut last_error_line: Option<String> = None;
     let mut detected_output_path: Option<PathBuf> = None;
+    let mut fallback_sidecar_path: Option<PathBuf> = None;
     let mut tentative_output_path: Option<PathBuf> = None;
     let mut was_cancelled = false;
     let mut was_paused = false;
-    let mut saw_actual_download = false;
+    let mut saw_media_download = false;
+    let mut current_dest_is_sidecar = false;
     let mut was_already_downloaded = false;
     let mut entered_postprocessing = false;
     let mut stream_max_percent: f32 = 0.0;
@@ -329,7 +331,9 @@ async fn run_ytdlp_once(
         }
         match parse_ytdlp_line(&line) {
             ParsedLine::Progress(mut progress) => {
-                saw_actual_download = true;
+                if !current_dest_is_sidecar {
+                    saw_media_download = true;
+                }
                 // Keep per-stream progress monotonic so concurrent fragment workers (-N 4)
                 // and fluctuating total_bytes_estimate never make the bar jitter backward.
                 if let (Some(fi), Some(fc)) = (progress.fragment_index, progress.fragment_count)
@@ -374,8 +378,13 @@ async fn run_ytdlp_once(
                 // Starting a new output stream (e.g. audio after video): reset per-stream high-water marks.
                 stream_max_percent = 0.0;
                 stream_max_downloaded = 0;
+                current_dest_is_sidecar = is_auxiliary_sidecar_path(&path);
                 let is_temp = using_temp_dir && path.starts_with(&temp_dir);
-                if !is_temp {
+                if current_dest_is_sidecar {
+                    if !is_temp {
+                        fallback_sidecar_path = Some(path);
+                    }
+                } else if !is_temp {
                     detected_output_path = Some(path.clone());
                     let _ = tx.send(WorkerEvent::OutputFile {
                         task_id: job.task_id,
@@ -392,14 +401,19 @@ async fn run_ytdlp_once(
                 });
             }
             ParsedLine::AlreadyDownloaded(path) => {
-                was_already_downloaded = true;
+                current_dest_is_sidecar = is_auxiliary_sidecar_path(&path);
                 let is_temp = using_temp_dir && path.starts_with(&temp_dir);
-                if !is_temp {
-                    detected_output_path = Some(path.clone());
-                    let _ = tx.send(WorkerEvent::OutputFile {
-                        task_id: job.task_id,
-                        path,
-                    });
+                if !current_dest_is_sidecar {
+                    was_already_downloaded = true;
+                    if !is_temp {
+                        detected_output_path = Some(path.clone());
+                        let _ = tx.send(WorkerEvent::OutputFile {
+                            task_id: job.task_id,
+                            path,
+                        });
+                    }
+                } else if !is_temp {
+                    fallback_sidecar_path = Some(path);
                 }
                 let _ = tx.send(WorkerEvent::LogLine {
                     task_id: job.task_id,
@@ -481,7 +495,7 @@ async fn run_ytdlp_once(
             if allow_auto_rename
                 && options.overwrite_mode == OverwriteMode::AutoRename
                 && was_already_downloaded
-                && !saw_actual_download
+                && !saw_media_download
                 && let Some(existing_path) = detected_output_path
             {
                 return YtdlpRunOutcome::NeedsAutoRename(existing_path);
@@ -497,12 +511,15 @@ async fn run_ytdlp_once(
             {
                 detected_output_path = Some(tentative);
             }
+            if detected_output_path.is_none() {
+                detected_output_path = fallback_sidecar_path;
+            }
 
             let file_size = detected_output_path
                 .as_ref()
                 .and_then(|p| std::fs::metadata(p).ok())
                 .map(|m| m.len());
-            if was_already_downloaded && !saw_actual_download {
+            if was_already_downloaded && !saw_media_download {
                 let _ = tx.send(WorkerEvent::Progress {
                     task_id: job.task_id,
                     progress: TaskProgress {
@@ -885,4 +902,44 @@ async fn run_native_http(job: &DownloadJob, tx: &mpsc::UnboundedSender<WorkerEve
         was_paused: false,
         was_cancelled: false,
     });
+}
+
+fn is_auxiliary_sidecar_path(path: &Path) -> bool {
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "srt"
+            | "vtt"
+            | "ass"
+            | "ssa"
+            | "lrc"
+            | "ttml"
+            | "srv1"
+            | "srv2"
+            | "srv3"
+            | "json3"
+            | "jpg"
+            | "jpeg"
+            | "png"
+            | "webp"
+            | "description"
+            | "json"
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detects_auxiliary_sidecar_extensions() {
+        assert!(is_auxiliary_sidecar_path(Path::new("video.ja.srt")));
+        assert!(is_auxiliary_sidecar_path(Path::new("video.zh-TW.VTT")));
+        assert!(is_auxiliary_sidecar_path(Path::new("thumb.webp")));
+        assert!(!is_auxiliary_sidecar_path(Path::new("video.mp4")));
+        assert!(!is_auxiliary_sidecar_path(Path::new("video.mkv")));
+        assert!(!is_auxiliary_sidecar_path(Path::new("audio.m4a")));
+    }
 }

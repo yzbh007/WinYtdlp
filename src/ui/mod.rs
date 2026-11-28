@@ -469,7 +469,7 @@ impl WinYtdlpApp {
                             if task.output_path.as_ref().is_some_and(|p| !p.exists()) {
                                 task.output_path = None;
                             }
-                            task.status = TaskStatus::Failed(err);
+                            task.status = TaskStatus::Failed(err.clone());
                             task.progress.stage_label = "下载出错".to_string();
                             record_to_save = Some(HistoryRecord {
                                 id: task.id.to_string(),
@@ -482,6 +482,7 @@ impl WinYtdlpApp {
                                     .map(|p| p.to_string_lossy().to_string()),
                                 file_size,
                                 status: "失败".to_string(),
+                                error_message: Some(err),
                                 engine_kind: task.engine_kind.label().to_string(),
                                 created_at: task.created_at.to_rfc3339(),
                                 completed_at: Some(Utc::now().to_rfc3339()),
@@ -511,6 +512,7 @@ impl WinYtdlpApp {
                                 .map(|p| p.to_string_lossy().to_string()),
                             file_size,
                             status: "已完成".to_string(),
+                            error_message: None,
                             engine_kind: task.engine_kind.label().to_string(),
                             created_at: task.created_at.to_rfc3339(),
                             completed_at: Some(Utc::now().to_rfc3339()),
@@ -1305,6 +1307,7 @@ impl WinYtdlpApp {
                         output_path: Some(dest.to_string_lossy().to_string()),
                         file_size: Some(file_size),
                         status: "已完成".to_string(),
+                        error_message: None,
                         engine_kind: task.engine_kind.label().to_string(),
                         created_at: task.created_at.to_rfc3339(),
                         completed_at: Some(Utc::now().to_rfc3339()),

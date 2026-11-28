@@ -64,6 +64,7 @@ impl HistoryStore {
                 output_path TEXT,
                 file_size INTEGER,
                 status TEXT NOT NULL,
+                error_message TEXT,
                 engine_kind TEXT NOT NULL,
                 created_at TEXT NOT NULL,
                 completed_at TEXT
@@ -74,6 +75,19 @@ impl HistoryStore {
         )
         .execute(&self.pool)
         .await?;
+
+        let cols = sqlx::query("PRAGMA table_info(download_history)")
+            .fetch_all(&self.pool)
+            .await?;
+        let has_error_col = cols.iter().any(|row| {
+            row.try_get::<String, _>("name")
+                .is_ok_and(|name| name == "error_message")
+        });
+        if !has_error_col {
+            sqlx::query("ALTER TABLE download_history ADD COLUMN error_message TEXT")
+                .execute(&self.pool)
+                .await?;
+        }
 
         sqlx::query(
             r#"
@@ -108,15 +122,16 @@ impl HistoryStore {
             r#"
             INSERT INTO download_history (
                 id, url, title, format_summary, output_path, file_size,
-                status, engine_kind, created_at, completed_at
+                status, error_message, engine_kind, created_at, completed_at
             )
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
             ON CONFLICT(id) DO UPDATE SET
                 title = excluded.title,
                 format_summary = excluded.format_summary,
                 output_path = excluded.output_path,
                 file_size = excluded.file_size,
                 status = excluded.status,
+                error_message = excluded.error_message,
                 engine_kind = excluded.engine_kind,
                 completed_at = excluded.completed_at
             "#,
@@ -128,6 +143,7 @@ impl HistoryStore {
         .bind(&rec.output_path)
         .bind(rec.file_size.map(|v| v as i64))
         .bind(&rec.status)
+        .bind(&rec.error_message)
         .bind(&rec.engine_kind)
         .bind(&rec.created_at)
         .bind(&rec.completed_at)
@@ -140,7 +156,7 @@ impl HistoryStore {
         let rows = sqlx::query(
             r#"
             SELECT id, url, title, format_summary, output_path, file_size,
-                   status, engine_kind, created_at, completed_at
+                   status, error_message, engine_kind, created_at, completed_at
             FROM download_history
             ORDER BY created_at DESC
             LIMIT ?1
@@ -161,6 +177,7 @@ impl HistoryStore {
                 output_path: row.try_get("output_path")?,
                 file_size: size_i64.map(|v| v.max(0) as u64),
                 status: row.try_get("status")?,
+                error_message: row.try_get("error_message")?,
                 engine_kind: row.try_get("engine_kind")?,
                 created_at: row.try_get("created_at")?,
                 completed_at: row.try_get("completed_at")?,
@@ -423,6 +440,7 @@ mod tests {
             output_path: Some(r"C:\Downloads\Test Video.mp4".to_string()),
             file_size: Some(10_485_760),
             status: "已完成".to_string(),
+            error_message: Some("sample error".to_string()),
             engine_kind: "yt-dlp".to_string(),
             created_at: "2026-11-16T02:00:00Z".to_string(),
             completed_at: Some("2026-11-16T02:00:30Z".to_string()),
@@ -433,6 +451,7 @@ mod tests {
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].title, "Test Video");
         assert_eq!(items[0].file_size, Some(10_485_760));
+        assert_eq!(items[0].error_message.as_deref(), Some("sample error"));
 
         store.delete_one("task-1").await.unwrap();
         assert!(store.list_recent(20).await.unwrap().is_empty());

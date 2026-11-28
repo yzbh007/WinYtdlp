@@ -465,12 +465,13 @@ pub fn render_toolbox_tab(
                     }
 
                     let font_meta = egui::FontId::proportional(11.5);
+                    let fmt_url = egui::TextFormat::simple(font_meta.clone(), palette.accent);
                     let fmt_muted = egui::TextFormat::simple(font_meta.clone(), palette.text_muted);
                     let fmt_secondary =
                         egui::TextFormat::simple(font_meta.clone(), palette.text_secondary);
 
                     let mut url_job = egui::text::LayoutJob::default();
-                    url_job.append(&rec.url, 0.0, fmt_muted.clone());
+                    url_job.append(&rec.url, 0.0, fmt_url);
                     url_job.append(
                         &format!(" • 创建 {}", format_timestamp_local(&rec.created_at)),
                         0.0,
@@ -626,6 +627,28 @@ pub fn render_toolbox_tab(
                                 }
                             });
                         }
+                    }
+
+                    if let Some(err) = rec.error_message.as_deref().filter(|s| !s.trim().is_empty())
+                    {
+                        ui.add_space(4.0);
+                        egui::Frame::NONE
+                            .fill(palette.danger.gamma_multiply(0.10))
+                            .stroke(egui::Stroke::new(
+                                1.0_f32,
+                                palette.danger.gamma_multiply(0.40),
+                            ))
+                            .corner_radius(egui::CornerRadius::same(8))
+                            .inner_margin(egui::Margin::symmetric(10, 6))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(err).size(12.0).color(palette.danger),
+                                    )
+                                    .wrap(),
+                                );
+                            });
                     }
                 });
                 ui.add_space(6.0);

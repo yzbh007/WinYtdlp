@@ -2,7 +2,8 @@ use egui::{CornerRadius, Margin, RichText};
 
 use crate::config::{
     AppConfig, CookieBrowser, DownloadOptions, OUTPUT_TEMPLATE_PRESETS, OverwriteMode,
-    PlaylistMode, QualityPreset, SPONSORBLOCK_CATEGORIES, SponsorBlockMode, TEMPLATE_VARIABLES,
+    PlaylistMode, QualityPreset, SPONSORBLOCK_CATEGORIES, SUBTITLE_LANGUAGE_OPTIONS,
+    SponsorBlockMode, TEMPLATE_VARIABLES,
 };
 use crate::ui::theme::{
     Palette, badge, card_frame, danger_button, danger_button_enabled, primary_button,
@@ -448,7 +449,45 @@ fn render_subtitles_panel(ui: &mut egui::Ui, palette: Palette, options: &mut Dow
         ui.horizontal(|ui| {
             ui.spacing_mut().interact_size.y = ROW_HEIGHT;
             ui.label("字幕语言:");
-            styled_text_edit(ui, &mut options.sub_langs, 220.0, "zh-Hans,zh-Hant,en.*");
+            normalize_legacy_sub_langs(&mut options.sub_langs);
+            let summary = format_sub_langs_summary(&options.sub_langs);
+            egui::ComboBox::from_id_salt("sub_langs_combo")
+                .selected_text(summary)
+                .width(220.0)
+                .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                .show_ui(ui, |ui| {
+                    let mut tokens: Vec<String> = options
+                        .sub_langs
+                        .split(',')
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .collect();
+                    let mut changed = false;
+                    let mut all_known: Vec<&str> = Vec::new();
+                    for (codes_csv, label) in SUBTITLE_LANGUAGE_OPTIONS {
+                        let codes: Vec<&str> = codes_csv.split(',').collect();
+                        all_known.extend(codes.iter().copied());
+                        let mut checked =
+                            codes.iter().any(|c| tokens.iter().any(|t| t == c));
+                        if ui.checkbox(&mut checked, *label).changed() {
+                            if checked {
+                                for c in codes {
+                                    if !tokens.iter().any(|t| t == c) {
+                                        tokens.push(c.to_string());
+                                    }
+                                }
+                            } else {
+                                tokens.retain(|t| !codes.contains(&t.as_str()));
+                            }
+                            changed = true;
+                        }
+                    }
+                    if changed {
+                        tokens.retain(|t| all_known.contains(&t.as_str()));
+                        options.sub_langs = tokens.join(",");
+                    }
+                });
             ui.label("格式:");
             egui::ComboBox::from_id_salt("sub_fmt_combo")
                 .selected_text(&options.sub_format)
@@ -906,4 +945,81 @@ fn render_presets_panel(
             )));
         }
     });
+}
+
+fn normalize_legacy_sub_langs(sub_langs: &mut String) {
+    if !sub_langs.contains('*') {
+        return;
+    }
+    let known: Vec<&str> = SUBTITLE_LANGUAGE_OPTIONS
+        .iter()
+        .flat_map(|(codes, _)| codes.split(','))
+        .collect();
+    let mut cleaned: Vec<String> = Vec::new();
+    for raw in sub_langs.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        let mapped = match raw {
+            "en.*" => "en",
+            "zh.*" => "zh-Hans",
+            other if known.contains(&other) => other,
+            _ => continue,
+        };
+        if !cleaned.iter().any(|s| s == mapped) {
+            cleaned.push(mapped.to_string());
+        }
+    }
+    *sub_langs = cleaned.join(",");
+}
+
+fn format_sub_langs_summary(raw: &str) -> String {
+    let tokens: Vec<&str> = raw
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if tokens.is_empty() {
+        return "未选择".to_string();
+    }
+
+    let mut labels = Vec::new();
+    for (codes_csv, label) in SUBTITLE_LANGUAGE_OPTIONS {
+        let codes: Vec<&str> = codes_csv.split(',').collect();
+        if codes.iter().any(|c| tokens.contains(c)) {
+            labels.push(*label);
+        }
+    }
+
+    if labels.is_empty() {
+        return "未选择".to_string();
+    }
+    if labels.len() <= 3 {
+        labels.join("、")
+    } else {
+        format!("已选 {} 项 ({}、{}…)", labels.len(), labels[0], labels[1])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn formats_subtitle_language_summary_readably() {
+        assert_eq!(format_sub_langs_summary(""), "未选择");
+        assert_eq!(
+            format_sub_langs_summary("zh-Hans,en,ja"),
+            "简体中文、英文、日文"
+        );
+        assert_eq!(
+            format_sub_langs_summary("zh-Hans,zh-Hant,zh-TW,en,ja"),
+            "已选 4 项 (简体中文、繁体中文…)"
+        );
+        assert_eq!(
+            format_sub_langs_summary("zh-Hans,zh-Hant,en,ja"),
+            "已选 4 项 (简体中文、繁体中文…)"
+        );
+
+        let mut legacy = "zh-Hans,zh-Hant,en.*,ja".to_string();
+        normalize_legacy_sub_langs(&mut legacy);
+        assert_eq!(legacy, "zh-Hans,zh-Hant,en,ja");
+    }
 }
