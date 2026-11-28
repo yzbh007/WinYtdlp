@@ -177,7 +177,7 @@ pub const OUTPUT_TEMPLATE_PRESETS: &[(&str, &str)] = &[
     ("日期前缀 - 标题", "%(upload_date>%Y-%m-%d)s - %(title)s.%(ext)s"),
     (
         "播放列表目录/序号 - 标题",
-        "%(playlist_title)s/%(playlist_index)02d - %(title)s.%(ext)s",
+        "%(playlist_title&{}/|)s%(playlist_index&{:02d} - |)s%(title)s.%(ext)s",
     ),
     ("标题 [分辨率]", "%(title)s [%(height)sp].%(ext)s"),
 ];

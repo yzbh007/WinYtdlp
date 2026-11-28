@@ -645,8 +645,13 @@ impl WinYtdlpApp {
             options.selected_audio_format_id = None;
         }
         for entry in selected {
+            let mut entry_opts = options.clone();
+            entry_opts.output_template =
+                expand_playlist_template(&entry_opts.output_template, &info, entry.index);
             let entry_url = if entry.url.starts_with("http://") || entry.url.starts_with("https://")
             {
+                entry_opts.playlist_mode = crate::config::PlaylistMode::SingleVideo;
+                entry_opts.playlist_items.clear();
                 entry.url.clone()
             } else {
                 info.webpage_url.clone()
@@ -656,7 +661,7 @@ impl WinYtdlpApp {
                 format!("#{:02} {}", entry.index, entry.title),
                 info.extractor_key.clone().or(info.extractor.clone()),
                 entry.thumbnail.clone().or_else(|| info.thumbnail.clone()),
-                options.clone(),
+                entry_opts,
             );
         }
         self.tab = AppTab::Queue;
@@ -1523,5 +1528,182 @@ fn reveal_in_explorer(path: &Path) {
         if let Some(parent) = path.parent() {
             let _ = open::that(parent);
         }
+    }
+}
+
+fn sanitize_path_segment(raw: &str) -> String {
+    let sanitized: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_control() || matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let trimmed = sanitized.trim().trim_end_matches(['.', ' ']);
+    if trimmed.is_empty() {
+        "Playlist".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Pre-expand playlist template fields (`%(playlist_title)s`, `%(playlist_index)02d`, etc.)
+/// before enqueueing individual playlist entries as standalone video tasks, preventing `yt-dlp`
+/// from falling back to `NA`.
+fn expand_playlist_template(template: &str, info: &VideoInfo, entry_index: usize) -> String {
+    let raw_title = info
+        .playlist_title
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| info.title.trim());
+    let playlist_title = sanitize_path_segment(raw_title);
+
+    let mut result = template
+        .replace("%(playlist_title&{}/|)s", &format!("{playlist_title}/"))
+        .replace("%(playlist_title&{}/)s", &format!("{playlist_title}/"))
+        .replace("%(playlist_title)s", &playlist_title)
+        .replace("%(playlist)s", &playlist_title);
+
+    let playlist_id = info.id.trim();
+    if !playlist_id.is_empty() {
+        result = result.replace("%(playlist_id)s", &sanitize_path_segment(playlist_id));
+    }
+
+    // Handle conditional %(playlist_index&...|<default>)s patterns such as %(playlist_index&{:02d} - |)s.
+    const COND_INDEX_PREFIX: &str = "%(playlist_index&";
+    if result.contains(COND_INDEX_PREFIX) {
+        let mut cond_out = String::with_capacity(result.len());
+        let mut rest = result.as_str();
+        while let Some(pos) = rest.find(COND_INDEX_PREFIX) {
+            cond_out.push_str(&rest[..pos]);
+            let after = &rest[pos + COND_INDEX_PREFIX.len()..];
+            if let Some(end) = after.find(")s") {
+                let body = &after[..end];
+                let repl_fmt = body.split('|').next().unwrap_or(body);
+                if let Some(expanded) = format_conditional_index(repl_fmt, entry_index) {
+                    cond_out.push_str(&expanded);
+                    rest = &after[end + 2..];
+                    continue;
+                }
+            }
+            cond_out.push_str(COND_INDEX_PREFIX);
+            rest = after;
+        }
+        cond_out.push_str(rest);
+        result = cond_out;
+    }
+
+    const INDEX_PREFIX: &str = "%(playlist_index)";
+    if !result.contains(INDEX_PREFIX) {
+        return result;
+    }
+
+    let mut out = String::with_capacity(result.len());
+    let mut rest = result.as_str();
+    while let Some(pos) = rest.find(INDEX_PREFIX) {
+        out.push_str(&rest[..pos]);
+        let after = &rest[pos + INDEX_PREFIX.len()..];
+        if let Some(ch) = after.chars().next() {
+            if ch == 'd' || ch == 's' {
+                out.push_str(&entry_index.to_string());
+                rest = &after[1..];
+                continue;
+            }
+            if ch == '0' {
+                let digits_end = after[1..]
+                    .find(|c: char| !c.is_ascii_digit())
+                    .map(|i| 1 + i);
+                if let Some(end) = digits_end
+                    && after[end..].starts_with('d')
+                    && let Ok(width) = after[1..end].parse::<usize>()
+                {
+                    out.push_str(&format!("{entry_index:0>width$}"));
+                    rest = &after[end + 1..];
+                    continue;
+                }
+            }
+        }
+        out.push_str(INDEX_PREFIX);
+        rest = after;
+    }
+    out.push_str(rest);
+    out
+}
+
+fn format_conditional_index(fmt: &str, entry_index: usize) -> Option<String> {
+    if fmt.contains("{}") {
+        return Some(fmt.replace("{}", &entry_index.to_string()));
+    }
+    if let Some(start) = fmt.find("{:0")
+        && let Some(rel_end) = fmt[start + 3..].find("d}")
+    {
+        let width_str = &fmt[start + 3..start + 3 + rel_end];
+        if let Ok(width) = width_str.parse::<usize>() {
+            let placeholder = &fmt[start..start + 3 + rel_end + 2];
+            return Some(fmt.replace(placeholder, &format!("{entry_index:0>width$}")));
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::EngineKind;
+    use std::collections::BTreeMap;
+
+    fn sample_playlist_info(playlist_title: Option<&str>) -> VideoInfo {
+        VideoInfo {
+            id: "PL123".to_string(),
+            title: "Fallback Title".to_string(),
+            uploader: None,
+            channel: None,
+            duration: None,
+            duration_string: None,
+            view_count: None,
+            like_count: None,
+            upload_date: None,
+            webpage_url: "https://www.youtube.com/playlist?list=PL123".to_string(),
+            extractor: Some("YoutubeTab".to_string()),
+            extractor_key: Some("YoutubeTab".to_string()),
+            thumbnail: None,
+            description: None,
+            is_live: false,
+            formats: Vec::new(),
+            subtitles: BTreeMap::new(),
+            automatic_captions: BTreeMap::new(),
+            entries: Vec::new(),
+            is_playlist: true,
+            playlist_title: playlist_title.map(str::to_string),
+            playlist_count: Some(2),
+            engine_hint: EngineKind::YtDlp,
+        }
+    }
+
+    #[test]
+    fn expands_playlist_template_fields_and_sanitizes_title() {
+        let info = sample_playlist_info(Some("Mix: Synth/Pop <80s>."));
+        let tpl = "%(playlist_title)s/%(playlist_index)02d - %(title)s.%(ext)s";
+        assert_eq!(
+            expand_playlist_template(tpl, &info, 3),
+            "Mix_ Synth_Pop _80s_/03 - %(title)s.%(ext)s"
+        );
+        let cond_tpl = "%(playlist_title&{}/|)s%(playlist_index&{:02d} - |)s%(title)s.%(ext)s";
+        assert_eq!(
+            expand_playlist_template(cond_tpl, &info, 3),
+            "Mix_ Synth_Pop _80s_/03 - %(title)s.%(ext)s"
+        );
+        assert_eq!(
+            expand_playlist_template("%(playlist_index)03d-%(playlist_id)s", &info, 7),
+            "007-PL123"
+        );
+        assert_eq!(
+            expand_playlist_template("%(playlist_index)d %(playlist_index)s", &info, 12),
+            "12 12"
+        );
     }
 }
