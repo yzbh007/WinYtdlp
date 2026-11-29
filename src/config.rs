@@ -287,7 +287,7 @@ impl Default for DownloadOptions {
             custom_format_expr: String::new(),
             selected_video_format_id: None,
             selected_audio_format_id: None,
-            merge_output_format: "mp4".to_string(),
+            merge_output_format: String::new(),
             audio_extract: false,
             audio_format: "mp3".to_string(),
             audio_quality: "0".to_string(),
@@ -333,17 +333,9 @@ impl DownloadOptions {
             self.selected_audio_format_id = None;
         }
         match preset {
-            QualityPreset::BestMp4 => {
+            QualityPreset::BestMp4 | QualityPreset::BestMkv4K | QualityPreset::Compat1080p => {
                 self.audio_extract = false;
-                self.merge_output_format = "mp4".to_string();
-            }
-            QualityPreset::BestMkv4K => {
-                self.audio_extract = false;
-                self.merge_output_format = "mkv".to_string();
-            }
-            QualityPreset::Compat1080p => {
-                self.audio_extract = false;
-                self.merge_output_format = "mp4".to_string();
+                self.merge_output_format.clear();
             }
             QualityPreset::AudioFlac => {
                 self.audio_extract = true;
@@ -359,6 +351,7 @@ impl DownloadOptions {
             }
             QualityPreset::CustomFormat => {
                 self.audio_extract = false;
+                self.merge_output_format.clear();
             }
         }
     }

@@ -532,7 +532,7 @@ fn render_format_panel(ui: &mut egui::Ui, palette: Palette, options: &mut Downlo
     card_frame(palette).show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.label(
-            RichText::new("自定义流表达式与音视频后处理 (-f / -x)")
+            RichText::new("自定义流表达式 (-f)")
                 .size(15.0)
                 .strong()
                 .color(palette.text_primary),
@@ -568,36 +568,6 @@ fn render_format_panel(ui: &mut egui::Ui, palette: Palette, options: &mut Downlo
         {
             options.quality_preset = QualityPreset::CustomFormat;
         }
-
-        ui.add_space(6.0);
-        ui.horizontal(|ui| {
-            ui.spacing_mut().interact_size.y = ROW_HEIGHT;
-            ui.label("封装容器:");
-            egui::ComboBox::from_id_salt("merge_fmt_combo")
-                .selected_text(if options.merge_output_format.is_empty() {
-                    "自动"
-                } else {
-                    &options.merge_output_format
-                })
-                .show_ui(ui, |ui| {
-                    for fmt in ["mp4", "mkv", "webm", ""] {
-                        let lbl = if fmt.is_empty() { "自动" } else { fmt };
-                        ui.selectable_value(&mut options.merge_output_format, fmt.to_string(), lbl);
-                    }
-                });
-
-            square_checkbox(ui, &mut options.audio_extract, "提取纯音频 (-x)");
-            if options.audio_extract {
-                egui::ComboBox::from_id_salt("audio_fmt_combo")
-                    .selected_text(&options.audio_format)
-                    .width(75.0)
-                    .show_ui(ui, |ui| {
-                        for af in ["mp3", "flac", "m4a", "opus", "wav"] {
-                            ui.selectable_value(&mut options.audio_format, af.to_string(), af);
-                        }
-                    });
-            }
-        });
     });
 }
 
