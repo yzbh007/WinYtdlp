@@ -10,7 +10,7 @@ use crate::models::{
 };
 use crate::ui::theme::{
     Palette, adaptive_thumb_size, badge, card_frame, elevated_card_frame, primary_button,
-    primary_button_enabled, secondary_button, secondary_button_enabled,
+    primary_button_enabled, secondary_button, secondary_button_enabled, square_checkbox,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -883,7 +883,7 @@ fn render_probed_info(
                     for entry in &mut info.entries[row_range] {
                         let row_resp = ui.horizontal(|ui| {
                             ui.set_height(row_h);
-                            let cb_resp = ui.checkbox(&mut entry.selected, "");
+                            let cb_resp = square_checkbox(ui, &mut entry.selected, "");
                             badge(
                                 ui,
                                 &format!("#{:02}", entry.index),

@@ -275,6 +275,39 @@ pub fn danger_button_enabled(
     }
 }
 
+/// Render a standard square-ish checkbox (`corner_radius = 3`) instead of inheriting
+/// the global `CornerRadius::same(8)` which turns 14x14 checkboxes into circles.
+pub fn square_checkbox(
+    ui: &mut egui::Ui,
+    checked: &mut bool,
+    text: impl Into<egui::WidgetText>,
+) -> egui::Response {
+    // Mutate and restore corner_radius directly on `ui` (without `ui.scope`) so
+    // `horizontal_wrapped` measures the checkbox's full width instead of squeezing
+    // its label into remaining line space.
+    let widgets = &mut ui.visuals_mut().widgets;
+    let prev = (
+        widgets.noninteractive.corner_radius,
+        widgets.inactive.corner_radius,
+        widgets.hovered.corner_radius,
+        widgets.active.corner_radius,
+    );
+    let radius = CornerRadius::same(3);
+    widgets.noninteractive.corner_radius = radius;
+    widgets.inactive.corner_radius = radius;
+    widgets.hovered.corner_radius = radius;
+    widgets.active.corner_radius = radius;
+
+    let resp = ui.checkbox(checked, text);
+
+    let widgets = &mut ui.visuals_mut().widgets;
+    widgets.noninteractive.corner_radius = prev.0;
+    widgets.inactive.corner_radius = prev.1;
+    widgets.hovered.corner_radius = prev.2;
+    widgets.active.corner_radius = prev.3;
+    resp
+}
+
 /// Compute a thumbnail frame size that hugs the loaded image's aspect ratio within `max_size`.
 pub fn adaptive_thumb_size(
     ctx: &egui::Context,

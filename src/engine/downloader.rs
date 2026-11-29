@@ -314,6 +314,7 @@ async fn run_ytdlp_once(
     let mut last_error_line: Option<String> = None;
     let mut detected_output_path: Option<PathBuf> = None;
     let mut fallback_sidecar_path: Option<PathBuf> = None;
+    let mut downloaded_sidecar_paths: Vec<PathBuf> = Vec::new();
     let mut tentative_output_path: Option<PathBuf> = None;
     let mut was_cancelled = false;
     let mut was_paused = false;
@@ -381,7 +382,12 @@ async fn run_ytdlp_once(
                 current_dest_is_sidecar = is_auxiliary_sidecar_path(&path);
                 let is_temp = using_temp_dir && path.starts_with(&temp_dir);
                 if current_dest_is_sidecar {
-                    if !is_temp {
+                    if is_temp {
+                        if let Some(fname) = path.file_name() {
+                            downloaded_sidecar_paths.push(options.save_dir.join(fname));
+                        }
+                    } else {
+                        downloaded_sidecar_paths.push(path.clone());
                         fallback_sidecar_path = Some(path);
                     }
                 } else if !is_temp {
@@ -498,6 +504,11 @@ async fn run_ytdlp_once(
                 && !saw_media_download
                 && let Some(existing_path) = detected_output_path
             {
+                // Clean up any sidecar files (e.g. subtitles) newly downloaded during this
+                // pre-rename pass so they don't linger alongside the `(1)` renamed output.
+                for sidecar in downloaded_sidecar_paths {
+                    let _ = std::fs::remove_file(sidecar);
+                }
                 return YtdlpRunOutcome::NeedsAutoRename(existing_path);
             }
 

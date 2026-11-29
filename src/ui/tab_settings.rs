@@ -7,7 +7,7 @@ use crate::config::{
 };
 use crate::ui::theme::{
     Palette, badge, card_frame, danger_button, danger_button_enabled, primary_button,
-    primary_button_enabled, secondary_button, secondary_button_enabled,
+    primary_button_enabled, secondary_button, secondary_button_enabled, square_checkbox,
 };
 
 const PANEL_WIDTH: f32 = 748.0;
@@ -403,11 +403,13 @@ fn render_output_panel(
         });
 
         ui.add_space(6.0);
-        ui.checkbox(
+        square_checkbox(
+            ui,
             &mut options.windows_filenames,
             "强制兼容 Windows 安全文件名 (--windows-filenames)",
         );
-        ui.checkbox(
+        square_checkbox(
+            ui,
             clipboard_monitor,
             "剪贴板链接自动监听（自动捕获视频/媒体链接并解析）",
         );
@@ -438,76 +440,87 @@ fn render_subtitles_panel(ui: &mut egui::Ui, palette: Palette, options: &mut Dow
         ui.add_space(6.0);
 
         ui.horizontal_wrapped(|ui| {
-            ui.checkbox(&mut options.write_subs, "下载人工字幕 (--write-subs)");
-            ui.checkbox(
+            square_checkbox(ui, &mut options.write_subs, "下载人工字幕 (--write-subs)");
+            square_checkbox(
+                ui,
                 &mut options.write_auto_subs,
                 "下载自动字幕 (--write-auto-subs)",
             );
-            ui.checkbox(&mut options.embed_subs, "内嵌字幕到容器 (--embed-subs)");
+            square_checkbox(ui, &mut options.embed_subs, "内嵌字幕到容器 (--embed-subs)")
+                .on_hover_text("单独勾选时仅内嵌人工字幕并在完成后删除临时字幕文件；若视频只有自动字幕，需同时勾选「下载自动字幕」。");
         });
+
+        let any_sub_enabled = options.write_subs || options.write_auto_subs || options.embed_subs;
+        let write_sub_enabled = options.write_subs || options.write_auto_subs;
 
         ui.horizontal(|ui| {
             ui.spacing_mut().interact_size.y = ROW_HEIGHT;
-            ui.label("字幕语言:");
             normalize_legacy_sub_langs(&mut options.sub_langs);
-            let summary = format_sub_langs_summary(&options.sub_langs);
-            egui::ComboBox::from_id_salt("sub_langs_combo")
-                .selected_text(summary)
-                .width(220.0)
-                .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
-                .show_ui(ui, |ui| {
-                    let mut tokens: Vec<String> = options
-                        .sub_langs
-                        .split(',')
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_string)
-                        .collect();
-                    let mut changed = false;
-                    let mut all_known: Vec<&str> = Vec::new();
-                    for (codes_csv, label) in SUBTITLE_LANGUAGE_OPTIONS {
-                        let codes: Vec<&str> = codes_csv.split(',').collect();
-                        all_known.extend(codes.iter().copied());
-                        let mut checked =
-                            codes.iter().any(|c| tokens.iter().any(|t| t == c));
-                        if ui.checkbox(&mut checked, *label).changed() {
-                            if checked {
-                                for c in codes {
-                                    if !tokens.iter().any(|t| t == c) {
-                                        tokens.push(c.to_string());
+            ui.add_enabled_ui(any_sub_enabled, |ui| {
+                ui.label("字幕语言:");
+                let summary = format_sub_langs_summary(&options.sub_langs);
+                egui::ComboBox::from_id_salt("sub_langs_combo")
+                    .selected_text(summary)
+                    .width(220.0)
+                    .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                    .show_ui(ui, |ui| {
+                        let mut tokens: Vec<String> = options
+                            .sub_langs
+                            .split(',')
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                            .collect();
+                        let mut changed = false;
+                        let mut all_known: Vec<&str> = Vec::new();
+                        for (codes_csv, label) in SUBTITLE_LANGUAGE_OPTIONS {
+                            let codes: Vec<&str> = codes_csv.split(',').collect();
+                            all_known.extend(codes.iter().copied());
+                            let mut checked =
+                                codes.iter().any(|c| tokens.iter().any(|t| t == c));
+                            if square_checkbox(ui, &mut checked, *label).changed() {
+                                if checked {
+                                    for c in codes {
+                                        if !tokens.iter().any(|t| t == c) {
+                                            tokens.push(c.to_string());
+                                        }
                                     }
+                                } else {
+                                    tokens.retain(|t| !codes.contains(&t.as_str()));
                                 }
-                            } else {
-                                tokens.retain(|t| !codes.contains(&t.as_str()));
+                                changed = true;
                             }
-                            changed = true;
                         }
-                    }
-                    if changed {
-                        tokens.retain(|t| all_known.contains(&t.as_str()));
-                        options.sub_langs = tokens.join(",");
-                    }
-                });
-            ui.label("格式:");
-            egui::ComboBox::from_id_salt("sub_fmt_combo")
-                .selected_text(&options.sub_format)
-                .width(80.0)
-                .show_ui(ui, |ui| {
-                    for fmt in ["srt", "ass", "vtt", "best"] {
-                        ui.selectable_value(&mut options.sub_format, fmt.to_string(), fmt);
-                    }
-                });
+                        if changed {
+                            tokens.retain(|t| all_known.contains(&t.as_str()));
+                            options.sub_langs = tokens.join(",");
+                        }
+                    });
+            });
+            ui.add_enabled_ui(write_sub_enabled, |ui| {
+                ui.label("格式:");
+                egui::ComboBox::from_id_salt("sub_fmt_combo")
+                    .selected_text(&options.sub_format)
+                    .width(80.0)
+                    .show_ui(ui, |ui| {
+                        for fmt in ["srt", "ass", "vtt", "best"] {
+                            ui.selectable_value(&mut options.sub_format, fmt.to_string(), fmt);
+                        }
+                    });
+            });
         });
 
         ui.add_space(4.0);
         ui.horizontal_wrapped(|ui| {
-            ui.checkbox(&mut options.embed_thumbnail, "内嵌封面 (--embed-thumbnail)");
-            ui.checkbox(
+            square_checkbox(ui, &mut options.embed_thumbnail, "内嵌封面 (--embed-thumbnail)");
+            square_checkbox(
+                ui,
                 &mut options.write_thumbnail,
                 "另存封面图 (--write-thumbnail)",
             );
-            ui.checkbox(&mut options.embed_metadata, "写入元数据 (--embed-metadata)");
-            ui.checkbox(
+            square_checkbox(ui, &mut options.embed_metadata, "写入元数据 (--embed-metadata)");
+            square_checkbox(
+                ui,
                 &mut options.embed_chapters,
                 "写入章节信息 (--embed-chapters)",
             );
@@ -573,7 +586,7 @@ fn render_format_panel(ui: &mut egui::Ui, palette: Palette, options: &mut Downlo
                     }
                 });
 
-            ui.checkbox(&mut options.audio_extract, "提取纯音频 (-x)");
+            square_checkbox(ui, &mut options.audio_extract, "提取纯音频 (-x)");
             if options.audio_extract {
                 egui::ComboBox::from_id_salt("audio_fmt_combo")
                     .selected_text(&options.audio_format)
@@ -616,7 +629,7 @@ fn render_sponsorblock_panel(ui: &mut egui::Ui, palette: Palette, options: &mut 
             ui.horizontal_wrapped(|ui| {
                 for (key, label) in SPONSORBLOCK_CATEGORIES {
                     let mut enabled = options.sponsorblock_categories.iter().any(|c| c == key);
-                    if ui.checkbox(&mut enabled, *label).changed() {
+                    if square_checkbox(ui, &mut enabled, *label).changed() {
                         if enabled {
                             if !options.sponsorblock_categories.iter().any(|c| c == key) {
                                 options.sponsorblock_categories.push((*key).to_string());
@@ -641,11 +654,13 @@ fn render_sponsorblock_panel(ui: &mut egui::Ui, palette: Palette, options: &mut 
 
         ui.add_space(4.0);
         ui.horizontal_wrapped(|ui| {
-            ui.checkbox(
+            square_checkbox(
+                ui,
                 &mut options.split_chapters,
                 "按章节拆分为独立文件 (--split-chapters)",
             );
-            ui.checkbox(
+            square_checkbox(
+                ui,
                 &mut options.force_keyframes_at_cuts,
                 "裁剪点强制关键帧 (--force-keyframes-at-cuts)",
             );
@@ -948,18 +963,34 @@ fn render_presets_panel(
 }
 
 fn normalize_legacy_sub_langs(sub_langs: &mut String) {
-    if !sub_langs.contains('*') {
-        return;
-    }
     let known: Vec<&str> = SUBTITLE_LANGUAGE_OPTIONS
         .iter()
         .flat_map(|(codes, _)| codes.split(','))
         .collect();
+    let tokens: Vec<&str> = sub_langs
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if tokens.iter().all(|t| known.contains(t)) {
+        return;
+    }
+
     let mut cleaned: Vec<String> = Vec::new();
-    for raw in sub_langs.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+    for raw in tokens {
         let mapped = match raw {
-            "en.*" => "en",
-            "zh.*" => "zh-Hans",
+            "zh-Hans" | "zh.*" => "zh-Hans(-[A-Za-z0-9_-]{11})?",
+            "zh-Hant" => "zh-Hant(-[A-Za-z0-9_-]{11})?",
+            "zh-TW" => "zh-TW(-[A-Za-z0-9_-]{11})?",
+            "en" | "en.*" => "en(-[A-Za-z0-9_-]{11})?",
+            "ja" => "ja(-[A-Za-z0-9_-]{11})?",
+            "ko" => "ko(-[A-Za-z0-9_-]{11})?",
+            "fr" => "fr(-[A-Za-z0-9_-]{11})?",
+            "de" => "de(-[A-Za-z0-9_-]{11})?",
+            "es" => "es(-[A-Za-z0-9_-]{11})?",
+            "ru" => "ru(-[A-Za-z0-9_-]{11})?",
+            "pt" => "pt(-[A-Za-z0-9_-]{11})?",
+            "ar" => "ar(-[A-Za-z0-9_-]{11})?",
             other if known.contains(&other) => other,
             _ => continue,
         };
@@ -1006,20 +1037,23 @@ mod tests {
     fn formats_subtitle_language_summary_readably() {
         assert_eq!(format_sub_langs_summary(""), "未选择");
         assert_eq!(
-            format_sub_langs_summary("zh-Hans,en,ja"),
+            format_sub_langs_summary(
+                "zh-Hans(-[A-Za-z0-9_-]{11})?,en(-[A-Za-z0-9_-]{11})?,ja(-[A-Za-z0-9_-]{11})?"
+            ),
             "简体中文、英文、日文"
         );
         assert_eq!(
-            format_sub_langs_summary("zh-Hans,zh-Hant,zh-TW,en,ja"),
-            "已选 4 项 (简体中文、繁体中文…)"
-        );
-        assert_eq!(
-            format_sub_langs_summary("zh-Hans,zh-Hant,en,ja"),
+            format_sub_langs_summary(
+                "zh-Hans(-[A-Za-z0-9_-]{11})?,zh-Hant(-[A-Za-z0-9_-]{11})?,zh-TW(-[A-Za-z0-9_-]{11})?,en(-[A-Za-z0-9_-]{11})?,ja(-[A-Za-z0-9_-]{11})?"
+            ),
             "已选 4 项 (简体中文、繁体中文…)"
         );
 
         let mut legacy = "zh-Hans,zh-Hant,en.*,ja".to_string();
         normalize_legacy_sub_langs(&mut legacy);
-        assert_eq!(legacy, "zh-Hans,zh-Hant,en,ja");
+        assert_eq!(
+            legacy,
+            "zh-Hans(-[A-Za-z0-9_-]{11})?,zh-Hant(-[A-Za-z0-9_-]{11})?,en(-[A-Za-z0-9_-]{11})?,ja(-[A-Za-z0-9_-]{11})?"
+        );
     }
 }

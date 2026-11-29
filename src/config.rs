@@ -195,18 +195,24 @@ pub const TEMPLATE_VARIABLES: &[(&str, &str)] = &[
 ];
 
 /// Curated major subtitle languages for the multi-select dropdown (`yt-dlp --sub-langs`).
+/// Optional `(-[A-Za-z0-9_-]{11})?` matches YouTube creator-uploaded tracks with an 11-char
+/// track ID (e.g. `zh-TW-Wjt7clTlax8`, `en-iGJpuh49ngc`) without matching auto-translated
+/// cross-language tracks (e.g. `zh-Hans-zh-TW-Wjt7clTlax8`).
 pub const SUBTITLE_LANGUAGE_OPTIONS: &[(&str, &str)] = &[
-    ("zh-Hans", "简体中文"),
-    ("zh-Hant,zh-TW", "繁体中文"),
-    ("en", "英文"),
-    ("ja", "日文"),
-    ("ko", "韩文"),
-    ("fr", "法文"),
-    ("de", "德文"),
-    ("es", "西班牙文"),
-    ("ru", "俄文"),
-    ("pt", "葡萄牙文"),
-    ("ar", "阿拉伯文"),
+    ("zh-Hans(-[A-Za-z0-9_-]{11})?", "简体中文"),
+    (
+        "zh-Hant(-[A-Za-z0-9_-]{11})?,zh-TW(-[A-Za-z0-9_-]{11})?",
+        "繁体中文",
+    ),
+    ("en(-[A-Za-z0-9_-]{11})?", "英文"),
+    ("ja(-[A-Za-z0-9_-]{11})?", "日文"),
+    ("ko(-[A-Za-z0-9_-]{11})?", "韩文"),
+    ("fr(-[A-Za-z0-9_-]{11})?", "法文"),
+    ("de(-[A-Za-z0-9_-]{11})?", "德文"),
+    ("es(-[A-Za-z0-9_-]{11})?", "西班牙文"),
+    ("ru(-[A-Za-z0-9_-]{11})?", "俄文"),
+    ("pt(-[A-Za-z0-9_-]{11})?", "葡萄牙文"),
+    ("ar(-[A-Za-z0-9_-]{11})?", "阿拉伯文"),
 ];
 
 pub const SPONSORBLOCK_CATEGORIES: &[(&str, &str)] = &[
@@ -287,7 +293,7 @@ impl Default for DownloadOptions {
             audio_quality: "0".to_string(),
             write_subs: false,
             write_auto_subs: false,
-            sub_langs: "zh-Hans,en,ja".to_string(),
+            sub_langs: "zh-Hans(-[A-Za-z0-9_-]{11})?,en(-[A-Za-z0-9_-]{11})?,ja(-[A-Za-z0-9_-]{11})?".to_string(),
             sub_format: "srt".to_string(),
             embed_subs: false,
             embed_thumbnail: true,
