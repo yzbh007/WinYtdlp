@@ -9,6 +9,7 @@ use crate::models::TaskProgress;
 #[derive(Debug, Clone, PartialEq)]
 pub enum ParsedLine {
     Progress(TaskProgress),
+    Stage(String),
     PostProcessing(String),
     Destination(PathBuf),
     AlreadyDownloaded(PathBuf),
@@ -17,6 +18,7 @@ pub enum ParsedLine {
 
 static STD_PROGRESS_RE: OnceLock<Regex> = OnceLock::new();
 static FRAG_RE: OnceLock<Regex> = OnceLock::new();
+static FFMPEG_PROGRESS_RE: OnceLock<Regex> = OnceLock::new();
 
 fn std_progress_re() -> &'static Regex {
     STD_PROGRESS_RE.get_or_init(|| {
@@ -29,6 +31,15 @@ fn std_progress_re() -> &'static Regex {
 
 fn frag_re() -> &'static Regex {
     FRAG_RE.get_or_init(|| Regex::new(r"\(frag\s+(\d+)/(\d+)\)").expect("valid frag regex"))
+}
+
+fn ffmpeg_progress_re() -> &'static Regex {
+    FFMPEG_PROGRESS_RE.get_or_init(|| {
+        Regex::new(
+            r"(?:^|\s)size=\s*(\d+(?:\.\d+)?)\s*([KMGT]?i?B)\s+time=\S+\s+bitrate=\s*(?:(\d+(?:\.\d+)?)\s*([kMG]?bits/s)|N/A)",
+        )
+        .expect("valid ffmpeg progress regex")
+    })
 }
 
 /// Parse one output line from `yt-dlp` into structured progress, stage, or destination info.
@@ -130,6 +141,66 @@ pub fn parse_ytdlp_line(raw_line: &str) -> ParsedLine {
     }
     if line.starts_with("[SplitChapters]") {
         return ParsedLine::PostProcessing("正在按章节拆分视频".to_string());
+    }
+
+    if let Some(rest) = line.strip_prefix("[download] Sleeping ") {
+        let secs = rest
+            .split_whitespace()
+            .next()
+            .and_then(|s| s.parse::<f64>().ok())
+            .map(|v| {
+                if (v.fract()).abs() < 0.05 {
+                    format!("{:.0}", v)
+                } else {
+                    format!("{:.1}", v)
+                }
+            })
+            .unwrap_or_else(|| "数".to_string());
+        return ParsedLine::Stage(format!("站点要求等待 {secs} 秒..."));
+    }
+    if line.starts_with("[info] Downloading video thumbnail") {
+        return ParsedLine::Stage("正在下载视频封面...".to_string());
+    }
+    if line.contains("Extracting URL:")
+        || line.contains("Downloading webpage")
+        || line.contains("Solving JS challenges")
+        || line.contains("Downloading m3u8 information")
+    {
+        return ParsedLine::Stage("正在解析视频流信息...".to_string());
+    }
+
+    let tail = line
+        .rsplit('\r')
+        .map(str::trim)
+        .find(|s| !s.is_empty())
+        .unwrap_or(line);
+    if let Some(caps) = ffmpeg_progress_re().captures(tail)
+        && let Some(downloaded_bytes) = caps
+            .get(1)
+            .zip(caps.get(2))
+            .and_then(|(n, u)| parse_size_unit(n.as_str(), u.as_str()))
+    {
+        let speed_bytes_per_sec = caps.get(3).zip(caps.get(4)).and_then(|(n, u)| {
+            let val = n.as_str().parse::<f64>().ok()?;
+            let mult = match u.as_str() {
+                "bits/s" => 1.0 / 8.0,
+                "kbits/s" => 1_000.0 / 8.0,
+                "Mbits/s" => 1_000_000.0 / 8.0,
+                "Gbits/s" => 1_000_000_000.0 / 8.0,
+                _ => return None,
+            };
+            Some(val * mult)
+        });
+        return ParsedLine::Progress(TaskProgress {
+            percent: 0.0,
+            downloaded_bytes,
+            total_bytes: None,
+            speed_bytes_per_sec,
+            eta_seconds: None,
+            fragment_index: None,
+            fragment_count: None,
+            stage_label: "正在通过 ffmpeg 下载媒体流".to_string(),
+        });
     }
 
     ParsedLine::Log(line.to_string())
@@ -289,5 +360,36 @@ mod tests {
             }
             other => panic!("unexpected parsed variant: {other:?}"),
         }
+    }
+
+    #[test]
+    fn parses_ffmpeg_live_progress() {
+        let line = "frame= 1240 fps= 30 q=-1.0 size=   56320KiB time=00:05:12.30 bitrate=1476.8kbits/s speed=1.00x";
+        match parse_ytdlp_line(line) {
+            ParsedLine::Progress(p) => {
+                assert_eq!(p.percent, 0.0);
+                assert_eq!(p.downloaded_bytes, 56_320 * 1024);
+                assert_eq!(p.total_bytes, None);
+                assert!(p.speed_bytes_per_sec.is_some());
+                assert!(p.stage_label.contains("ffmpeg"));
+            }
+            other => panic!("unexpected parsed variant: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_prepare_stages_and_site_sleep() {
+        assert_eq!(
+            parse_ytdlp_line("[download] Sleeping 6.00 seconds as required by the site..."),
+            ParsedLine::Stage("站点要求等待 6 秒...".to_string())
+        );
+        assert_eq!(
+            parse_ytdlp_line("[info] Downloading video thumbnail 41 ..."),
+            ParsedLine::Stage("正在下载视频封面...".to_string())
+        );
+        assert_eq!(
+            parse_ytdlp_line("[youtube] [jsc:node] Solving JS challenges using node"),
+            ParsedLine::Stage("正在解析视频流信息...".to_string())
+        );
     }
 }

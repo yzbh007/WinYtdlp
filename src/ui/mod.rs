@@ -302,7 +302,7 @@ impl WinYtdlpApp {
                 } => {
                     self.probe_state.direct_enqueuing = false;
                     let display_title = title.clone();
-                    self.enqueue_task(url, title, extractor, thumbnail, *options);
+                    self.enqueue_task(url, title, extractor, thumbnail, false, *options);
                     self.tab = AppTab::Queue;
                     self.show_toast_kind(
                         ToastKind::Success,
@@ -441,6 +441,7 @@ impl WinYtdlpApp {
                             let retry_url = task.url.clone();
                             let retry_opts = task.options.clone();
                             let retry_engine = task.engine_kind;
+                            let retry_is_live = task.is_live;
                             self.persist_queue_now();
                             self.engine.enqueue_download(
                                 task_id,
@@ -449,6 +450,7 @@ impl WinYtdlpApp {
                                 retry_engine,
                                 self.binaries.ytdlp_path.clone(),
                                 self.binaries.ffmpeg_path.clone(),
+                                retry_is_live,
                             );
                             return;
                         }
@@ -587,6 +589,7 @@ impl WinYtdlpApp {
         title: String,
         extractor: Option<String>,
         thumbnail: Option<String>,
+        is_live: bool,
         options: DownloadOptions,
     ) {
         let engine_kind = if self.binaries.ytdlp_path.is_some() {
@@ -620,7 +623,8 @@ impl WinYtdlpApp {
             options.clone(),
             cmd_preview,
             engine_kind,
-        );
+        )
+        .with_live(is_live);
         let task_id = task.id;
         self.tasks.insert(0, task);
         self.persist_queue_now();
@@ -632,6 +636,7 @@ impl WinYtdlpApp {
             engine_kind,
             self.binaries.ytdlp_path.clone(),
             self.binaries.ffmpeg_path.clone(),
+            is_live,
         );
     }
 
@@ -663,6 +668,7 @@ impl WinYtdlpApp {
                 format!("#{:02} {}", entry.index, entry.title),
                 info.extractor_key.clone().or(info.extractor.clone()),
                 entry.thumbnail.clone().or_else(|| info.thumbnail.clone()),
+                false,
                 entry_opts,
             );
         }
@@ -1010,6 +1016,7 @@ impl WinYtdlpApp {
                     title,
                     extractor,
                     thumbnail,
+                    is_live,
                     options,
                 } => {
                     if title == url {
@@ -1037,7 +1044,7 @@ impl WinYtdlpApp {
                         {
                             task_opts.cookie_browser = CookieBrowser::Firefox;
                         }
-                        self.enqueue_task(url, title, extractor, thumbnail, task_opts);
+                        self.enqueue_task(url, title, extractor, thumbnail, is_live, task_opts);
                         self.tab = AppTab::Queue;
                         self.show_toast_kind(ToastKind::Success, "已加入下载队列");
                     }
@@ -1066,6 +1073,18 @@ impl WinYtdlpApp {
         for act in actions {
             match act {
                 QueueAction::Pause(id) => {
+                    if self
+                        .tasks
+                        .iter()
+                        .find(|t| t.id == id)
+                        .is_some_and(|t| t.is_live)
+                    {
+                        self.show_toast_kind(
+                            ToastKind::Warn,
+                            "直播流不支持暂停续录，暂停会导致已录片段作废",
+                        );
+                        continue;
+                    }
                     self.engine.pause_task(id);
                     if let Some(t) = self.tasks.iter_mut().find(|t| t.id == id) {
                         t.progress.stage_label = "正在暂停并清理进程...".to_string();
@@ -1086,9 +1105,9 @@ impl WinYtdlpApp {
                     let requeue = self.tasks.iter_mut().find(|t| t.id == id).map(|t| {
                         t.status = TaskStatus::Queued;
                         t.progress.stage_label = "重新排队中".to_string();
-                        (t.url.clone(), t.options.clone(), t.engine_kind)
+                        (t.url.clone(), t.options.clone(), t.engine_kind, t.is_live)
                     });
-                    if let Some((url, opts, kind)) = requeue {
+                    if let Some((url, opts, kind, is_live)) = requeue {
                         self.persist_queue_now();
                         self.engine.enqueue_download(
                             id,
@@ -1097,6 +1116,7 @@ impl WinYtdlpApp {
                             kind,
                             self.binaries.ytdlp_path.clone(),
                             self.binaries.ffmpeg_path.clone(),
+                            is_live,
                         );
                     }
                 }
@@ -1130,7 +1150,10 @@ impl WinYtdlpApp {
                     let ids: Vec<_> = self
                         .tasks
                         .iter()
-                        .filter(|t| t.status.is_active() || matches!(t.status, TaskStatus::Queued))
+                        .filter(|t| {
+                            !t.is_live
+                                && (t.status.is_active() || matches!(t.status, TaskStatus::Queued))
+                        })
                         .map(|t| t.id)
                         .collect();
                     for id in ids {
@@ -1154,12 +1177,12 @@ impl WinYtdlpApp {
                         .map(|t| {
                             t.status = TaskStatus::Queued;
                             t.progress.stage_label = "重新排队中".to_string();
-                            (t.id, t.url.clone(), t.options.clone(), t.engine_kind)
+                            (t.id, t.url.clone(), t.options.clone(), t.engine_kind, t.is_live)
                         })
                         .collect();
                     if !to_resume.is_empty() {
                         self.persist_queue_now();
-                        for (id, url, opts, kind) in to_resume {
+                        for (id, url, opts, kind, is_live) in to_resume {
                             self.engine.enqueue_download(
                                 id,
                                 url,
@@ -1167,6 +1190,7 @@ impl WinYtdlpApp {
                                 kind,
                                 self.binaries.ytdlp_path.clone(),
                                 self.binaries.ffmpeg_path.clone(),
+                                is_live,
                             );
                         }
                     }
@@ -1186,12 +1210,12 @@ impl WinYtdlpApp {
                         .map(|t| {
                             t.status = TaskStatus::Queued;
                             t.progress.stage_label = "重新排队中".to_string();
-                            (t.id, t.url.clone(), t.options.clone(), t.engine_kind)
+                            (t.id, t.url.clone(), t.options.clone(), t.engine_kind, t.is_live)
                         })
                         .collect();
                     if !to_retry.is_empty() {
                         self.persist_queue_now();
-                        for (id, url, opts, kind) in to_retry {
+                        for (id, url, opts, kind, is_live) in to_retry {
                             self.engine.enqueue_download(
                                 id,
                                 url,
@@ -1199,6 +1223,7 @@ impl WinYtdlpApp {
                                 kind,
                                 self.binaries.ytdlp_path.clone(),
                                 self.binaries.ffmpeg_path.clone(),
+                                is_live,
                             );
                         }
                     }
@@ -1347,7 +1372,7 @@ impl WinYtdlpApp {
                         self.show_toast_kind(ToastKind::Success, msg);
                     }
                     Err(e) => {
-                        self.show_toast_kind(ToastKind::Error, format!("保存配置失败: {e}"));
+                        self.show_toast_kind(ToastKind::Error, format!("保存配置失败: {e:#}"));
                     }
                 },
                 SettingsAction::SaveAsPreset { name, options } => {
@@ -1459,6 +1484,7 @@ impl WinYtdlpApp {
                         rec.title,
                         None,
                         None,
+                        false,
                         self.config.default_options.clone(),
                     );
                     self.tab = AppTab::Queue;

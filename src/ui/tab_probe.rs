@@ -46,6 +46,7 @@ pub enum ProbeAction {
         title: String,
         extractor: Option<String>,
         thumbnail: Option<String>,
+        is_live: bool,
         options: Box<DownloadOptions>,
     },
     EnqueuePlaylistSelected {
@@ -238,6 +239,7 @@ pub fn render_probe_tab(
                             url,
                             extractor: None,
                             thumbnail: None,
+                            is_live: false,
                             options: Box::new(options.clone()),
                         });
                     }
@@ -340,6 +342,7 @@ pub fn render_probe_tab(
                                 url,
                                 extractor: None,
                                 thumbnail: None,
+                                is_live: false,
                                 options: Box::new(options.clone()),
                             });
                         }
@@ -789,11 +792,16 @@ fn render_probed_info(
                         if primary_button(ui, palette, &format!("立即下载 · {plan_summary}"))
                             .clicked()
                         {
+                            crate::engine::downloader::preflight_auto_rename_options(
+                                info,
+                                &mut effective_opts,
+                            );
                             actions.push(ProbeAction::EnqueueSingle {
                                 url: info.webpage_url.clone(),
                                 title: info.title.clone(),
                                 extractor: info.extractor_key.clone().or(info.extractor.clone()),
                                 thumbnail: info.thumbnail.clone(),
+                                is_live: info.is_live,
                                 options: Box::new(effective_opts),
                             });
                         }

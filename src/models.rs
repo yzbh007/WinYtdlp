@@ -660,6 +660,7 @@ pub struct DownloadTask {
     pub created_at: DateTime<Utc>,
     pub completed_at: Option<DateTime<Utc>>,
     pub engine_kind: EngineKind,
+    pub is_live: bool,
     pub show_logs: bool,
 }
 
@@ -688,8 +689,14 @@ impl DownloadTask {
             created_at: Utc::now(),
             completed_at: None,
             engine_kind,
+            is_live: false,
             show_logs: false,
         }
+    }
+
+    pub fn with_live(mut self, is_live: bool) -> Self {
+        self.is_live = is_live;
+        self
     }
 
     pub fn push_log(&mut self, line: impl Into<String>) {

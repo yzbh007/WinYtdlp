@@ -366,6 +366,7 @@ pub fn run_cli_mode(cli: CliArgs) -> anyhow::Result<()> {
                 engine_kind,
                 ytdlp_path: binaries.ytdlp_path.clone(),
                 ffmpeg_path: binaries.ffmpeg_path.clone(),
+                is_live: false,
                 cancel_token,
                 pause_flag,
             };

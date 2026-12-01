@@ -105,7 +105,8 @@ impl HistoryStore {
                 progress_json TEXT NOT NULL,
                 output_path TEXT,
                 created_at TEXT NOT NULL,
-                completed_at TEXT
+                completed_at TEXT,
+                is_live INTEGER NOT NULL DEFAULT 0
             );
             CREATE INDEX IF NOT EXISTS idx_queue_sort_order
                 ON queue_tasks(sort_order ASC);
@@ -113,6 +114,19 @@ impl HistoryStore {
         )
         .execute(&self.pool)
         .await?;
+
+        let queue_cols = sqlx::query("PRAGMA table_info(queue_tasks)")
+            .fetch_all(&self.pool)
+            .await?;
+        let has_is_live_col = queue_cols.iter().any(|row| {
+            row.try_get::<String, _>("name")
+                .is_ok_and(|name| name == "is_live")
+        });
+        if !has_is_live_col {
+            sqlx::query("ALTER TABLE queue_tasks ADD COLUMN is_live INTEGER NOT NULL DEFAULT 0")
+                .execute(&self.pool)
+                .await?;
+        }
 
         Ok(())
     }
@@ -226,9 +240,9 @@ impl HistoryStore {
                     id, sort_order, url, title, extractor, thumbnail,
                     options_json, command_preview, engine_kind,
                     status_json, progress_json, output_path,
-                    created_at, completed_at
+                    created_at, completed_at, is_live
                 )
-                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
                 "#,
             )
             .bind(task.id.to_string())
@@ -245,6 +259,7 @@ impl HistoryStore {
             .bind(output_path)
             .bind(created_at)
             .bind(completed_at)
+            .bind(if task.is_live { 1_i64 } else { 0_i64 })
             .execute(&mut *tx)
             .await?;
         }
@@ -260,7 +275,7 @@ impl HistoryStore {
             SELECT id, url, title, extractor, thumbnail,
                    options_json, command_preview, engine_kind,
                    status_json, progress_json, output_path,
-                   created_at, completed_at
+                   created_at, completed_at, is_live
             FROM queue_tasks
             ORDER BY sort_order ASC, created_at DESC
             "#,
@@ -327,6 +342,7 @@ impl HistoryStore {
                 created_at,
                 completed_at,
                 engine_kind,
+                is_live: row.try_get::<i64, _>("is_live").unwrap_or(0) != 0,
                 show_logs: false,
             });
         }

@@ -195,7 +195,7 @@ pub fn render_queue_tab(
         ui.horizontal_wrapped(|ui| {
             let can_pause_all = tasks
                 .iter()
-                .any(|t| t.status.is_active() || matches!(t.status, TaskStatus::Queued));
+                .any(|t| !t.is_live && (t.status.is_active() || matches!(t.status, TaskStatus::Queued)));
             let can_resume_paused = tasks.iter().any(|t| matches!(t.status, TaskStatus::Paused));
             let can_retry_failed = tasks
                 .iter()
@@ -379,7 +379,11 @@ pub fn render_queue_tab(
             } else {
                 &task.progress.stage_label
             };
-            let overlay = format!("{pct_display:.1}%  •  {stage_txt}");
+            let overlay = if task.is_live && matches!(task.status, TaskStatus::Downloading) {
+                format!("LIVE  •  {stage_txt}")
+            } else {
+                format!("{pct_display:.1}%  •  {stage_txt}")
+            };
             custom_progress_bar(ui, palette, pct_display, bar_color, &overlay);
 
             ui.add_space(6.0);
@@ -468,7 +472,13 @@ pub fn render_queue_tab(
                         if danger_button(ui, palette, "取消").clicked() {
                             actions.push(QueueAction::Cancel(task.id));
                         }
-                        if secondary_button(ui, palette, "暂停").clicked() {
+                        let pause_resp =
+                            secondary_button_enabled(ui, palette, "暂停", !task.is_live);
+                        if task.is_live {
+                            pause_resp.on_disabled_hover_text(
+                                "直播流不支持暂停续录，暂停会导致已录片段作废",
+                            );
+                        } else if pause_resp.clicked() {
                             actions.push(QueueAction::Pause(task.id));
                         }
                     }

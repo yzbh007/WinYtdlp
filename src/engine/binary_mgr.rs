@@ -9,7 +9,7 @@ use crate::config::AppConfig;
 use crate::models::BinaryStatus;
 
 const YTDLP_RELEASE_URL: &str =
-    "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe";
+    "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_win.zip";
 const FFMPEG_RELEASE_URL: &str =
     "https://github.com/yt-dlp/FFmpeg-Builds/releases/latest/download/ffmpeg-master-latest-win64-gpl.zip";
 
@@ -150,7 +150,9 @@ async fn read_version_output(bin: &Path, args: &[&str]) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-/// Download or update the official Windows `yt-dlp.exe` release into `%LOCALAPPDATA%\WinYtdlp\bin`.
+/// Download and extract the official Windows `--onedir` `yt-dlp_win.zip` release into
+/// `%LOCALAPPDATA%\WinYtdlp\bin` (`yt-dlp.exe` + `_internal/`), avoiding `--onefile`
+/// PyInstaller `_MEI*` temp extraction failures.
 pub async fn install_or_update_ytdlp<F>(mut on_progress: F) -> anyhow::Result<(PathBuf, String)>
 where
     F: FnMut(u64, Option<u64>) + Send,
@@ -159,7 +161,7 @@ where
     tokio::fs::create_dir_all(&bin_dir).await?;
 
     let target_path = managed_ytdlp_path();
-    let part_path = bin_dir.join("yt-dlp.exe.part");
+    let zip_part = bin_dir.join("yt-dlp_win.zip.part");
 
     let client = reqwest::Client::builder()
         .user_agent("WinYtdlp/0.1 (Windows; Rust)")
@@ -169,7 +171,7 @@ where
     let total = resp.content_length();
     let mut downloaded: u64 = 0;
 
-    let mut file = tokio::fs::File::create(&part_path).await?;
+    let mut file = tokio::fs::File::create(&zip_part).await?;
     let mut stream = resp.bytes_stream();
 
     while let Some(chunk) = stream.next().await {
@@ -182,16 +184,73 @@ where
     file.flush().await?;
     drop(file);
 
-    if target_path.exists() {
-        let _ = tokio::fs::remove_file(&target_path).await;
-    }
-    tokio::fs::rename(&part_path, &target_path).await?;
+    let zip_clone = zip_part.clone();
+    let bin_clone = bin_dir.clone();
+    tokio::task::spawn_blocking(move || extract_ytdlp_from_zip(&zip_clone, &bin_clone))
+        .await??;
+
+    let _ = tokio::fs::remove_file(&zip_part).await;
 
     let version = read_version_output(&target_path, &["--version"])
         .await
         .unwrap_or_else(|| "已安装".to_string());
 
     Ok((target_path, version))
+}
+
+fn extract_ytdlp_from_zip(zip_path: &Path, bin_dir: &Path) -> anyhow::Result<()> {
+    let staging = bin_dir.join(".ytdlp_staging");
+    if staging.exists() {
+        let _ = std::fs::remove_dir_all(&staging);
+    }
+    std::fs::create_dir_all(&staging)?;
+
+    let extract_res = (|| -> anyhow::Result<()> {
+        let reader = std::fs::File::open(zip_path)?;
+        let mut archive = zip::ZipArchive::new(reader)?;
+
+        for i in 0..archive.len() {
+            let mut entry = archive.by_index(i)?;
+            let Some(rel_path) = entry.enclosed_name().map(|p| p.to_path_buf()) else {
+                continue;
+            };
+            let out_path = staging.join(&rel_path);
+            if entry.is_dir() {
+                std::fs::create_dir_all(&out_path)?;
+                continue;
+            }
+            if let Some(parent) = out_path.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            let mut out_file = std::fs::File::create(&out_path)?;
+            std::io::copy(&mut entry, &mut out_file)?;
+            out_file.flush()?;
+        }
+
+        let staged_exe = staging.join("yt-dlp.exe");
+        if !staged_exe.is_file() {
+            anyhow::bail!("yt-dlp_win.zip 中未包含 yt-dlp.exe");
+        }
+
+        let live_internal = bin_dir.join("_internal");
+        if live_internal.exists() {
+            std::fs::remove_dir_all(&live_internal)?;
+        }
+        let staged_internal = staging.join("_internal");
+        if staged_internal.is_dir() {
+            std::fs::rename(&staged_internal, &live_internal)?;
+        }
+
+        let live_exe = bin_dir.join("yt-dlp.exe");
+        if live_exe.exists() {
+            std::fs::remove_file(&live_exe)?;
+        }
+        std::fs::rename(&staged_exe, &live_exe)?;
+        Ok(())
+    })();
+
+    let _ = std::fs::remove_dir_all(&staging);
+    extract_res
 }
 
 /// Download and extract official `ffmpeg.exe` + `ffprobe.exe` from yt-dlp/FFmpeg-Builds
@@ -292,4 +351,47 @@ fn extract_ffmpeg_from_zip(zip_path: &Path, bin_dir: &Path) -> anyhow::Result<()
         anyhow::bail!("压缩包中未包含 ffmpeg.exe");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zip::write::SimpleFileOptions;
+
+    #[test]
+    fn extract_ytdlp_from_zip_replaces_old_internal_and_cleans_staging() {
+        let root = std::env::temp_dir().join(format!(
+            "winytdlp_zip_test_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let bin_dir = root.join("bin");
+        let old_internal = bin_dir.join("_internal");
+        std::fs::create_dir_all(&old_internal).unwrap();
+        std::fs::write(old_internal.join("stale.dll"), b"old").unwrap();
+        std::fs::write(bin_dir.join("yt-dlp.exe"), b"old-exe").unwrap();
+
+        let zip_path = root.join("yt-dlp_win.zip");
+        {
+            let file = std::fs::File::create(&zip_path).unwrap();
+            let mut zw = zip::ZipWriter::new(file);
+            let opts = SimpleFileOptions::default();
+            zw.start_file("yt-dlp.exe", opts).unwrap();
+            zw.write_all(b"new-exe").unwrap();
+            zw.start_file("_internal/python314.dll", opts).unwrap();
+            zw.write_all(b"py314").unwrap();
+            zw.finish().unwrap();
+        }
+
+        extract_ytdlp_from_zip(&zip_path, &bin_dir).unwrap();
+
+        assert_eq!(std::fs::read(bin_dir.join("yt-dlp.exe")).unwrap(), b"new-exe");
+        assert_eq!(
+            std::fs::read(bin_dir.join("_internal/python314.dll")).unwrap(),
+            b"py314"
+        );
+        assert!(!bin_dir.join("_internal/stale.dll").exists());
+        assert!(!bin_dir.join(".ytdlp_staging").exists());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

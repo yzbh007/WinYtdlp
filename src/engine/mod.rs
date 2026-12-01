@@ -545,6 +545,7 @@ impl EngineHandle {
         engine_kind: EngineKind,
         ytdlp_path: Option<PathBuf>,
         ffmpeg_path: Option<PathBuf>,
+        is_live: bool,
     ) {
         let run_id = self.run_seq.fetch_add(1, Ordering::SeqCst);
         let cancel_token = CancellationToken::new();
@@ -633,6 +634,7 @@ impl EngineHandle {
                     engine_kind,
                     ytdlp_path,
                     ffmpeg_path,
+                    is_live,
                     cancel_token,
                     pause_flag,
                 },

@@ -434,11 +434,17 @@ impl AppConfig {
     }
 
     pub fn save(&self) -> anyhow::Result<()> {
+        use anyhow::Context;
         let dir = Self::app_data_dir();
-        std::fs::create_dir_all(&dir)?;
+        std::fs::create_dir_all(&dir)
+            .with_context(|| format!("创建配置目录失败: {}", dir.display()))?;
         let path = Self::config_file_path();
+        let tmp_path = dir.join("config.json.tmp");
         let json = serde_json::to_string_pretty(self)?;
-        std::fs::write(path, json)?;
+        std::fs::write(&tmp_path, json)
+            .with_context(|| format!("写入临时配置失败: {}", tmp_path.display()))?;
+        std::fs::rename(&tmp_path, &path)
+            .with_context(|| format!("替换配置文件失败: {}", path.display()))?;
         Ok(())
     }
 }
