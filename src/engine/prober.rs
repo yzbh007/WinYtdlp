@@ -22,6 +22,7 @@ pub async fn probe_media(
     if trimmed.is_empty() {
         anyhow::bail!("请输入有效的视频或媒体链接");
     }
+    check_known_non_media_url(trimmed)?;
 
     if let Some(exe) = ytdlp_path {
         let args = build_probe_args(trimmed, options);
@@ -37,6 +38,19 @@ pub async fn probe_media(
                 .map_err(|e| anyhow::anyhow!("解析 yt-dlp JSON 失败: {e}"))?;
             let normalized = normalize_url_for_ytdlp(trimmed);
             let mut info = VideoInfo::from_ytdlp_json(&value, &normalized)?;
+            if info.is_playlist && info.entries.is_empty() && info.formats.is_empty() {
+                anyhow::bail!("该链接不包含可下载的视频或音频条目（播放列表为空或为非媒体页面）");
+            }
+            if info.is_playlist
+                && info
+                    .extractor_key
+                    .as_deref()
+                    .is_some_and(|k| k.eq_ignore_ascii_case("BiliBili"))
+                && (info.thumbnail.is_none()
+                    || info.entries.iter().any(|e| e.title == "未命名条目"))
+            {
+                enrich_bilibili_multipart(&mut info, &normalized, exe, options).await;
+            }
             if (looks_like_direct_media_url(trimmed)
                 || info.extractor_key.as_deref() == Some("Generic"))
                 && info.duration.is_none()
@@ -64,17 +78,8 @@ pub async fn probe_media(
             return Ok(direct);
         }
 
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        let reason = if stderr.is_empty() {
-            format!("进程退出码 {:?}", output.status.code())
-        } else {
-            stderr
-                .lines()
-                .rev()
-                .find(|l| !l.trim().is_empty())
-                .unwrap_or(&stderr)
-                .to_string()
-        };
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let reason = format_ytdlp_stderr_error(&stderr, output.status.code());
         anyhow::bail!("{reason}");
     }
 
@@ -93,6 +98,36 @@ pub async fn probe_media(
     )
 }
 
+fn format_ytdlp_stderr_error(stderr: &str, exit_code: Option<i32>) -> String {
+    let trimmed = stderr.trim();
+    if trimmed.is_empty() {
+        return format!("无法解析该链接 (退出码 {exit_code:?})");
+    }
+
+    let primary_err = trimmed
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|l| l.starts_with("ERROR:"))
+        .or_else(|| trimmed.lines().rev().map(str::trim).find(|l| !l.is_empty()))
+        .unwrap_or(trimmed);
+
+    let lower = trimmed.to_ascii_lowercase();
+    let is_geo_restricted = lower.contains("use a vpn or a proxy")
+        || lower.contains("georestricted")
+        || lower.contains("not available in your")
+        || trimmed.contains("地区无法观看")
+        || trimmed.contains("根据版权方要求");
+
+    if is_geo_restricted {
+        format!(
+            "受版权/地区限制，当前网络所在地区无法观看（可在「进阶配置」中设置对应地区的代理）\n{primary_err}"
+        )
+    } else {
+        primary_err.to_string()
+    }
+}
+
 pub fn is_valid_http_url(raw: &str) -> bool {
     let trimmed = raw.trim();
     if let Ok(parsed) = reqwest::Url::parse(trimmed) {
@@ -100,6 +135,26 @@ pub fn is_valid_http_url(raw: &str) -> bool {
     } else {
         false
     }
+}
+
+fn check_known_non_media_url(raw: &str) -> anyhow::Result<()> {
+    let Ok(parsed) = reqwest::Url::parse(raw.trim()) else {
+        return Ok(());
+    };
+    let host = parsed.host_str().unwrap_or("").to_ascii_lowercase();
+    let path = parsed.path().to_ascii_lowercase();
+    let is_youtube = host == "youtube.com" || host.ends_with(".youtube.com");
+    if is_youtube
+        && (path == "/playables"
+            || path.starts_with("/playables/")
+            || path == "/premium"
+            || path.starts_with("/premium/")
+            || path == "/about"
+            || path.starts_with("/about/"))
+    {
+        anyhow::bail!("该链接不是音视频页面（例如 YouTube Playables 小游戏或介绍页），无法下载");
+    }
+    Ok(())
 }
 
 /// Lightweight pre-check before enqueueing an unprobed URL: verifies it is a valid media link
@@ -113,6 +168,7 @@ pub async fn validate_media_url(
     if !is_valid_http_url(trimmed) {
         anyhow::bail!("请输入有效的 http:// 或 https:// 链接");
     }
+    check_known_non_media_url(trimmed)?;
 
     if let Some(exe) = ytdlp_path {
         let normalized = normalize_url_for_ytdlp(trimmed);
@@ -168,7 +224,7 @@ pub async fn validate_media_url(
                 .then(|| raw_thumb.to_string());
                 return Ok((title, extractor, thumbnail, EngineKind::YtDlp));
             }
-            return Ok((trimmed.to_string(), None, None, EngineKind::YtDlp));
+            anyhow::bail!("该链接不包含可下载的视频或音频资源");
         }
 
         if looks_like_direct_media_url(trimmed)
@@ -182,17 +238,8 @@ pub async fn validate_media_url(
             ));
         }
 
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        let reason = if stderr.is_empty() {
-            format!("无法解析该链接 (退出码 {:?})", output.status.code())
-        } else {
-            stderr
-                .lines()
-                .rev()
-                .find(|l| !l.trim().is_empty())
-                .unwrap_or(&stderr)
-                .to_string()
-        };
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let reason = format_ytdlp_stderr_error(&stderr, output.status.code());
         anyhow::bail!("{reason}");
     }
 
@@ -582,5 +629,196 @@ async fn enrich_with_ffprobe(
         if fmt.filesize.is_none() && fmt.filesize_approx.is_none() {
             fmt.filesize = size_bytes;
         }
+    }
+}
+
+fn extract_bvid(raw: &str) -> Option<String> {
+    let bytes = raw.as_bytes();
+    for i in 0..bytes.len() {
+        if raw[i..].starts_with("BV1") {
+            let end = raw[i..]
+                .find(|c: char| !c.is_ascii_alphanumeric())
+                .map(|off| i + off)
+                .unwrap_or(raw.len());
+            if end - i >= 12 {
+                return Some(raw[i..i + 12].to_string());
+            }
+        }
+    }
+    None
+}
+
+async fn fetch_bilibili_pagelist(
+    bvid: &str,
+    options: &DownloadOptions,
+) -> Option<Vec<(usize, String, Option<f64>)>> {
+    let mut builder = reqwest::Client::builder()
+        .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
+        .timeout(std::time::Duration::from_secs(8));
+    if !options.proxy.trim().is_empty()
+        && let Ok(proxy) = reqwest::Proxy::all(options.proxy.trim())
+    {
+        builder = builder.proxy(proxy);
+    }
+    let client = builder.build().ok()?;
+    let api_url = format!("https://api.bilibili.com/x/player/pagelist?bvid={bvid}");
+    let resp = client
+        .get(&api_url)
+        .header(reqwest::header::REFERER, "https://www.bilibili.com/")
+        .send()
+        .await
+        .ok()?
+        .error_for_status()
+        .ok()?;
+    let json: serde_json::Value = resp.json().await.ok()?;
+    let arr = json.get("data")?.as_array()?;
+    let mut pages = Vec::with_capacity(arr.len());
+    for (idx, item) in arr.iter().enumerate() {
+        let page = item
+            .get("page")
+            .and_then(|v| v.as_u64())
+            .map(|n| n as usize)
+            .unwrap_or(idx + 1);
+        let part = item
+            .get("part")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .unwrap_or("")
+            .to_string();
+        let duration = item.get("duration").and_then(|v| v.as_f64());
+        if !part.is_empty() {
+            pages.push((page, part, duration));
+        }
+    }
+    Some(pages)
+}
+
+async fn fetch_bilibili_first_part(
+    url: &str,
+    ytdlp_exe: &Path,
+    options: &DownloadOptions,
+) -> Option<VideoInfo> {
+    let mut first_opts = options.clone();
+    first_opts.playlist_mode = crate::config::PlaylistMode::FullPlaylist;
+    first_opts.playlist_items = "1".to_string();
+    let mut args = build_probe_args(url, &first_opts);
+    args.retain(|a| a != "--flat-playlist");
+
+    let mut cmd = Command::new(ytdlp_exe);
+    configure_subprocess(&mut cmd);
+    cmd.args(&args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let output = cmd.output().await.ok()?;
+    if !output.status.success() || output.stdout.is_empty() {
+        return None;
+    }
+    let value: serde_json::Value = serde_json::from_slice(&output.stdout).ok()?;
+    VideoInfo::from_ytdlp_json(&value, url).ok()
+}
+
+async fn enrich_bilibili_multipart(
+    info: &mut VideoInfo,
+    url: &str,
+    ytdlp_exe: &Path,
+    options: &DownloadOptions,
+) {
+    let bvid = extract_bvid(url).or_else(|| extract_bvid(&info.id));
+    let pagelist_fut = async {
+        match bvid.as_deref() {
+            Some(bv) => fetch_bilibili_pagelist(bv, options).await,
+            None => None,
+        }
+    };
+    let first_part_fut = fetch_bilibili_first_part(url, ytdlp_exe, options);
+
+    let (pages_opt, first_opt) = tokio::join!(pagelist_fut, first_part_fut);
+
+    if let Some(pages) = pages_opt {
+        for (page, part, duration) in pages {
+            if let Some(entry) = info.entries.iter_mut().find(|e| e.index == page) {
+                entry.title = part;
+                if entry.duration.is_none() {
+                    entry.duration = duration;
+                }
+            }
+        }
+    }
+
+    if let Some(first) = first_opt {
+        let thumb = first
+            .thumbnail
+            .or_else(|| first.entries.first().and_then(|e| e.thumbnail.clone()))
+            .map(|t| {
+                if let Some(rest) = t.strip_prefix("http://") {
+                    format!("https://{rest}")
+                } else {
+                    t
+                }
+            });
+        if info.thumbnail.is_none() {
+            info.thumbnail = thumb.clone();
+        }
+        if info.uploader.is_none() {
+            info.uploader = first.uploader;
+        }
+        if info.formats.is_empty() {
+            info.formats = first.formats;
+        }
+        if let Some(first_entry) = first.entries.first()
+            && let Some(target_entry) = info.entries.first_mut()
+        {
+            if target_entry.title == "未命名条目" && !first_entry.title.is_empty() {
+                target_entry.title = first_entry.title.clone();
+            }
+            if target_entry.thumbnail.is_none() {
+                target_entry.thumbnail = thumb;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_youtube_non_media_paths_and_allows_videos() {
+        assert!(
+            check_known_non_media_url(
+                "https://www.youtube.com/playables/UgkxuGW863fNuFOCutERJCiMa9n3ttKaiTCt"
+            )
+            .is_err()
+        );
+        assert!(check_known_non_media_url("https://m.youtube.com/premium").is_err());
+        assert!(
+            check_known_non_media_url("https://www.youtube.com/watch?v=SndrafEEL8Q").is_ok()
+        );
+        assert!(check_known_non_media_url("https://youtu.be/SndrafEEL8Q").is_ok());
+    }
+
+    #[test]
+    fn extracts_bvid_from_bilibili_urls() {
+        assert_eq!(
+            extract_bvid("https://m.bilibili.com/video/BV1bK411W797?p=2"),
+            Some("BV1bK411W797".to_string())
+        );
+        assert_eq!(
+            extract_bvid("https://www.bilibili.com/video/BV1bK411W797"),
+            Some("BV1bK411W797".to_string())
+        );
+        assert_eq!(extract_bvid("https://www.youtube.com/watch?v=123"), None);
+    }
+
+    #[test]
+    fn formats_geo_restricted_stderr_with_clear_chinese_reason() {
+        let stderr = "\
+ERROR: [BiliBiliBangumi] ep267851: This video is not available in your area.\n\
+You might want to use a VPN or a proxy server (with --proxy) to workaround.\n";
+        let formatted = format_ytdlp_stderr_error(stderr, Some(1));
+        assert!(formatted.contains("受版权/地区限制"));
+        assert!(formatted.contains("ERROR: [BiliBiliBangumi] ep267851"));
+        assert!(!formatted.starts_with("You might want"));
     }
 }

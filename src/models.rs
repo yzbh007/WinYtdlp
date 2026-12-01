@@ -135,12 +135,16 @@ impl FormatInfo {
     pub fn has_audio(&self) -> bool {
         self.acodec
             .as_deref()
-            .map(|a| !a.is_empty() && a != "none")
+            .map(|a| !a.is_empty() && a != "none" && a != "unknown")
             .unwrap_or(false)
     }
 
+    pub fn has_confirmed_no_audio(&self) -> bool {
+        self.acodec.as_deref() == Some("none")
+    }
+
     pub fn is_video_only(&self) -> bool {
-        self.has_video() && !self.has_audio()
+        self.has_video() && self.has_confirmed_no_audio()
     }
 
     pub fn is_audio_only(&self) -> bool {
@@ -156,11 +160,12 @@ impl FormatInfo {
     }
 
     pub fn kind_label(&self) -> &'static str {
-        match (self.has_video(), self.has_audio()) {
-            (true, true) => "音视频封装",
-            (true, false) => "纯视频流",
-            (false, true) => "纯音频流",
-            (false, false) => "未知/分镜",
+        match (self.has_video(), self.has_audio(), self.has_confirmed_no_audio()) {
+            (true, true, _) => "音视频封装",
+            (true, false, true) => "纯视频流",
+            (true, false, false) => "视频流(未知音轨)",
+            (false, true, _) => "纯音频流",
+            (false, false, _) => "未知/分镜",
         }
     }
 

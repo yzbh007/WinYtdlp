@@ -249,22 +249,30 @@ fn append_format_args(args: &mut Vec<String>, options: &DownloadOptions) {
     match options.quality_preset {
         QualityPreset::BestMp4 => {
             args.push("-f".to_string());
-            args.push("bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4] / bv*+ba/b".to_string());
+            args.push(
+                "bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4] / bv*[ext!=fmp4]+ba[ext!=fmp4]/b[ext!=fmp4]"
+                    .to_string(),
+            );
             args.push("--merge-output-format".to_string());
+            args.push("mp4".to_string());
+            args.push("--remux-video".to_string());
             args.push("mp4".to_string());
         }
         QualityPreset::BestMkv4K => {
             args.push("-f".to_string());
-            args.push("bv*+ba/b".to_string());
+            args.push("bv*[ext!=fmp4]+ba[ext!=fmp4]/b[ext!=fmp4]".to_string());
             args.push("--merge-output-format".to_string());
             args.push("mkv".to_string());
         }
         QualityPreset::Compat1080p => {
             args.push("-f".to_string());
             args.push(
-                "bv*[height<=1080][vcodec^=avc]+ba[acodec^=mp4a]/b[height<=1080]".to_string(),
+                "bv*[height<=1080][vcodec^=avc]+ba[acodec^=mp4a]/b[height<=1080][ext!=fmp4]/b[ext!=fmp4]"
+                    .to_string(),
             );
             args.push("--merge-output-format".to_string());
+            args.push("mp4".to_string());
+            args.push("--remux-video".to_string());
             args.push("mp4".to_string());
         }
         QualityPreset::AudioFlac => {
@@ -312,6 +320,13 @@ fn append_format_args(args: &mut Vec<String>, options: &DownloadOptions) {
                     }
                     (None, None) => {}
                 }
+            }
+            if !expr.is_empty()
+                || options.selected_video_format_id.is_some()
+                || options.selected_audio_format_id.is_some()
+            {
+                args.push("--compat-options".to_string());
+                args.push("allow-unsafe-ext".to_string());
             }
 
             if options.audio_extract {

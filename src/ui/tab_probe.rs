@@ -612,8 +612,10 @@ fn render_probed_info(
     options: &mut DownloadOptions,
     actions: &mut Vec<ProbeAction>,
 ) {
+    let has_audio_streams = info.formats.iter().any(|f| f.is_audio_only());
     let video_only_without_audio: Option<String> = if options.quality_preset
         == QualityPreset::CustomFormat
+        && has_audio_streams
         && options.custom_format_expr.trim().is_empty()
         && options.selected_audio_format_id.is_none()
     {
