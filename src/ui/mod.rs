@@ -1073,18 +1073,6 @@ impl WinYtdlpApp {
         for act in actions {
             match act {
                 QueueAction::Pause(id) => {
-                    if self
-                        .tasks
-                        .iter()
-                        .find(|t| t.id == id)
-                        .is_some_and(|t| t.is_live)
-                    {
-                        self.show_toast_kind(
-                            ToastKind::Warn,
-                            "直播流不支持暂停续录，暂停会导致已录片段作废",
-                        );
-                        continue;
-                    }
                     self.engine.pause_task(id);
                     if let Some(t) = self.tasks.iter_mut().find(|t| t.id == id) {
                         t.progress.stage_label = "正在暂停并清理进程...".to_string();
@@ -1150,10 +1138,7 @@ impl WinYtdlpApp {
                     let ids: Vec<_> = self
                         .tasks
                         .iter()
-                        .filter(|t| {
-                            !t.is_live
-                                && (t.status.is_active() || matches!(t.status, TaskStatus::Queued))
-                        })
+                        .filter(|t| t.status.is_active() || matches!(t.status, TaskStatus::Queued))
                         .map(|t| t.id)
                         .collect();
                     for id in ids {

@@ -195,7 +195,7 @@ pub fn render_queue_tab(
         ui.horizontal_wrapped(|ui| {
             let can_pause_all = tasks
                 .iter()
-                .any(|t| !t.is_live && (t.status.is_active() || matches!(t.status, TaskStatus::Queued)));
+                .any(|t| t.status.is_active() || matches!(t.status, TaskStatus::Queued));
             let can_resume_paused = tasks.iter().any(|t| matches!(t.status, TaskStatus::Paused));
             let can_retry_failed = tasks
                 .iter()
@@ -472,13 +472,7 @@ pub fn render_queue_tab(
                         if danger_button(ui, palette, "取消").clicked() {
                             actions.push(QueueAction::Cancel(task.id));
                         }
-                        let pause_resp =
-                            secondary_button_enabled(ui, palette, "暂停", !task.is_live);
-                        if task.is_live {
-                            pause_resp.on_disabled_hover_text(
-                                "直播流不支持暂停续录，暂停会导致已录片段作废",
-                            );
-                        } else if pause_resp.clicked() {
+                        if secondary_button(ui, palette, "暂停").clicked() {
                             actions.push(QueueAction::Pause(task.id));
                         }
                     }

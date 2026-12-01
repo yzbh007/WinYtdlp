@@ -783,7 +783,11 @@ fn render_probed_info(
                 ui.add_space(6.0);
 
                 ui.horizontal_wrapped(|ui| {
-                    let plan_summary = options.format_summary();
+                    let plan_summary = if options.quality_preset == QualityPreset::CustomFormat {
+                        custom_download_plan_summary(info, options)
+                    } else {
+                        options.format_summary()
+                    };
                     if !info.is_playlist {
                         let mut effective_opts = options.clone();
                         if info.id == info.title
@@ -1118,6 +1122,9 @@ fn render_probed_info(
 
                                 body.row(28.0, |mut row| {
                                     row.col(|ui| {
+                                        let is_unknown_audio_video = fmt.has_video()
+                                            && !fmt.has_audio()
+                                            && !fmt.has_confirmed_no_audio();
                                         let label = if fmt.is_combined() {
                                             if is_sel_v {
                                                 "✓ 已选组合"
@@ -1135,6 +1142,12 @@ fn render_probed_info(
                                                 "✓ 音频流"
                                             } else {
                                                 "设为音频"
+                                            }
+                                        } else if is_unknown_audio_video {
+                                            if is_sel_v {
+                                                "✓ 已选"
+                                            } else {
+                                                "选择"
                                             }
                                         } else {
                                             "选择"
@@ -1161,7 +1174,7 @@ fn render_probed_info(
                                         {
                                             options.apply_preset(QualityPreset::CustomFormat);
                                             options.custom_format_expr.clear();
-                                            if fmt.is_combined() {
+                                            if fmt.is_combined() || is_unknown_audio_video {
                                                 options.selected_video_format_id =
                                                     Some(fmt.format_id.clone());
                                                 options.selected_audio_format_id = None;
@@ -1182,7 +1195,7 @@ fn render_probed_info(
                                     row.col(|ui| {
                                         let color = if fmt.is_combined() {
                                             palette.success
-                                        } else if fmt.is_video_only() {
+                                        } else if fmt.is_video_only() || (fmt.has_video() && !fmt.has_audio()) {
                                             palette.accent
                                         } else if fmt.is_audio_only() {
                                             palette.indigo
@@ -1253,6 +1266,75 @@ fn render_probed_info(
     }
 }
 
+fn custom_download_plan_summary(info: &VideoInfo, options: &DownloadOptions) -> String {
+    let custom_expr = options.custom_format_expr.trim();
+    let id_part = if !custom_expr.is_empty() {
+        custom_expr.to_string()
+    } else {
+        match (
+            options.selected_video_format_id.as_deref(),
+            options.selected_audio_format_id.as_deref(),
+        ) {
+            (Some(v), Some(a)) => format!("{v}+{a}"),
+            (Some(v), None) => v.to_string(),
+            (None, Some(a)) => a.to_string(),
+            (None, None) => return options.format_summary(),
+        }
+    };
+
+    let ext_for_id = |id: &str| -> Option<&str> {
+        info.formats
+            .iter()
+            .find(|f| f.format_id == id)
+            .map(|f| f.ext.as_str())
+            .filter(|e| !e.is_empty() && *e != "unknown")
+    };
+
+    let out_ext: Option<String> = if options.audio_extract {
+        let af = options.audio_format.trim();
+        (!af.is_empty() && !af.eq_ignore_ascii_case("best")).then(|| af.to_string())
+    } else if !custom_expr.is_empty() {
+        let mf = options.merge_output_format.trim();
+        (!mf.is_empty() && !mf.eq_ignore_ascii_case("auto")).then(|| mf.to_string())
+    } else {
+        match (
+            options.selected_video_format_id.as_deref(),
+            options.selected_audio_format_id.as_deref(),
+        ) {
+            (Some(v), Some(a)) => {
+                let mf = options.merge_output_format.trim();
+                if !mf.is_empty() && !mf.eq_ignore_ascii_case("auto") {
+                    Some(mf.to_string())
+                } else {
+                    match (ext_for_id(v), ext_for_id(a)) {
+                        (Some(ve), Some(ae)) if ve.eq_ignore_ascii_case(ae) => {
+                            Some(ve.to_string())
+                        }
+                        (Some(ve), Some(ae))
+                            if (ve.eq_ignore_ascii_case("mp4")
+                                && ae.eq_ignore_ascii_case("m4a"))
+                                || (ve.eq_ignore_ascii_case("m4a")
+                                    && ae.eq_ignore_ascii_case("mp4")) =>
+                        {
+                            Some("mp4".to_string())
+                        }
+                        (Some(_), Some(_)) => Some("mkv".to_string()),
+                        _ => None,
+                    }
+                }
+            }
+            (Some(v), None) => ext_for_id(v).map(str::to_string),
+            (None, Some(a)) => ext_for_id(a).map(str::to_string),
+            (None, None) => None,
+        }
+    };
+
+    match out_ext {
+        Some(ext) => format!("自定义流 {id_part} {ext}"),
+        None => format!("自定义流 {id_part}"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1293,6 +1375,93 @@ mod tests {
         assert!(
             max_content_w <= panel_w + 1.0,
             "probe tab overflowed panel width: {max_content_w} > {panel_w}"
+        );
+    }
+
+    #[test]
+    fn formats_custom_download_plan_summary_with_resolved_extension() {
+        use crate::models::{EngineKind, FormatInfo};
+        let make_fmt = |id: &str, ext: &str| FormatInfo {
+            format_id: id.to_string(),
+            ext: ext.to_string(),
+            resolution: None,
+            width: None,
+            height: None,
+            fps: None,
+            vcodec: None,
+            acodec: None,
+            vbr: None,
+            abr: None,
+            tbr: None,
+            filesize: None,
+            filesize_approx: None,
+            format_note: None,
+            protocol: None,
+            dynamic_range: None,
+            language: None,
+            url: None,
+        };
+        let info = VideoInfo {
+            id: "v1".to_string(),
+            title: "t".to_string(),
+            uploader: None,
+            channel: None,
+            duration: None,
+            duration_string: None,
+            view_count: None,
+            like_count: None,
+            upload_date: None,
+            webpage_url: "https://example.com".to_string(),
+            extractor: None,
+            extractor_key: None,
+            thumbnail: None,
+            description: None,
+            is_live: false,
+            formats: vec![
+                make_fmt("248", "webm"),
+                make_fmt("251", "webm"),
+                make_fmt("137", "mp4"),
+                make_fmt("140", "m4a"),
+                make_fmt("ultra_high_res-0", "flv"),
+            ],
+            subtitles: Default::default(),
+            automatic_captions: Default::default(),
+            entries: vec![],
+            is_playlist: false,
+            playlist_title: None,
+            playlist_count: None,
+            engine_hint: EngineKind::YtDlp,
+        };
+
+        let mut opts = DownloadOptions::default();
+        opts.apply_preset(QualityPreset::CustomFormat);
+
+        opts.selected_video_format_id = Some("248".to_string());
+        opts.selected_audio_format_id = Some("251".to_string());
+        assert_eq!(
+            custom_download_plan_summary(&info, &opts),
+            "自定义流 248+251 webm"
+        );
+
+        opts.selected_video_format_id = Some("137".to_string());
+        opts.selected_audio_format_id = Some("140".to_string());
+        assert_eq!(
+            custom_download_plan_summary(&info, &opts),
+            "自定义流 137+140 mp4"
+        );
+
+        opts.selected_video_format_id = Some("137".to_string());
+        opts.selected_audio_format_id = Some("251".to_string());
+        assert_eq!(
+            custom_download_plan_summary(&info, &opts),
+            "自定义流 137+251 mkv"
+        );
+
+        opts.selected_video_format_id = Some("ultra_high_res-0".to_string());
+        opts.selected_audio_format_id = None;
+        assert_eq!(
+            custom_download_plan_summary(&info, &opts),
+            "自定义流 ultra_high_res-0 flv"
         );
     }
 }

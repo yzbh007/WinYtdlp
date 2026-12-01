@@ -319,12 +319,26 @@ async fn run_ytdlp_once(
         false,
     );
 
-    // Isolate all temporary downloads (.part, unmerged .fXXX.mp4, .webp/.png thumbnails,
-    // and ffmpeg muxing temps) inside a hidden per-task subfolder on the same drive so
-    // Windows Explorer never scans or locks incomplete/corrupted MP4 files in `save_dir`.
+    let mut desired_live_ext: Option<&'static str> = None;
+    let mut archived_live_segs: Vec<PathBuf> = Vec::new();
     let temp_root = options.save_dir.join(TEMP_ROOT_NAME);
     let temp_dir = task_temp_dir(&options.save_dir, job.task_id);
     let using_temp_dir = tokio::fs::create_dir_all(&temp_dir).await.is_ok();
+    if job.is_live {
+        desired_live_ext = prepare_live_args_and_desired_ext(&mut args);
+        if using_temp_dir {
+            archived_live_segs = archive_live_segments(&temp_dir).await;
+            if !archived_live_segs.is_empty() {
+                let _ = tx.send(WorkerEvent::LogLine {
+                    task_id: job.task_id,
+                    line: format!(
+                        "[WinYtdlp] 已保留 {} 个历史直播分段，本次新录片段将在结束后自动无损合并",
+                        archived_live_segs.len()
+                    ),
+                });
+            }
+        }
+    }
     if using_temp_dir {
         mark_dir_hidden(&temp_root);
         let insert_at = args.len().saturating_sub(1);
@@ -659,10 +673,6 @@ async fn run_ytdlp_once(
                 return YtdlpRunOutcome::NeedsAutoRename(existing_path);
             }
 
-            if using_temp_dir {
-                cleanup_task_temp_dir(&options.save_dir, job.task_id);
-            }
-
             if detected_output_path.is_none()
                 && let Some(tentative) = tentative_output_path
                 && tentative.exists()
@@ -671,6 +681,35 @@ async fn run_ytdlp_once(
             }
             if detected_output_path.is_none() {
                 detected_output_path = fallback_sidecar_path;
+            }
+
+            if job.is_live
+                && (!archived_live_segs.is_empty() || desired_live_ext.is_some())
+            {
+                let _ = tx.send(WorkerEvent::StatusChanged {
+                    task_id: job.task_id,
+                    status: TaskStatus::PostProcessing(
+                        "正在无损合并/封装直播视频...".to_string(),
+                    ),
+                });
+                if let Some(merged) = finalize_live_output(
+                    &temp_dir,
+                    &options.save_dir,
+                    job.ffmpeg_path.as_deref(),
+                    &archived_live_segs,
+                    detected_output_path.clone(),
+                    desired_live_ext,
+                    job.task_id,
+                    tx,
+                )
+                .await
+                {
+                    detected_output_path = Some(merged);
+                }
+            }
+
+            if using_temp_dir {
+                cleanup_task_temp_dir(&options.save_dir, job.task_id);
             }
 
             let file_size = detected_output_path
@@ -699,6 +738,50 @@ async fn run_ytdlp_once(
             });
         }
         Ok(status) => {
+            if job.is_live && using_temp_dir {
+                let mut rescue_segs = archived_live_segs;
+                let extra = archive_live_segments(&temp_dir).await;
+                rescue_segs.extend(extra);
+                if !rescue_segs.is_empty() {
+                    let _ = tx.send(WorkerEvent::LogLine {
+                        task_id: job.task_id,
+                        line: format!(
+                            "[WinYtdlp] 直播已结束或中断，正在自动抢救并合并 {} 个已录分段...",
+                            rescue_segs.len()
+                        ),
+                    });
+                    let _ = tx.send(WorkerEvent::StatusChanged {
+                        task_id: job.task_id,
+                        status: TaskStatus::PostProcessing(
+                            "正在合并保存已录直播分段...".to_string(),
+                        ),
+                    });
+                    if let Some(rescued) = finalize_live_output(
+                        &temp_dir,
+                        &options.save_dir,
+                        job.ffmpeg_path.as_deref(),
+                        &rescue_segs,
+                        None,
+                        desired_live_ext,
+                        job.task_id,
+                        tx,
+                    )
+                    .await
+                    {
+                        cleanup_task_temp_dir(&options.save_dir, job.task_id);
+                        let file_size = std::fs::metadata(&rescued).ok().map(|m| m.len());
+                        let _ = tx.send(WorkerEvent::Finished {
+                            task_id: job.task_id,
+                            final_path: Some(rescued),
+                            file_size,
+                            error: None,
+                            was_paused: false,
+                            was_cancelled: false,
+                        });
+                        return YtdlpRunOutcome::Finished;
+                    }
+                }
+            }
             let err_msg = last_error_line
                 .unwrap_or_else(|| format!("yt-dlp 异常退出 (code: {:?})", status.code()));
             let _ = tx.send(WorkerEvent::Finished {
@@ -1062,6 +1145,260 @@ async fn run_native_http(job: &DownloadJob, tx: &mpsc::UnboundedSender<WorkerEve
     });
 }
 
+/// Rewrite live-stream `yt-dlp` arguments so recording uses a crash-safe streaming container
+/// (`mkv` instead of `mp4` when merging, no mid-stream remux), and return the user's desired
+/// final container extension (`"mp4"` / `"mkv"`) for post-recording remuxing.
+fn prepare_live_args_and_desired_ext(args: &mut Vec<String>) -> Option<&'static str> {
+    let mut desired: Option<&'static str> = None;
+    let mut i = 0;
+    while i + 1 < args.len() {
+        if args[i] == "--remux-video" {
+            let val = args[i + 1].to_ascii_lowercase();
+            if val == "mp4" {
+                desired = Some("mp4");
+            } else if val == "mkv" {
+                desired = Some("mkv");
+            }
+            args.drain(i..=i + 1);
+            continue;
+        }
+        if args[i] == "--merge-output-format" {
+            let val = args[i + 1].to_ascii_lowercase();
+            if val == "mp4" {
+                desired.get_or_insert("mp4");
+                args[i + 1] = "mkv".to_string();
+            } else if val == "mkv" {
+                desired.get_or_insert("mkv");
+            }
+        }
+        i += 1;
+    }
+    desired
+}
+
+async fn archive_live_segments(temp_dir: &Path) -> Vec<PathBuf> {
+    let Ok(mut rd) = tokio::fs::read_dir(temp_dir).await else {
+        return Vec::new();
+    };
+    let mut existing_archived: Vec<(usize, PathBuf)> = Vec::new();
+    let mut pending: Vec<(std::time::SystemTime, PathBuf, String)> = Vec::new();
+
+    while let Ok(Some(entry)) = rd.next_entry().await {
+        let path = entry.path();
+        let Ok(meta) = entry.metadata().await else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let Some(fname) = path.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if fname.eq_ignore_ascii_case("concat.txt") || is_auxiliary_sidecar_path(&path) {
+            continue;
+        }
+        if let Some(rest) = fname.strip_prefix("__live_seg_")
+            && let Some((num_str, _)) = rest.split_once('.')
+            && let Ok(idx) = num_str.parse::<usize>()
+        {
+            existing_archived.push((idx, path));
+            continue;
+        }
+        if meta.len() == 0 {
+            let _ = tokio::fs::remove_file(&path).await;
+            continue;
+        }
+        let stripped = fname.strip_suffix(".part").unwrap_or(fname);
+        let raw_ext = Path::new(stripped)
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("mkv")
+            .to_ascii_lowercase();
+        if !matches!(
+            raw_ext.as_str(),
+            "flv" | "mkv" | "ts" | "mp4" | "fmp4" | "webm"
+        ) {
+            continue;
+        }
+        let real_ext = if raw_ext == "fmp4" {
+            "ts".to_string()
+        } else {
+            raw_ext
+        };
+        let modified = meta
+            .modified()
+            .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+        pending.push((modified, path, real_ext));
+    }
+
+    existing_archived.sort_by_key(|(idx, _)| *idx);
+    let mut next_idx = existing_archived.last().map(|(i, _)| i + 1).unwrap_or(1);
+    pending.sort_by_key(|(ts, _, _)| *ts);
+
+    let mut result: Vec<PathBuf> = existing_archived.into_iter().map(|(_, p)| p).collect();
+    for (_, src, ext) in pending {
+        let dst = temp_dir.join(format!("__live_seg_{next_idx:03}.{ext}"));
+        if tokio::fs::rename(&src, &dst).await.is_ok() {
+            result.push(dst);
+            next_idx += 1;
+        }
+    }
+    result
+}
+
+async fn finalize_live_output(
+    temp_dir: &Path,
+    save_dir: &Path,
+    ffmpeg_path: Option<&Path>,
+    archived_segs: &[PathBuf],
+    final_seg: Option<PathBuf>,
+    desired_ext: Option<&str>,
+    task_id: Uuid,
+    tx: &mpsc::UnboundedSender<WorkerEvent>,
+) -> Option<PathBuf> {
+    let ffmpeg = ffmpeg_path
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("ffmpeg"));
+
+    // Fast path: single uninterrupted recording that just needs container remuxing (e.g. flv/mkv -> mp4).
+    if archived_segs.is_empty()
+        && let Some(ref out) = final_seg
+        && out.exists()
+    {
+        if let Some(target_ext) = desired_ext
+            && !out
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case(target_ext))
+        {
+            let target_out = out.with_extension(target_ext);
+            let target_out = if target_out.exists() {
+                find_next_available_path(&target_out)
+            } else {
+                target_out
+            };
+            let mut cmd = Command::new(&ffmpeg);
+            configure_subprocess(&mut cmd);
+            cmd.args([
+                "-y",
+                "-i",
+                &out.to_string_lossy(),
+                "-c",
+                "copy",
+                &target_out.to_string_lossy(),
+            ]);
+            if let Ok(status) = cmd.status().await
+                && status.success()
+                && target_out.exists()
+            {
+                let _ = tokio::fs::remove_file(out).await;
+                return Some(target_out);
+            }
+        }
+        return Some(out.clone());
+    }
+
+    let mut all_segs: Vec<PathBuf> = archived_segs.to_vec();
+    let final_seg_existing = final_seg.filter(|p| p.exists());
+    if let Some(ref p) = final_seg_existing {
+        all_segs.push(p.clone());
+    }
+    if all_segs.is_empty() {
+        return None;
+    }
+
+    let fallback_ext = all_segs
+        .last()
+        .and_then(|p| p.extension())
+        .and_then(|e| e.to_str())
+        .unwrap_or("mp4");
+    let out_ext = desired_ext.unwrap_or(fallback_ext);
+
+    let mut target_out = if let Some(ref p) = final_seg_existing {
+        p.with_extension(out_ext)
+    } else {
+        // Offline rescue: infer video title from thumbnail sidecar in temp_dir if available.
+        let mut stem: Option<String> = None;
+        if let Ok(mut rd) = tokio::fs::read_dir(temp_dir).await {
+            while let Ok(Some(entry)) = rd.next_entry().await {
+                let p = entry.path();
+                if is_auxiliary_sidecar_path(&p)
+                    && let Some(s) = p.file_stem().and_then(|s| s.to_str())
+                {
+                    stem = Some(s.to_string());
+                    break;
+                }
+            }
+        }
+        let base_stem = stem.unwrap_or_else(|| format!("live_{}", &task_id.to_string()[..8]));
+        save_dir.join(format!("{base_stem}.{out_ext}"))
+    };
+
+    if target_out.exists() && final_seg_existing.as_ref() != Some(&target_out) {
+        target_out = find_next_available_path(&target_out);
+    }
+
+    let temp_merged = temp_dir.join(format!("__live_merged.{out_ext}"));
+    let ok = if all_segs.len() == 1 {
+        let mut cmd = Command::new(&ffmpeg);
+        configure_subprocess(&mut cmd);
+        cmd.args([
+            "-y",
+            "-i",
+            &all_segs[0].to_string_lossy(),
+            "-c",
+            "copy",
+            &temp_merged.to_string_lossy(),
+        ]);
+        cmd.status().await.is_ok_and(|s| s.success())
+    } else {
+        let concat_file = temp_dir.join("concat.txt");
+        let mut content = String::new();
+        for seg in &all_segs {
+            let norm = seg.to_string_lossy().replace('\\', "/").replace('\'', "'\\''");
+            content.push_str(&format!("file '{norm}'\n"));
+        }
+        if tokio::fs::write(&concat_file, content).await.is_err() {
+            return final_seg_existing;
+        }
+        let mut cmd = Command::new(&ffmpeg);
+        configure_subprocess(&mut cmd);
+        cmd.args([
+            "-y",
+            "-fflags",
+            "+genpts",
+            "-f",
+            "concat",
+            "-safe",
+            "0",
+            "-i",
+            &concat_file.to_string_lossy(),
+            "-c",
+            "copy",
+            &temp_merged.to_string_lossy(),
+        ]);
+        cmd.status().await.is_ok_and(|s| s.success())
+    };
+
+    if ok && temp_merged.exists() {
+        if let Some(ref old_final) = final_seg_existing {
+            let _ = tokio::fs::remove_file(old_final).await;
+        }
+        if tokio::fs::rename(&temp_merged, &target_out).await.is_ok() {
+            let _ = tx.send(WorkerEvent::LogLine {
+                task_id,
+                line: format!(
+                    "[WinYtdlp] 已无损合并 {} 个直播分段至: {}",
+                    all_segs.len(),
+                    target_out.display()
+                ),
+            });
+            return Some(target_out);
+        }
+    }
+    final_seg_existing
+}
+
 async fn sum_temp_media_bytes(dir: &Path) -> Option<u64> {
     let mut rd = tokio::fs::read_dir(dir).await.ok()?;
     let mut total: u64 = 0;
@@ -1169,6 +1506,45 @@ mod tests {
         complex_opts.overwrite_mode = OverwriteMode::AutoRename;
         assert!(preflight_auto_rename_options(&info, &mut complex_opts).is_none());
         assert_eq!(complex_opts.overwrite_mode, OverwriteMode::AutoRename);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prepares_live_args_with_crash_safe_container() {
+        let mut args = vec![
+            "-f".to_string(),
+            "bv+ba".to_string(),
+            "--merge-output-format".to_string(),
+            "mp4".to_string(),
+            "--remux-video".to_string(),
+            "mp4".to_string(),
+            "https://www.youtube.com/watch?v=live123".to_string(),
+        ];
+        let desired = prepare_live_args_and_desired_ext(&mut args);
+        assert_eq!(desired, Some("mp4"));
+        assert!(!args.contains(&"--remux-video".to_string()));
+        let m_idx = args.iter().position(|a| a == "--merge-output-format").unwrap();
+        assert_eq!(args[m_idx + 1], "mkv");
+    }
+
+    #[tokio::test]
+    async fn archives_live_segments_in_order_and_drops_empty_parts() {
+        let dir = std::env::temp_dir().join(format!("winytdlp_liveseg_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("part_a.flv.part"), b"data1").unwrap();
+        std::fs::write(dir.join("empty.flv.part"), b"").unwrap();
+        std::fs::write(dir.join("thumb.jpg"), b"img").unwrap();
+
+        let segs1 = archive_live_segments(&dir).await;
+        assert_eq!(segs1.len(), 1);
+        assert!(segs1[0].ends_with("__live_seg_001.flv"));
+        assert!(!dir.join("empty.flv.part").exists());
+
+        std::fs::write(dir.join("part_b.fmp4.part"), b"data2").unwrap();
+        let segs2 = archive_live_segments(&dir).await;
+        assert_eq!(segs2.len(), 2);
+        assert!(segs2[1].ends_with("__live_seg_002.ts"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

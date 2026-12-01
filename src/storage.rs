@@ -375,7 +375,11 @@ pub fn normalize_restored_task(task: &mut DownloadTask) -> (bool, bool) {
         TaskStatus::Probing | TaskStatus::Downloading => {
             task.status = TaskStatus::Paused;
             task.progress.eta_seconds = None;
-            task.progress.stage_label = "已暂停（上次退出中断，支持断点续传）".to_string();
+            task.progress.stage_label = if task.is_live {
+                "已暂停（点击继续可续录并自动合并分段）".to_string()
+            } else {
+                "已暂停（上次退出中断，支持断点续传）".to_string()
+            };
             changed = true;
         }
         TaskStatus::PostProcessing(_) => {
