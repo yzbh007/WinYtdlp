@@ -15,7 +15,7 @@ use uuid::Uuid;
 use crate::command_builder::build_download_args;
 use crate::config::{DownloadOptions, OverwriteMode};
 use crate::engine::binary_mgr::configure_subprocess;
-use crate::engine::prober::infer_filename_from_url;
+use crate::engine::prober::{format_ytdlp_primary_error, infer_filename_from_url};
 use crate::engine::process_guard::{ProcessJobGuard, attach_job_guard, mark_dir_hidden};
 use crate::models::{EngineKind, TaskProgress, TaskStatus};
 use crate::progress_parser::{ParsedLine, parse_ytdlp_line};
@@ -759,7 +759,9 @@ async fn run_ytdlp_once(
                     }
                 }
             }
-            let err_msg = last_error_line.unwrap_or_else(|| format!("yt-dlp 异常退出 (code: {:?})", status.code()));
+            let err_msg = last_error_line
+                .map(|line| format_ytdlp_primary_error(&line, &line))
+                .unwrap_or_else(|| format!("yt-dlp 异常退出 (code: {:?})", status.code()));
             let _ = tx.send(WorkerEvent::Finished {
                 task_id: job.task_id,
                 final_path: detected_output_path.filter(|p| p.exists()),

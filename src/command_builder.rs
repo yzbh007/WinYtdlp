@@ -190,18 +190,33 @@ pub fn is_youtube_url(url: &str) -> bool {
     YOUTUBE_DOMAINS.iter().any(|d| host_matches_domain(&host, d))
 }
 
+/// Return `true` when `url` points to a Vimeo domain.
+pub fn is_vimeo_url(url: &str) -> bool {
+    let Some(host) = extract_url_host(url) else {
+        return false;
+    };
+    host_matches_domain(&host, "vimeo.com")
+}
+
 /// Return `true` when `yt-dlp` failed due to YouTube's bot-check login prompt.
 pub fn is_youtube_bot_check_error(err: &str) -> bool {
     let lower = err.to_ascii_lowercase();
     lower.contains("sign in to confirm") && lower.contains("not a bot")
 }
 
-/// Return `true` when a failed YouTube operation without cookies should auto-retry with Firefox cookies.
+/// Return `true` when `yt-dlp` failed because Vimeo requires a logged-in session.
+pub fn is_vimeo_login_required_error(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("only works when logged-in") || (lower.contains("[vimeo]") && lower.contains("logged-in"))
+}
+
+/// Return `true` when a failed operation without cookies should auto-retry with Firefox cookies.
 pub fn can_auto_retry_with_firefox_cookies(url: &str, err: &str, options: &DownloadOptions) -> bool {
-    is_youtube_url(url)
-        && is_youtube_bot_check_error(err)
-        && options.cookie_browser == CookieBrowser::None
-        && options.cookies_file.trim().is_empty()
+    if options.cookie_browser != CookieBrowser::None || !options.cookies_file.trim().is_empty() {
+        return false;
+    }
+    (is_youtube_url(url) && is_youtube_bot_check_error(err))
+        || (is_vimeo_url(url) && is_vimeo_login_required_error(err))
 }
 
 /// Append `--js-runtimes <runtime>` for YouTube URLs so `yt-dlp` can solve JS `n`/`sig` challenges
@@ -709,6 +724,37 @@ mod tests {
         assert!(!can_auto_retry_with_firefox_cookies(
             "https://www.youtube.com/watch?v=4jmeBMNdhlw",
             bot_err,
+            &opts,
+        ));
+    }
+
+    #[test]
+    fn detects_vimeo_login_required_and_firefox_retry_eligibility() {
+        let vimeo_err = "ERROR: [vimeo] 76979871: The web client only works when logged-in. Use --cookies, --cookies-from-browser, --username and --password, --netrc-cmd, or --netrc (vimeo) to provide account credentials.";
+        assert!(is_vimeo_login_required_error(vimeo_err));
+        assert!(!is_vimeo_login_required_error("ERROR: This format is DRM protected"));
+        assert!(!is_vimeo_login_required_error("HTTP Error 404: Not Found"));
+
+        assert!(is_vimeo_url("https://vimeo.com/76979871"));
+        assert!(is_vimeo_url("https://player.vimeo.com/video/76979871"));
+        assert!(!is_vimeo_url("https://notvimeo.com/76979871"));
+
+        let mut opts = DownloadOptions::default();
+        assert!(can_auto_retry_with_firefox_cookies(
+            "https://vimeo.com/76979871",
+            vimeo_err,
+            &opts,
+        ));
+        assert!(!can_auto_retry_with_firefox_cookies(
+            "https://www.youtube.com/watch?v=4jmeBMNdhlw",
+            vimeo_err,
+            &opts,
+        ));
+
+        opts.cookie_browser = CookieBrowser::Firefox;
+        assert!(!can_auto_retry_with_firefox_cookies(
+            "https://vimeo.com/76979871",
+            vimeo_err,
             &opts,
         ));
     }

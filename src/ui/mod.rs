@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
 use crate::command_builder::{
-    build_download_args, can_auto_retry_with_firefox_cookies, format_command_preview, is_youtube_bot_check_error,
+    build_download_args, can_auto_retry_with_firefox_cookies, format_command_preview, is_vimeo_url,
 };
 use crate::config::{AppConfig, CookieBrowser, DownloadOptions, QualityPreset, SavedPreset};
 use crate::engine::downloader::{WorkerEvent, cleanup_task_temp_dir};
@@ -32,7 +32,6 @@ use crate::ui::tab_toolbox::{ToolboxAction, ToolboxTabState, render_toolbox_tab}
 use crate::ui::theme::{Palette, apply_theme, badge, secondary_button};
 use crate::ui::toast::{ToastHost, ToastKind, ToastTheme};
 
-const YOUTUBE_BOT_LOGIN_TOAST: &str = "请先用 Firefox 登录 www.youtube.com 后再试";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AppTab {
@@ -269,9 +268,6 @@ impl WinYtdlpApp {
                             self.probe_state.probed_info = None;
                             self.probe_state.show_stream_selector = false;
                             self.probe_state.used_firefox_cookies = false;
-                            if is_youtube_bot_check_error(&err) {
-                                self.show_toast_kind(ToastKind::Error, YOUTUBE_BOT_LOGIN_TOAST);
-                            }
                             self.probe_state.probe_error = Some(err);
                         }
                     }
@@ -294,10 +290,7 @@ impl WinYtdlpApp {
                     if self.probe_state.url_input.trim() == url {
                         self.probe_state.probed_info = None;
                         self.probe_state.show_stream_selector = false;
-                        self.probe_state.probe_error = Some(reason.clone());
-                    }
-                    if is_youtube_bot_check_error(&reason) {
-                        self.show_toast_kind(ToastKind::Error, YOUTUBE_BOT_LOGIN_TOAST);
+                        self.probe_state.probe_error = Some(reason);
                     } else {
                         self.show_toast_kind(ToastKind::Error, format!("无效的媒体链接，未加入队列: {reason}"));
                     }
@@ -373,7 +366,6 @@ impl WinYtdlpApp {
             } => {
                 let mut record_to_save: Option<HistoryRecord> = None;
                 let mut found = false;
-                let mut show_youtube_bot_toast = false;
                 if let Some(task) = self.tasks.iter_mut().find(|t| t.id == task_id) {
                     found = true;
                     if let Some(p) = final_path {
@@ -412,9 +404,12 @@ impl WinYtdlpApp {
                             task.command_preview = format_command_preview(&ytdlp_exe, &preview_args);
                             task.status = TaskStatus::Queued;
                             task.progress.stage_label = "使用 Firefox Cookie 重试中...".to_string();
-                            task.push_log(
-                                "[INFO] 检测到 YouTube 人机验证，自动追加 --cookies-from-browser firefox 重试",
-                            );
+                            let retry_reason = if is_vimeo_url(&task.url) {
+                                "检测到 Vimeo 需要登录态，自动追加 --cookies-from-browser firefox 重试"
+                            } else {
+                                "检测到 YouTube 人机验证，自动追加 --cookies-from-browser firefox 重试"
+                            };
+                            task.push_log(format!("[INFO] {retry_reason}"));
                             let retry_url = task.url.clone();
                             let retry_opts = task.options.clone();
                             let retry_engine = task.engine_kind;
@@ -438,9 +433,6 @@ impl WinYtdlpApp {
                             task.status = TaskStatus::FileLocked { target_path, temp_path };
                             task.progress.stage_label = "目标文件被占用".to_string();
                         } else {
-                            if is_youtube_bot_check_error(&err) {
-                                show_youtube_bot_toast = true;
-                            }
                             if task.output_path.as_ref().is_some_and(|p| !p.exists()) {
                                 task.output_path = None;
                             }
@@ -487,9 +479,6 @@ impl WinYtdlpApp {
                             completed_at: Some(Utc::now().to_rfc3339()),
                         });
                     }
-                }
-                if show_youtube_bot_toast {
-                    self.show_toast_kind(ToastKind::Error, YOUTUBE_BOT_LOGIN_TOAST);
                 }
                 if found {
                     self.persist_queue_now();

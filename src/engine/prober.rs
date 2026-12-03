@@ -1,10 +1,14 @@
 use reqwest::header::{CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_TYPE};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::process::Stdio;
+use std::sync::OnceLock;
 use tokio::process::Command;
 
-use crate::command_builder::{append_youtube_js_runtime_args, build_probe_args, normalize_url_for_ytdlp};
+use crate::command_builder::{
+    append_youtube_js_runtime_args, build_probe_args, is_vimeo_login_required_error, is_vimeo_url,
+    is_youtube_bot_check_error, normalize_url_for_ytdlp,
+};
 use crate::config::DownloadOptions;
 use crate::engine::binary_mgr::{configure_subprocess, managed_bin_dir};
 use crate::models::{EngineKind, FormatInfo, VideoInfo};
@@ -41,6 +45,17 @@ pub async fn probe_media(url: &str, options: &DownloadOptions, ytdlp_path: Optio
                 && (info.thumbnail.is_none() || info.entries.iter().any(|e| e.title == "未命名条目"))
             {
                 enrich_bilibili_multipart(&mut info, &normalized, exe, options).await;
+            }
+            let is_vimeo_playlist = info.is_playlist
+                && (is_vimeo_url(&normalized)
+                    || info
+                        .extractor_key
+                        .as_deref()
+                        .is_some_and(|k| k.to_ascii_lowercase().contains("vimeo")));
+            if is_vimeo_playlist
+                && (info.thumbnail.is_none() || info.entries.iter().any(|e| e.thumbnail.is_none()))
+            {
+                enrich_vimeo_playlist(&mut info, &normalized, exe, options).await;
             }
             if (looks_like_direct_media_url(trimmed) || info.extractor_key.as_deref() == Some("Generic"))
                 && info.duration.is_none()
@@ -83,6 +98,58 @@ pub async fn probe_media(url: &str, options: &DownloadOptions, ytdlp_path: Optio
     )
 }
 
+const GEO_RESTRICTED_PREFIX: &str =
+    "受版权/地区限制，当前网络所在地区无法观看（可在「进阶配置」中设置对应地区的代理）";
+const DRM_PROTECTED_PREFIX: &str =
+    "受数字版权加密保护，无法直接下载（若该视频有其他未加密清晰度，可尝试更换格式后再试）";
+const YOUTUBE_BOT_LOGIN_PREFIX: &str = "请先用 Firefox 登录 www.youtube.com 后再试";
+const VIMEO_LOGIN_PREFIX: &str = "请先用 Firefox 登录 vimeo.com 后再试";
+
+/// Prepend a clear Chinese explanation before known `yt-dlp` error messages (such as geo-restriction, DRM,
+/// or site login prompts) while keeping the original error line intact underneath.
+pub fn format_ytdlp_primary_error(primary_err: &str, context: &str) -> String {
+    let lower = context.to_ascii_lowercase();
+    let is_geo_restricted = lower.contains("use a vpn or a proxy")
+        || lower.contains("georestricted")
+        || lower.contains("not available in your")
+        || context.contains("地区无法观看")
+        || context.contains("根据版权方要求");
+
+    if is_geo_restricted {
+        return if primary_err.starts_with(GEO_RESTRICTED_PREFIX) {
+            primary_err.to_string()
+        } else {
+            format!("{GEO_RESTRICTED_PREFIX}\n{primary_err}")
+        };
+    }
+
+    if lower.contains("drm protected") {
+        return if primary_err.starts_with(DRM_PROTECTED_PREFIX) {
+            primary_err.to_string()
+        } else {
+            format!("{DRM_PROTECTED_PREFIX}\n{primary_err}")
+        };
+    }
+
+    if is_youtube_bot_check_error(context) {
+        return if primary_err.starts_with(YOUTUBE_BOT_LOGIN_PREFIX) {
+            primary_err.to_string()
+        } else {
+            format!("{YOUTUBE_BOT_LOGIN_PREFIX}\n{primary_err}")
+        };
+    }
+
+    if is_vimeo_login_required_error(context) {
+        return if primary_err.starts_with(VIMEO_LOGIN_PREFIX) {
+            primary_err.to_string()
+        } else {
+            format!("{VIMEO_LOGIN_PREFIX}\n{primary_err}")
+        };
+    }
+
+    primary_err.to_string()
+}
+
 fn format_ytdlp_stderr_error(stderr: &str, exit_code: Option<i32>) -> String {
     let trimmed = stderr.trim();
     if trimmed.is_empty() {
@@ -97,18 +164,7 @@ fn format_ytdlp_stderr_error(stderr: &str, exit_code: Option<i32>) -> String {
         .or_else(|| trimmed.lines().rev().map(str::trim).find(|l| !l.is_empty()))
         .unwrap_or(trimmed);
 
-    let lower = trimmed.to_ascii_lowercase();
-    let is_geo_restricted = lower.contains("use a vpn or a proxy")
-        || lower.contains("georestricted")
-        || lower.contains("not available in your")
-        || trimmed.contains("地区无法观看")
-        || trimmed.contains("根据版权方要求");
-
-    if is_geo_restricted {
-        format!("受版权/地区限制，当前网络所在地区无法观看（可在「进阶配置」中设置对应地区的代理）\n{primary_err}")
-    } else {
-        primary_err.to_string()
-    }
+    format_ytdlp_primary_error(primary_err, trimmed)
 }
 
 pub fn is_valid_http_url(raw: &str) -> bool {
@@ -711,6 +767,224 @@ async fn enrich_bilibili_multipart(info: &mut VideoInfo, url: &str, ytdlp_exe: &
     }
 }
 
+#[derive(Debug, Clone, PartialEq)]
+struct VimeoFeedEntryMeta {
+    thumbnail: Option<String>,
+    duration: Option<f64>,
+}
+
+fn build_vimeo_http_client(options: &DownloadOptions) -> Option<reqwest::Client> {
+    let mut builder = reqwest::Client::builder()
+        .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
+        .timeout(std::time::Duration::from_secs(8));
+    if !options.proxy.trim().is_empty()
+        && let Ok(proxy) = reqwest::Proxy::all(options.proxy.trim())
+    {
+        builder = builder.proxy(proxy);
+    }
+    builder.build().ok()
+}
+
+fn vimeo_playlist_rss_url(url: &str) -> Option<String> {
+    if !is_vimeo_url(url) {
+        return None;
+    }
+    let parsed = reqwest::Url::parse(url.trim()).ok()?;
+    let segments: Vec<&str> = parsed.path_segments()?.filter(|s| !s.is_empty()).collect();
+    match segments.as_slice() {
+        ["groups", group_id, ..] if !group_id.is_empty() => {
+            Some(format!("https://vimeo.com/groups/{group_id}/videos/rss"))
+        }
+        ["channels", channel_slug, ..] if !channel_slug.is_empty() => {
+            Some(format!("https://vimeo.com/channels/{channel_slug}/videos/rss"))
+        }
+        ["categories", cat_slug, ..] if !cat_slug.is_empty() => {
+            Some(format!("https://vimeo.com/categories/{cat_slug}/videos/rss"))
+        }
+        [user_slug] | [user_slug, "videos", ..]
+            if !user_slug.is_empty()
+                && !user_slug.bytes().all(|b| b.is_ascii_digit())
+                && !matches!(
+                    user_slug.to_ascii_lowercase().as_str(),
+                    "album" | "showcase" | "video" | "videos" | "watch" | "search" | "home" | "groups" | "channels"
+                        | "categories"
+                ) =>
+        {
+            Some(format!("https://vimeo.com/{user_slug}/videos/rss"))
+        }
+        _ => None,
+    }
+}
+
+fn unescape_html_attr(raw: &str) -> String {
+    raw.replace("&amp;", "&").trim().to_string()
+}
+
+fn parse_vimeo_rss_metadata(xml: &str) -> HashMap<String, VimeoFeedEntryMeta> {
+    static ITEM_RE: OnceLock<regex::Regex> = OnceLock::new();
+    static GUID_ID_RE: OnceLock<regex::Regex> = OnceLock::new();
+    static LINK_ID_RE: OnceLock<regex::Regex> = OnceLock::new();
+    static THUMB_RE: OnceLock<regex::Regex> = OnceLock::new();
+    static DURATION_RE: OnceLock<regex::Regex> = OnceLock::new();
+
+    let item_re = ITEM_RE.get_or_init(|| regex::Regex::new(r"(?s)<item\b[^>]*>(.*?)</item>").unwrap());
+    let guid_id_re = GUID_ID_RE.get_or_init(|| regex::Regex::new(r":clip(\d+)<").unwrap());
+    let link_id_re = LINK_ID_RE.get_or_init(|| regex::Regex::new(r"vimeo\.com/(?:[^<\s]*/)?(\d+)").unwrap());
+    let thumb_re = THUMB_RE.get_or_init(|| regex::Regex::new(r#"<media:thumbnail\b[^>]*\burl="([^"]+)""#).unwrap());
+    let duration_re = DURATION_RE.get_or_init(|| {
+        regex::Regex::new(r#"<media:content\b[^>]*\bduration="(\d+(?:\.\d+)?)""#).unwrap()
+    });
+
+    let mut out = HashMap::new();
+    for cap in item_re.captures_iter(xml) {
+        let body = &cap[1];
+        let id = guid_id_re
+            .captures(body)
+            .or_else(|| link_id_re.captures(body))
+            .map(|c| c[1].to_string());
+        let Some(vid) = id else {
+            continue;
+        };
+        let thumbnail = thumb_re.captures(body).map(|c| unescape_html_attr(&c[1]));
+        let duration = duration_re.captures(body).and_then(|c| c[1].parse::<f64>().ok());
+        if thumbnail.is_some() || duration.is_some() {
+            out.insert(vid, VimeoFeedEntryMeta { thumbnail, duration });
+        }
+    }
+    out
+}
+
+fn parse_vimeo_html_thumbnails(html: &str) -> (HashMap<String, String>, Option<String>) {
+    static CLIP_LI_RE: OnceLock<regex::Regex> = OnceLock::new();
+    static SRCSET_2X_RE: OnceLock<regex::Regex> = OnceLock::new();
+    static IMG_SRC_RE: OnceLock<regex::Regex> = OnceLock::new();
+    static OG_IMG_RE: OnceLock<regex::Regex> = OnceLock::new();
+
+    let clip_li_re =
+        CLIP_LI_RE.get_or_init(|| regex::Regex::new(r#"(?s)<li\b[^>]*\bid="clip_(\d+)"[^>]*>(.*?)</li>"#).unwrap());
+    let srcset_2x_re = SRCSET_2X_RE
+        .get_or_init(|| regex::Regex::new(r#"\bsrcset="[^"]*?(https://i\.vimeocdn\.com/video/[^\s",]+)\s+2x"#).unwrap());
+    let img_src_re =
+        IMG_SRC_RE.get_or_init(|| regex::Regex::new(r#"\bsrc="(https://i\.vimeocdn\.com/video/[^"]+)""#).unwrap());
+    let og_img_re = OG_IMG_RE.get_or_init(|| {
+        regex::Regex::new(
+            r#"(?is)<meta\b[^>]*\b(?:property|name)=["'](?:og:image|twitter:image)["'][^>]*\bcontent=["']([^"']+)["']"#,
+        )
+        .unwrap()
+    });
+
+    let mut by_id = HashMap::new();
+    for cap in clip_li_re.captures_iter(html) {
+        let vid = cap[1].to_string();
+        let body = &cap[2];
+        let thumb = srcset_2x_re
+            .captures(body)
+            .or_else(|| img_src_re.captures(body))
+            .map(|c| unescape_html_attr(&c[1]));
+        if let Some(url) = thumb {
+            by_id.insert(vid, url);
+        }
+    }
+    let og_thumb = og_img_re
+        .captures(html)
+        .map(|c| unescape_html_attr(&c[1]))
+        .filter(|u| u.starts_with("http://") || u.starts_with("https://"));
+    (by_id, og_thumb)
+}
+
+fn extract_vimeo_entry_id(entry: &crate::models::PlaylistEntry) -> Option<String> {
+    let trimmed_id = entry.id.trim();
+    if !trimmed_id.is_empty() {
+        return Some(trimmed_id.to_string());
+    }
+    entry
+        .url
+        .split(['/', '?', '#'])
+        .rfind(|seg| !seg.is_empty() && seg.bytes().all(|b| b.is_ascii_digit()))
+        .map(str::to_string)
+}
+
+async fn fetch_single_video_thumbnail_via_ytdlp(
+    entry_url: &str,
+    ytdlp_exe: &Path,
+    options: &DownloadOptions,
+) -> Option<String> {
+    let mut single_opts = options.clone();
+    single_opts.playlist_mode = crate::config::PlaylistMode::SingleVideo;
+    let mut args = build_probe_args(entry_url, &single_opts);
+    args.retain(|a| a != "--flat-playlist");
+
+    let mut cmd = Command::new(ytdlp_exe);
+    configure_subprocess(&mut cmd);
+    cmd.args(&args).stdout(Stdio::piped()).stderr(Stdio::piped());
+
+    let output = cmd.output().await.ok()?;
+    if !output.status.success() || output.stdout.is_empty() {
+        return None;
+    }
+    let value: serde_json::Value = serde_json::from_slice(&output.stdout).ok()?;
+    VideoInfo::from_ytdlp_json(&value, entry_url).ok()?.thumbnail
+}
+
+async fn enrich_vimeo_playlist(info: &mut VideoInfo, url: &str, ytdlp_exe: &Path, options: &DownloadOptions) {
+    if let Some(client) = build_vimeo_http_client(options) {
+        if let Some(rss_url) = vimeo_playlist_rss_url(url)
+            && let Ok(resp) = client.get(&rss_url).send().await
+            && let Ok(ok_resp) = resp.error_for_status()
+            && let Ok(xml) = ok_resp.text().await
+        {
+            let rss_meta = parse_vimeo_rss_metadata(&xml);
+            for entry in &mut info.entries {
+                if let Some(vid) = extract_vimeo_entry_id(entry)
+                    && let Some(meta) = rss_meta.get(&vid)
+                {
+                    if entry.thumbnail.is_none() {
+                        entry.thumbnail = meta.thumbnail.clone();
+                    }
+                    if entry.duration.is_none() {
+                        entry.duration = meta.duration;
+                    }
+                }
+            }
+        }
+
+        if (info.thumbnail.is_none() || info.entries.iter().any(|e| e.thumbnail.is_none()))
+            && let Ok(resp) = client.get(url).send().await
+            && let Ok(ok_resp) = resp.error_for_status()
+            && let Ok(html) = ok_resp.text().await
+        {
+            let (html_thumbs, og_thumb) = parse_vimeo_html_thumbnails(&html);
+            for entry in &mut info.entries {
+                if entry.thumbnail.is_none()
+                    && let Some(vid) = extract_vimeo_entry_id(entry)
+                    && let Some(thumb) = html_thumbs.get(&vid)
+                {
+                    entry.thumbnail = Some(thumb.clone());
+                }
+            }
+            if info.thumbnail.is_none() {
+                info.thumbnail = info.entries.iter().find_map(|e| e.thumbnail.clone()).or(og_thumb);
+            }
+        }
+    }
+
+    if info.thumbnail.is_none() {
+        info.thumbnail = info.entries.iter().find_map(|e| e.thumbnail.clone());
+    }
+
+    // Fallback for cookie-gated/showcase Vimeo playlists where unauthenticated HTTP returned no thumbnails:
+    // probe only the first entry so the playlist card still receives a cover quickly.
+    if info.thumbnail.is_none()
+        && let Some(first_entry) = info.entries.first_mut()
+        && let Some(thumb) = fetch_single_video_thumbnail_via_ytdlp(&first_entry.url, ytdlp_exe, options).await
+    {
+        if first_entry.thumbnail.is_none() {
+            first_entry.thumbnail = Some(thumb.clone());
+        }
+        info.thumbnail = Some(thumb);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -748,5 +1022,98 @@ You might want to use a VPN or a proxy server (with --proxy) to workaround.\n";
         assert!(formatted.contains("受版权/地区限制"));
         assert!(formatted.contains("ERROR: [BiliBiliBangumi] ep267851"));
         assert!(!formatted.starts_with("You might want"));
+    }
+
+    #[test]
+    fn formats_drm_protected_error_with_clear_chinese_reason() {
+        let drm_err = "ERROR: This format is DRM protected; Try selecting another format with --format or add --check-formats to automatically fallback to the next best format";
+        let formatted_line = format_ytdlp_primary_error(drm_err, drm_err);
+        assert!(formatted_line.starts_with("受数字版权加密保护，无法直接下载"));
+        assert!(formatted_line.ends_with(drm_err));
+        assert_eq!(formatted_line.lines().count(), 2);
+
+        let stderr = format!("[hlsnative] Downloading m3u8 manifest\n{drm_err}\n");
+        let formatted_stderr = format_ytdlp_stderr_error(&stderr, Some(1));
+        assert_eq!(formatted_stderr, formatted_line);
+
+        let unrelated = "ERROR: HTTP Error 404: Not Found";
+        assert_eq!(format_ytdlp_primary_error(unrelated, unrelated), unrelated);
+    }
+
+    #[test]
+    fn formats_vimeo_and_youtube_login_errors_with_chinese_prefix_line() {
+        let vimeo_err = "ERROR: [vimeo] 1237618682: The web client only works when logged-in. Use --cookies, --cookies-from-browser, --username and --password, --netrc-cmd, or --netrc (vimeo) to provide account credentials.";
+        let formatted_vimeo = format_ytdlp_stderr_error(vimeo_err, Some(1));
+        assert_eq!(
+            formatted_vimeo,
+            format!("请先用 Firefox 登录 vimeo.com 后再试\n{vimeo_err}")
+        );
+        // Must remain eligible for Firefox auto-retry even after formatting.
+        assert!(crate::command_builder::can_auto_retry_with_firefox_cookies(
+            "https://vimeo.com/1237618682",
+            &formatted_vimeo,
+            &DownloadOptions::default(),
+        ));
+
+        let yt_err = "ERROR: [youtube] abc: Sign in to confirm you're not a bot.";
+        let formatted_yt = format_ytdlp_stderr_error(yt_err, Some(1));
+        assert_eq!(
+            formatted_yt,
+            format!("请先用 Firefox 登录 www.youtube.com 后再试\n{yt_err}")
+        );
+        assert!(crate::command_builder::can_auto_retry_with_firefox_cookies(
+            "https://www.youtube.com/watch?v=abc",
+            &formatted_yt,
+            &DownloadOptions::default(),
+        ));
+    }
+
+    #[test]
+    fn resolves_vimeo_rss_and_parses_thumbnails_from_rss_and_html() {
+        assert_eq!(
+            vimeo_playlist_rss_url("https://vimeo.com/groups/226346"),
+            Some("https://vimeo.com/groups/226346/videos/rss".to_string())
+        );
+        assert_eq!(
+            vimeo_playlist_rss_url("https://vimeo.com/channels/staffpicks/videos"),
+            Some("https://vimeo.com/channels/staffpicks/videos/rss".to_string())
+        );
+        assert_eq!(vimeo_playlist_rss_url("https://vimeo.com/76979871"), None);
+        assert_eq!(vimeo_playlist_rss_url("https://www.youtube.com/playlist?list=PL1"), None);
+
+        let rss = r#"<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:media="http://search.yahoo.com/mrss/">
+<channel>
+<item><link>https://vimeo.com/groups/226346/videos/114587678</link><guid isPermaLink="false">tag:vimeo,2014-12-17:clip114587678</guid><media:content medium="video" duration="15"><media:thumbnail height="540" width="960" url="https://i.vimeocdn.com/video/500311718-abc-d_960?region=us&amp;foo=1"/></media:content></item>
+</channel></rss>"#;
+        let parsed_rss = parse_vimeo_rss_metadata(rss);
+        assert_eq!(
+            parsed_rss.get("114587678"),
+            Some(&VimeoFeedEntryMeta {
+                thumbnail: Some("https://i.vimeocdn.com/video/500311718-abc-d_960?region=us&foo=1".to_string()),
+                duration: Some(15.0),
+            })
+        );
+
+        let html = r#"
+<meta property="og:image" content="https://i.vimeocdn.com/video/cover.jpg?a=1&amp;b=2" />
+<li id="clip_97326138" data-position="2">
+  <a href="/groups/226346/videos/97326138" title="Stand Out">
+    <img src="https://i.vimeocdn.com/video/477661284-d_295x166?region=us" srcset="https://i.vimeocdn.com/video/477661284-d_590x332?region=us 2x" alt="">
+  </a>
+</li>
+<li id="clip_80407516" data-position="5">
+  <img src="https://i.vimeocdn.com/video/456320964-d_295x166?region=us" alt="">
+</li>"#;
+        let (parsed_html, og) = parse_vimeo_html_thumbnails(html);
+        assert_eq!(
+            parsed_html.get("97326138").map(String::as_str),
+            Some("https://i.vimeocdn.com/video/477661284-d_590x332?region=us")
+        );
+        assert_eq!(
+            parsed_html.get("80407516").map(String::as_str),
+            Some("https://i.vimeocdn.com/video/456320964-d_295x166?region=us")
+        );
+        assert_eq!(og.as_deref(), Some("https://i.vimeocdn.com/video/cover.jpg?a=1&b=2"));
     }
 }
