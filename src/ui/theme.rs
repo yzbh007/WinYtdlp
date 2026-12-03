@@ -301,9 +301,14 @@ pub fn adaptive_thumb_size(ctx: &egui::Context, uri: &str, max_size: Vec2, min_w
     max_size
 }
 
-/// Compact copy-to-clipboard icon button placed beside URLs; switches to a checkmark for 1 second after click.
-pub fn url_copy_icon_button(ui: &mut egui::Ui, palette: Palette, id_salt: impl std::hash::Hash) -> bool {
-    let id = egui::Id::new(("url_copy_btn", id_salt));
+fn copy_icon_button(
+    ui: &mut egui::Ui,
+    palette: Palette,
+    id_salt: impl std::hash::Hash,
+    hover_text: &str,
+    tooltip_on_left: bool,
+) -> bool {
+    let id = egui::Id::new(("copy_icon_btn", id_salt));
     let now = ui.ctx().input(|i| i.time);
     let copied_until = ui.ctx().data_mut(|d| d.get_temp::<f64>(id));
     let is_copied = copied_until.is_some_and(|until| until > now);
@@ -322,7 +327,7 @@ pub fn url_copy_icon_button(ui: &mut egui::Ui, palette: Palette, id_salt: impl s
     let resp = if is_copied {
         resp
     } else {
-        resp.on_hover_text("复制链接")
+        resp.on_hover_text(hover_text)
     };
 
     let painter = ui.painter();
@@ -338,20 +343,26 @@ pub fn url_copy_icon_button(ui: &mut egui::Ui, palette: Palette, id_salt: impl s
             stroke,
         );
 
-        egui::Area::new(id.with("copied_tooltip"))
+        let mut area = egui::Area::new(id.with("copied_tooltip"))
             .order(egui::Order::Tooltip)
-            .interactable(false)
-            .fixed_pos(Pos2::new(rect.right() + 6.0, rect.center().y - 11.0))
-            .show(ui.ctx(), |ui| {
-                egui::Frame::NONE
-                    .fill(palette.bg_card_elevated)
-                    .stroke(Stroke::new(1.0_f32, palette.border))
-                    .corner_radius(CornerRadius::same(5))
-                    .inner_margin(egui::Margin::symmetric(7, 3))
-                    .show(ui, |ui| {
-                        ui.label(egui::RichText::new("已复制").size(11.5).color(palette.success));
-                    });
-            });
+            .interactable(false);
+        if tooltip_on_left {
+            area = area
+                .pivot(egui::Align2::RIGHT_CENTER)
+                .fixed_pos(Pos2::new(rect.left() - 6.0, rect.center().y));
+        } else {
+            area = area.fixed_pos(Pos2::new(rect.right() + 6.0, rect.center().y - 11.0));
+        }
+        area.show(ui.ctx(), |ui| {
+            egui::Frame::NONE
+                .fill(palette.bg_card_elevated)
+                .stroke(Stroke::new(1.0_f32, palette.border))
+                .corner_radius(CornerRadius::same(5))
+                .inner_margin(egui::Margin::symmetric(7, 3))
+                .show(ui, |ui| {
+                    ui.label(egui::RichText::new("已复制").size(11.5).color(palette.success));
+                });
+        });
     } else {
         let color = if resp.hovered() {
             palette.accent
@@ -381,6 +392,139 @@ pub fn url_copy_icon_button(ui: &mut egui::Ui, palette: Palette, id_salt: impl s
     } else {
         false
     }
+}
+
+/// Compact copy-to-clipboard icon button placed beside URLs; switches to a checkmark for 1 second after click.
+pub fn url_copy_icon_button(ui: &mut egui::Ui, palette: Palette, id_salt: impl std::hash::Hash) -> bool {
+    copy_icon_button(ui, palette, ("url", id_salt), "复制链接", false)
+}
+
+/// Render a structured Fluent-style error banner separating a user-friendly headline
+/// from optional raw technical details, with a compact copy button. Returns `true` when copied.
+pub fn render_error_banner(
+    ui: &mut egui::Ui,
+    palette: Palette,
+    badge_label: &str,
+    message: &str,
+    id_salt: impl std::hash::Hash,
+) -> bool {
+    let trimmed = message.trim();
+    let (headline, detail) = match trimmed.split_once('\n') {
+        Some((first, rest)) => {
+            let first = first.trim();
+            let rest = rest.trim();
+            if first.is_empty() {
+                (rest, None)
+            } else if rest.is_empty() {
+                (first, None)
+            } else {
+                (first, Some(rest))
+            }
+        }
+        None => (trimmed, None),
+    };
+
+    let (bg, border, detail_bg, detail_border, badge_bg) = if palette.dark {
+        (
+            Color32::from_rgb(42, 24, 29),
+            Color32::from_rgb(112, 48, 56),
+            Color32::from_rgb(24, 20, 27),
+            Color32::from_rgb(76, 40, 48),
+            palette.danger.gamma_multiply(0.20),
+        )
+    } else {
+        (
+            Color32::from_rgb(254, 246, 246),
+            Color32::from_rgb(242, 198, 198),
+            Color32::from_rgb(255, 255, 255),
+            Color32::from_rgb(236, 212, 212),
+            palette.danger.gamma_multiply(0.14),
+        )
+    };
+
+    let mut copied = false;
+    let frame_resp = egui::Frame::NONE
+        .fill(bg)
+        .stroke(Stroke::new(1.0_f32, border))
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(Margin {
+            left: 18,
+            right: 12,
+            top: 10,
+            bottom: 10,
+        })
+        .show(ui, |ui| {
+            let inner_w = ui.available_width().max(120.0);
+            ui.set_width(inner_w);
+            ui.set_max_width(inner_w);
+
+            ui.horizontal_top(|ui| {
+                ui.set_width(inner_w);
+                ui.set_max_width(inner_w);
+
+                badge(ui, badge_label, palette.danger, badge_bg);
+
+                let reserve_right = 18.0 + ui.spacing().item_spacing.x;
+                let text_w = (ui.available_width() - reserve_right).max(60.0);
+                ui.vertical(|ui| {
+                    ui.set_width(text_w);
+                    ui.set_max_width(text_w);
+                    let headline_text = if detail.is_some() {
+                        egui::RichText::new(headline)
+                            .size(13.5)
+                            .strong()
+                            .color(palette.text_primary)
+                    } else if headline.starts_with("ERROR:") {
+                        egui::RichText::new(headline).size(12.5).color(palette.text_primary)
+                    } else {
+                        egui::RichText::new(headline)
+                            .size(13.5)
+                            .strong()
+                            .color(palette.text_primary)
+                    };
+                    ui.add(egui::Label::new(headline_text).wrap());
+                });
+
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
+                    if copy_icon_button(ui, palette, ("error", id_salt), "复制错误信息", true) {
+                        copied = true;
+                    }
+                });
+            });
+
+            if let Some(detail_text) = detail {
+                ui.add_space(6.0);
+                egui::Frame::NONE
+                    .fill(detail_bg)
+                    .stroke(Stroke::new(1.0_f32, detail_border))
+                    .corner_radius(CornerRadius::same(7))
+                    .inner_margin(Margin::symmetric(10, 7))
+                    .show(ui, |ui| {
+                        let detail_w = ui.available_width().max(60.0);
+                        ui.set_width(detail_w);
+                        ui.set_max_width(detail_w);
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(detail_text)
+                                    .monospace()
+                                    .size(11.5)
+                                    .color(palette.text_secondary),
+                            )
+                            .wrap(),
+                        );
+                    });
+            }
+        });
+
+    let rect = frame_resp.response.rect;
+    let stripe_rect = Rect::from_min_max(
+        Pos2::new(rect.left() + 7.0, rect.top() + 8.0),
+        Pos2::new(rect.left() + 10.5, rect.bottom() - 8.0),
+    );
+    ui.painter()
+        .rect_filled(stripe_rect, CornerRadius::same(2), palette.danger);
+
+    copied
 }
 
 pub fn custom_progress_bar(ui: &mut egui::Ui, palette: Palette, percent: f32, bar_color: Color32, overlay_text: &str) {

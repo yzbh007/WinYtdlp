@@ -1,0 +1,1 @@
+生成 Git 提交信息时，请使用简体中文，并遵循 Conventional Commits 规范（格式：type(scope): 简短描述）。

@@ -773,6 +773,18 @@ pub fn is_supported_clipboard_media_url(url: &str) -> bool {
         .split(':')
         .next()
         .unwrap_or("");
+    let req_path = path_part.split_once('/').map(|(_, p)| p).unwrap_or("");
+
+    if matches!(host, "ted.com" | "www.ted.com" | "embed.ted.com")
+        && (req_path
+            .strip_prefix("talks/")
+            .is_some_and(|rest| !rest.trim_matches('/').is_empty())
+            || req_path
+                .strip_prefix("playlists/")
+                .is_some_and(|rest| !rest.trim_matches('/').is_empty()))
+    {
+        return true;
+    }
 
     const VIDEO_DOMAINS: &[&str] = &[
         "youtube.com",
@@ -851,6 +863,22 @@ mod tests {
         ));
         assert!(!is_supported_clipboard_media_url(
             "https://kaisery.github.io/trpl-zh-cn/ch07-04-bringing-paths-into-scope-with-the-use-keyword.html"
+        ));
+        assert!(is_supported_clipboard_media_url(
+            "https://www.ted.com/talks/candace_parker_how_to_break_down_barriers_and_not_accept_limits"
+        ));
+        assert!(is_supported_clipboard_media_url(
+            "https://embed.ted.com/talks/ken_robinson_says_schools_kill_creativity"
+        ));
+        assert!(is_supported_clipboard_media_url(
+            "https://www.ted.com/playlists/171/the_most_popular_talks_of_all"
+        ));
+        assert!(!is_supported_clipboard_media_url("https://www.ted.com/talks"));
+        assert!(!is_supported_clipboard_media_url(
+            "https://www.ted.com/about/our-organization"
+        ));
+        assert!(!is_supported_clipboard_media_url(
+            "https://ideas.ted.com/how-to-build-a-better-habit/"
         ));
     }
 

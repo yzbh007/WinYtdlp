@@ -6,8 +6,8 @@ use uuid::Uuid;
 use crate::models::{DownloadTask, EngineKind, TaskStatus, format_bytes, format_duration, format_eta, format_speed};
 use crate::ui::theme::{
     Palette, adaptive_thumb_size, badge, card_frame, custom_progress_bar, danger_button, danger_button_enabled,
-    elevated_card_frame, primary_button, secondary_button, secondary_button_enabled, speed_sparkline,
-    url_copy_icon_button,
+    elevated_card_frame, primary_button, render_error_banner, secondary_button, secondary_button_enabled,
+    speed_sparkline, url_copy_icon_button,
 };
 
 pub enum QueueAction {
@@ -22,6 +22,7 @@ pub enum QueueAction {
     RetryAllFailed,
     ClearCompleted,
     CopyUrl(String),
+    CopyError(String),
     CopyCommand(String),
     CopyLogs(String),
     OpenFile(PathBuf),
@@ -562,20 +563,9 @@ pub fn render_queue_tab(
                 }
                 TaskStatus::Failed(err) => {
                     ui.add_space(6.0);
-                    egui::Frame::NONE
-                        .fill(palette.danger.gamma_multiply(0.10))
-                        .stroke(Stroke::new(1.0_f32, palette.danger.gamma_multiply(0.40)))
-                        .corner_radius(CornerRadius::same(8))
-                        .inner_margin(egui::Margin::symmetric(10, 8))
-                        .show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(err).size(12.0).color(palette.danger),
-                                )
-                                .wrap(),
-                            );
-                        });
+                    if render_error_banner(ui, palette, "失败原因", err, ("queue_err", task.id)) {
+                        actions.push(QueueAction::CopyError(err.clone()));
+                    }
                 }
                 _ => {}
             }

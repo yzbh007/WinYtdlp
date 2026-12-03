@@ -98,53 +98,72 @@ pub async fn probe_media(url: &str, options: &DownloadOptions, ytdlp_path: Optio
     )
 }
 
-const GEO_RESTRICTED_PREFIX: &str =
-    "受版权/地区限制，当前网络所在地区无法观看（可在「进阶配置」中设置对应地区的代理）";
+const GEO_RESTRICTED_PREFIX: &str = "受版权/地区限制，当前网络 IP 或所在地区无法观看";
 const DRM_PROTECTED_PREFIX: &str =
     "受数字版权加密保护，无法直接下载（若该视频有其他未加密清晰度，可尝试更换格式后再试）";
 const YOUTUBE_BOT_LOGIN_PREFIX: &str = "请先用 Firefox 登录 www.youtube.com 后再试";
 const VIMEO_LOGIN_PREFIX: &str = "请先用 Firefox 登录 vimeo.com 后再试";
+const VIDEO_UNAVAILABLE_PREFIX: &str = "该视频已失效、被删除或设为私密，无法获取";
 
-/// Prepend a clear Chinese explanation before known `yt-dlp` error messages (such as geo-restriction, DRM,
-/// or site login prompts) while keeping the original error line intact underneath.
+fn with_chinese_prefix(primary_err: &str, prefix: &str) -> String {
+    if primary_err.starts_with(prefix) {
+        primary_err.to_string()
+    } else {
+        format!("{prefix}\n{primary_err}")
+    }
+}
+
+/// Prepend a concise Chinese explanation before known extractor/download error messages
+/// (login prompts, DRM, geo/IP restrictions, unavailable/deleted/private videos) while keeping
+/// the original error line intact underneath.
 pub fn format_ytdlp_primary_error(primary_err: &str, context: &str) -> String {
     let lower = context.to_ascii_lowercase();
-    let is_geo_restricted = lower.contains("use a vpn or a proxy")
-        || lower.contains("georestricted")
-        || lower.contains("not available in your")
-        || context.contains("地区无法观看")
-        || context.contains("根据版权方要求");
-
-    if is_geo_restricted {
-        return if primary_err.starts_with(GEO_RESTRICTED_PREFIX) {
-            primary_err.to_string()
-        } else {
-            format!("{GEO_RESTRICTED_PREFIX}\n{primary_err}")
-        };
-    }
-
-    if lower.contains("drm protected") {
-        return if primary_err.starts_with(DRM_PROTECTED_PREFIX) {
-            primary_err.to_string()
-        } else {
-            format!("{DRM_PROTECTED_PREFIX}\n{primary_err}")
-        };
-    }
 
     if is_youtube_bot_check_error(context) {
-        return if primary_err.starts_with(YOUTUBE_BOT_LOGIN_PREFIX) {
-            primary_err.to_string()
-        } else {
-            format!("{YOUTUBE_BOT_LOGIN_PREFIX}\n{primary_err}")
-        };
+        return with_chinese_prefix(primary_err, YOUTUBE_BOT_LOGIN_PREFIX);
     }
 
     if is_vimeo_login_required_error(context) {
-        return if primary_err.starts_with(VIMEO_LOGIN_PREFIX) {
-            primary_err.to_string()
-        } else {
-            format!("{VIMEO_LOGIN_PREFIX}\n{primary_err}")
-        };
+        return with_chinese_prefix(primary_err, VIMEO_LOGIN_PREFIX);
+    }
+
+    if lower.contains("drm protected") {
+        return with_chinese_prefix(primary_err, DRM_PROTECTED_PREFIX);
+    }
+
+    if lower.contains("this video may be deleted") {
+        return with_chinese_prefix(primary_err, VIDEO_UNAVAILABLE_PREFIX);
+    }
+
+    let is_geo_or_ip_restricted = lower.contains("your ip address is blocked")
+        || lower.contains("use a vpn or a proxy")
+        || lower.contains("georestricted")
+        || lower.contains("geo-restricted")
+        || lower.contains("not available in your")
+        || lower.contains("not made this video available in your")
+        || lower.contains("blocked in your country")
+        || lower.contains("blocked it in your country")
+        || lower.contains("restrictions on copyright areas")
+        || context.contains("地区无法观看")
+        || context.contains("根据版权方要求");
+    if is_geo_or_ip_restricted {
+        return with_chinese_prefix(primary_err, GEO_RESTRICTED_PREFIX);
+    }
+
+    let is_video_unavailable = lower.contains("video unavailable")
+        || lower.contains("this video is unavailable")
+        || lower.contains("this video is not available")
+        || lower.contains("this content isn't available")
+        || lower.contains("this content is not available")
+        || lower.contains("this video has been removed")
+        || lower.contains("video has been removed")
+        || lower.contains("this video is no longer available")
+        || lower.contains("playlist is no longer available")
+        || lower.contains("private video")
+        || lower.contains("this video is private")
+        || lower.contains("account associated with this video has been terminated");
+    if is_video_unavailable {
+        return with_chinese_prefix(primary_err, VIDEO_UNAVAILABLE_PREFIX);
     }
 
     primary_err.to_string()
@@ -1039,6 +1058,30 @@ You might want to use a VPN or a proxy server (with --proxy) to workaround.\n";
         let unrelated = "ERROR: HTTP Error 404: Not Found";
         assert_eq!(format_ytdlp_primary_error(unrelated, unrelated), unrelated);
     }
+
+    #[test]
+    fn formats_geo_ip_block_and_unavailable_errors_concisely_across_sites() {
+        let tiktok_ip_err =
+            "ERROR: [TikTok] 7206382937372134662: Your IP address is blocked from accessing this post";
+        let yt_geo =
+            "ERROR: [youtube] abc: Video unavailable. The uploader has not made this video available in your country.";
+        for raw in [tiktok_ip_err, yt_geo] {
+            let formatted = format_ytdlp_stderr_error(raw, Some(1));
+            assert_eq!(formatted, format!("{GEO_RESTRICTED_PREFIX}\n{raw}"));
+            assert!(!formatted.contains("yt-dlp"));
+        }
+
+        let yt_unavail = "ERROR: [youtube] 00000000000: This video is unavailable";
+        let yt_removed = "ERROR: [youtube] abc: Video unavailable. This video has been removed by the uploader";
+        let yt_private = "ERROR: [youtube] abc: Video unavailable. This video is private";
+        let bili_deleted = "ERROR: [BiliBili] BV1xx411c7mD: This video may be deleted or geo-restricted. You might want to try a VPN or a proxy server (with --proxy)";
+        for raw in [yt_unavail, yt_removed, yt_private, bili_deleted] {
+            let formatted = format_ytdlp_stderr_error(raw, Some(1));
+            assert_eq!(formatted, format!("{VIDEO_UNAVAILABLE_PREFIX}\n{raw}"));
+            assert!(!formatted.contains("yt-dlp"));
+        }
+    }
+
 
     #[test]
     fn formats_vimeo_and_youtube_login_errors_with_chinese_prefix_line() {

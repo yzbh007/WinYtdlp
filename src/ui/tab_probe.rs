@@ -9,7 +9,7 @@ use crate::models::{
 };
 use crate::ui::theme::{
     Palette, adaptive_thumb_size, badge, card_frame, elevated_card_frame, primary_button, primary_button_enabled,
-    secondary_button, secondary_button_enabled, square_checkbox,
+    render_error_banner, secondary_button, secondary_button_enabled, square_checkbox,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -52,6 +52,7 @@ pub enum ProbeAction {
         info: Box<VideoInfo>,
         options: Box<DownloadOptions>,
     },
+    CopyError(String),
     ShowToast(String),
     OpenToolbox,
 }
@@ -496,20 +497,9 @@ pub fn render_probe_tab(
     }
 
     if let Some(err) = &state.probe_error {
-        card_frame(palette).show(ui, |ui| {
-            let card_w = ui.available_width();
-            ui.set_width(card_w);
-            ui.set_max_width(card_w);
-            ui.horizontal(|ui| {
-                badge(ui, "解析失败", palette.danger, palette.danger.gamma_multiply(0.15));
-                let text_w = ui.available_width().max(120.0);
-                ui.vertical(|ui| {
-                    ui.set_width(text_w);
-                    ui.set_max_width(text_w);
-                    ui.add(egui::Label::new(RichText::new(err).color(palette.danger)).wrap());
-                });
-            });
-        });
+        if render_error_banner(ui, palette, "解析失败", err, "probe_err") {
+            actions.push(ProbeAction::CopyError(err.clone()));
+        }
         ui.add_space(10.0);
     } else if let Some(info) = &mut state.probed_info {
         render_probed_info(
@@ -1257,6 +1247,44 @@ mod tests {
             max_content_w <= panel_w + 1.0,
             "probe tab overflowed panel width: {max_content_w} > {panel_w}"
         );
+    }
+
+    #[test]
+    fn probe_error_banner_splits_and_wraps_multiline_error_in_both_themes() {
+        for dark in [false, true] {
+            let ctx = egui::Context::default();
+            let palette = Palette::from_dark(dark);
+            let mut state = ProbeTabState {
+                probe_error: Some(
+                    "请先用 Firefox 登录 vimeo.com 后再试\nERROR: [vimeo] 1237618682: The web client only works when logged-in. https://example.com/?token=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                        .to_string(),
+                ),
+                ..Default::default()
+            };
+            let defaults = DownloadOptions::default();
+
+            let panel_w = 720.0_f32;
+            let mut max_content_w = 0.0_f32;
+            let _ = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(panel_w, 800.0))),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show_inside(ctx, |ui| {
+                        let resp = ui.vertical(|ui| {
+                            let _ = render_probe_tab(ui, palette, &mut state, &defaults, &[], true);
+                        });
+                        max_content_w = resp.response.rect.width();
+                    });
+                },
+            );
+
+            assert!(
+                max_content_w <= panel_w + 1.0,
+                "multiline error banner overflowed panel width (dark={dark}): {max_content_w} > {panel_w}"
+            );
+        }
     }
 
     #[test]

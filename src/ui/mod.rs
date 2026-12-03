@@ -959,6 +959,9 @@ impl WinYtdlpApp {
                     }
                     self.enqueue_playlist_selected(*info, task_opts);
                 }
+                ProbeAction::CopyError(err) => {
+                    self.copy_to_clipboard_raw(&err, true);
+                }
                 ProbeAction::ShowToast(msg) => {
                     self.show_toast(msg);
                 }
@@ -1124,6 +1127,9 @@ impl WinYtdlpApp {
                 }
                 QueueAction::CopyUrl(url) => {
                     self.copy_to_clipboard_raw(&url, false);
+                }
+                QueueAction::CopyError(err) => {
+                    self.copy_to_clipboard_raw(&err, true);
                 }
                 QueueAction::CopyCommand(cmd) => {
                     self.copy_to_clipboard(&cmd, "已复制任务命令");
