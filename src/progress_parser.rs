@@ -169,11 +169,7 @@ pub fn parse_ytdlp_line(raw_line: &str) -> ParsedLine {
         return ParsedLine::Stage("正在解析视频流信息...".to_string());
     }
 
-    let tail = line
-        .rsplit('\r')
-        .map(str::trim)
-        .find(|s| !s.is_empty())
-        .unwrap_or(line);
+    let tail = line.rsplit('\r').map(str::trim).find(|s| !s.is_empty()).unwrap_or(line);
     if let Some(caps) = ffmpeg_progress_re().captures(tail)
         && let Some(downloaded_bytes) = caps
             .get(1)
@@ -295,10 +291,7 @@ fn parse_eta_str(raw: &str) -> Option<u64> {
     if clean.eq_ignore_ascii_case("unknown") || clean.is_empty() {
         return None;
     }
-    let nums: Vec<u64> = clean
-        .split(':')
-        .filter_map(|p| p.parse::<u64>().ok())
-        .collect();
+    let nums: Vec<u64> = clean.split(':').filter_map(|p| p.parse::<u64>().ok()).collect();
     match nums.as_slice() {
         [s] => Some(*s),
         [m, s] => Some(m * 60 + s),
@@ -353,7 +346,8 @@ mod tests {
             other => panic!("unexpected parsed variant: {other:?}"),
         }
 
-        let move_line = r#"[MoveFiles] Moving file "C:\Downloads\.winytdlp_tmp\123\demo.mp4" to "C:\Downloads\demo.mp4""#;
+        let move_line =
+            r#"[MoveFiles] Moving file "C:\Downloads\.winytdlp_tmp\123\demo.mp4" to "C:\Downloads\demo.mp4""#;
         match parse_ytdlp_line(move_line) {
             ParsedLine::Destination(path) => {
                 assert_eq!(path, PathBuf::from(r"C:\Downloads\demo.mp4"));

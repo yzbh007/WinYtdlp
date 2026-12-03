@@ -1,8 +1,6 @@
 use std::path::Path;
 
-use crate::config::{
-    CookieBrowser, DownloadOptions, OverwriteMode, PlaylistMode, QualityPreset, SponsorBlockMode,
-};
+use crate::config::{CookieBrowser, DownloadOptions, OverwriteMode, PlaylistMode, QualityPreset, SponsorBlockMode};
 use crate::models::{extract_url_query_param, has_list_param};
 
 /// Internal marker prefix used with `--progress-template` for structured telemetry parsing.
@@ -199,11 +197,7 @@ pub fn is_youtube_bot_check_error(err: &str) -> bool {
 }
 
 /// Return `true` when a failed YouTube operation without cookies should auto-retry with Firefox cookies.
-pub fn can_auto_retry_with_firefox_cookies(
-    url: &str,
-    err: &str,
-    options: &DownloadOptions,
-) -> bool {
+pub fn can_auto_retry_with_firefox_cookies(url: &str, err: &str, options: &DownloadOptions) -> bool {
     is_youtube_url(url)
         && is_youtube_bot_check_error(err)
         && options.cookie_browser == CookieBrowser::None
@@ -216,9 +210,9 @@ pub fn append_youtube_js_runtime_args(args: &mut Vec<String>, url: &str, extra_a
     if !is_youtube_url(url) {
         return;
     }
-    let user_specified = extra_args.iter().any(|a| {
-        a == "--js-runtimes" || a.starts_with("--js-runtimes=") || a == "--no-js-runtimes"
-    });
+    let user_specified = extra_args
+        .iter()
+        .any(|a| a == "--js-runtimes" || a.starts_with("--js-runtimes=") || a == "--no-js-runtimes");
     if !user_specified && let Some(rt) = detect_js_runtime() {
         args.push("--js-runtimes".to_string());
         args.push(rt.to_string());
@@ -235,11 +229,7 @@ fn append_domain_default_args(args: &mut Vec<String>, url: &str, extra_args: &[S
     };
 
     const BILIBILI_DOMAINS: &[&str] = &["bilibili.com", "b23.tv", "bilivideo.com"];
-    if BILIBILI_DOMAINS
-        .iter()
-        .any(|d| host_matches_domain(&host, d))
-        && !has_add_header(extra_args, "range")
-    {
+    if BILIBILI_DOMAINS.iter().any(|d| host_matches_domain(&host, d)) && !has_add_header(extra_args, "range") {
         args.push("--add-headers".to_string());
         args.push("Range:bytes=0-".to_string());
     }
@@ -249,10 +239,7 @@ fn append_format_args(args: &mut Vec<String>, options: &DownloadOptions) {
     match options.quality_preset {
         QualityPreset::BestMp4 => {
             args.push("-f".to_string());
-            args.push(
-                "bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4] / bv*[ext!=fmp4]+ba[ext!=fmp4]/b[ext!=fmp4]"
-                    .to_string(),
-            );
+            args.push("bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4] / bv*[ext!=fmp4]+ba[ext!=fmp4]/b[ext!=fmp4]".to_string());
             args.push("--merge-output-format".to_string());
             args.push("mp4".to_string());
             args.push("--remux-video".to_string());
@@ -267,8 +254,7 @@ fn append_format_args(args: &mut Vec<String>, options: &DownloadOptions) {
         QualityPreset::Compat1080p => {
             args.push("-f".to_string());
             args.push(
-                "bv*[height<=1080][vcodec^=avc]+ba[acodec^=mp4a]/b[height<=1080][ext!=fmp4]/b[ext!=fmp4]"
-                    .to_string(),
+                "bv*[height<=1080][vcodec^=avc]+ba[acodec^=mp4a]/b[height<=1080][ext!=fmp4]/b[ext!=fmp4]".to_string(),
             );
             args.push("--merge-output-format".to_string());
             args.push("mp4".to_string());
@@ -302,10 +288,7 @@ fn append_format_args(args: &mut Vec<String>, options: &DownloadOptions) {
                 args.push("-f".to_string());
                 args.push(expr.to_string());
             } else {
-                match (
-                    &options.selected_video_format_id,
-                    &options.selected_audio_format_id,
-                ) {
+                match (&options.selected_video_format_id, &options.selected_audio_format_id) {
                     (Some(v), Some(a)) => {
                         args.push("-f".to_string());
                         args.push(format!("{v}+{a}"));
@@ -387,20 +370,14 @@ fn append_output_args(args: &mut Vec<String>, options: &DownloadOptions, url: &s
     }
 }
 
-fn append_subtitle_metadata_args(
-    args: &mut Vec<String>,
-    options: &DownloadOptions,
-    has_ffmpeg: bool,
-) {
+fn append_subtitle_metadata_args(args: &mut Vec<String>, options: &DownloadOptions, has_ffmpeg: bool) {
     if options.write_subs {
         args.push("--write-subs".to_string());
     }
     if options.write_auto_subs {
         args.push("--write-auto-subs".to_string());
     }
-    if (options.write_subs || options.write_auto_subs || options.embed_subs)
-        && !options.sub_langs.trim().is_empty()
-    {
+    if (options.write_subs || options.write_auto_subs || options.embed_subs) && !options.sub_langs.trim().is_empty() {
         args.push("--sub-langs".to_string());
         args.push(options.sub_langs.trim().to_string());
     }
@@ -455,9 +432,7 @@ fn append_sponsorblock_and_cut_args(args: &mut Vec<String>, options: &DownloadOp
 
     let raw_sec = options.download_sections.trim();
     if !raw_sec.is_empty() {
-        let normalized = if raw_sec.starts_with('*')
-            || !raw_sec.chars().next().is_some_and(|c| c.is_ascii_digit())
-        {
+        let normalized = if raw_sec.starts_with('*') || !raw_sec.chars().next().is_some_and(|c| c.is_ascii_digit()) {
             raw_sec.to_string()
         } else {
             format!("*{raw_sec}")
@@ -488,11 +463,7 @@ fn append_playlist_args(args: &mut Vec<String>, options: &DownloadOptions) {
     }
 }
 
-fn append_network_auth_args(
-    args: &mut Vec<String>,
-    options: &DownloadOptions,
-    include_download_tuning: bool,
-) {
+fn append_network_auth_args(args: &mut Vec<String>, options: &DownloadOptions, include_download_tuning: bool) {
     if let Some(browser) = options.cookie_browser.as_cli_value() {
         args.push("--cookies-from-browser".to_string());
         args.push(browser.to_string());
@@ -617,10 +588,7 @@ mod tests {
 
         let args = build_download_args("https://example.com/v", &opts, None, true);
         assert!(args.windows(2).any(|w| w == ["-f", "137+140"]));
-        assert!(
-            args.windows(2)
-                .any(|w| w == ["--referer", "https://example.com/a b"])
-        );
+        assert!(args.windows(2).any(|w| w == ["--referer", "https://example.com/a b"]));
         assert!(args.contains(&"--no-mtime".to_string()));
     }
 
@@ -635,8 +603,7 @@ mod tests {
         ] {
             let args = build_download_args(url, &opts, None, true);
             assert!(
-                args.windows(2)
-                    .any(|w| w == ["--add-headers", "Range:bytes=0-"]),
+                args.windows(2).any(|w| w == ["--add-headers", "Range:bytes=0-"]),
                 "expected Range header for {url}, got {args:?}"
             );
         }
@@ -659,12 +626,7 @@ mod tests {
             extra_args: "--add-headers \"Range:bytes=0-\"".to_string(),
             ..Default::default()
         };
-        let args = build_download_args(
-            "https://www.bilibili.com/video/BV1xx411c7mD",
-            &opts,
-            None,
-            true,
-        );
+        let args = build_download_args("https://www.bilibili.com/video/BV1xx411c7mD", &opts, None, true);
         let range_count = args
             .windows(2)
             .filter(|w| w == &["--add-headers", "Range:bytes=0-"])
@@ -673,12 +635,7 @@ mod tests {
 
         // Other custom headers should not suppress the automatic Range header.
         opts.extra_args = "--add-headers \"Referer:https://www.bilibili.com\"".to_string();
-        let args_with_referer = build_download_args(
-            "https://www.bilibili.com/video/BV1xx411c7mD",
-            &opts,
-            None,
-            true,
-        );
+        let args_with_referer = build_download_args("https://www.bilibili.com/video/BV1xx411c7mD", &opts, None, true);
         assert!(
             args_with_referer
                 .windows(2)
@@ -694,9 +651,7 @@ mod tests {
     #[test]
     fn normalizes_localized_bilibili_urls_for_ytdlp() {
         assert_eq!(
-            normalize_url_for_ytdlp(
-                "https://www.bilibili.com/ja/video/BV1HUyGzPEVU/?t=10&spm_id_from=333.1007"
-            ),
+            normalize_url_for_ytdlp("https://www.bilibili.com/ja/video/BV1HUyGzPEVU/?t=10&spm_id_from=333.1007"),
             "https://www.bilibili.com/video/BV1HUyGzPEVU/?t=10&spm_id_from=333.1007"
         );
         assert_eq!(
@@ -727,19 +682,15 @@ mod tests {
             args.last().map(String::as_str),
             Some("https://www.bilibili.com/video/BV1HUyGzPEVU/?t=10")
         );
-        assert!(
-            args.windows(2)
-                .any(|w| w == ["--add-headers", "Range:bytes=0-"])
-        );
+        assert!(args.windows(2).any(|w| w == ["--add-headers", "Range:bytes=0-"]));
     }
 
     #[test]
     fn detects_youtube_bot_check_and_firefox_retry_eligibility() {
-        let bot_err = "ERROR: [youtube] 4jmeBMNdhlw: Sign in to confirm you’re not a bot. This helps protect our community.";
+        let bot_err =
+            "ERROR: [youtube] 4jmeBMNdhlw: Sign in to confirm you’re not a bot. This helps protect our community.";
         assert!(is_youtube_bot_check_error(bot_err));
-        assert!(is_youtube_bot_check_error(
-            "Sign in to confirm you're not a bot"
-        ));
+        assert!(is_youtube_bot_check_error("Sign in to confirm you're not a bot"));
         assert!(!is_youtube_bot_check_error("HTTP Error 404: Not Found"));
 
         let mut opts = DownloadOptions::default();

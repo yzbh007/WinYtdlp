@@ -132,11 +132,7 @@ pub enum SponsorBlockMode {
 }
 
 impl SponsorBlockMode {
-    pub const ALL: [SponsorBlockMode; 3] = [
-        SponsorBlockMode::Off,
-        SponsorBlockMode::Mark,
-        SponsorBlockMode::Remove,
-    ];
+    pub const ALL: [SponsorBlockMode; 3] = [SponsorBlockMode::Off, SponsorBlockMode::Mark, SponsorBlockMode::Remove];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -200,10 +196,7 @@ pub const TEMPLATE_VARIABLES: &[(&str, &str)] = &[
 /// cross-language tracks (e.g. `zh-Hans-zh-TW-Wjt7clTlax8`).
 pub const SUBTITLE_LANGUAGE_OPTIONS: &[(&str, &str)] = &[
     ("zh-Hans(-[A-Za-z0-9_-]{11})?", "简体中文"),
-    (
-        "zh-Hant(-[A-Za-z0-9_-]{11})?,zh-TW(-[A-Za-z0-9_-]{11})?",
-        "繁体中文",
-    ),
+    ("zh-Hant(-[A-Za-z0-9_-]{11})?,zh-TW(-[A-Za-z0-9_-]{11})?", "繁体中文"),
     ("en(-[A-Za-z0-9_-]{11})?", "英文"),
     ("ja(-[A-Za-z0-9_-]{11})?", "日文"),
     ("ko(-[A-Za-z0-9_-]{11})?", "韩文"),
@@ -361,10 +354,7 @@ impl DownloadOptions {
             if !self.custom_format_expr.trim().is_empty() {
                 return format!("自定义 ({})", self.custom_format_expr.trim());
             }
-            match (
-                &self.selected_video_format_id,
-                &self.selected_audio_format_id,
-            ) {
+            match (&self.selected_video_format_id, &self.selected_audio_format_id) {
                 (Some(v), Some(a)) => format!("自定义流 {v}+{a}"),
                 (Some(v), None) => format!("视频流 {v}"),
                 (None, Some(a)) => format!("音频流 {a}"),
@@ -436,15 +426,12 @@ impl AppConfig {
     pub fn save(&self) -> anyhow::Result<()> {
         use anyhow::Context;
         let dir = Self::app_data_dir();
-        std::fs::create_dir_all(&dir)
-            .with_context(|| format!("创建配置目录失败: {}", dir.display()))?;
+        std::fs::create_dir_all(&dir).with_context(|| format!("创建配置目录失败: {}", dir.display()))?;
         let path = Self::config_file_path();
         let tmp_path = dir.join("config.json.tmp");
         let json = serde_json::to_string_pretty(self)?;
-        std::fs::write(&tmp_path, json)
-            .with_context(|| format!("写入临时配置失败: {}", tmp_path.display()))?;
-        std::fs::rename(&tmp_path, &path)
-            .with_context(|| format!("替换配置文件失败: {}", path.display()))?;
+        std::fs::write(&tmp_path, json).with_context(|| format!("写入临时配置失败: {}", tmp_path.display()))?;
+        std::fs::rename(&tmp_path, &path).with_context(|| format!("替换配置文件失败: {}", path.display()))?;
         Ok(())
     }
 }

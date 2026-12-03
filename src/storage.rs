@@ -31,10 +31,7 @@ impl HistoryStore {
             .create_if_missing(true)
             .journal_mode(SqliteJournalMode::Wal);
 
-        let pool = SqlitePoolOptions::new()
-            .max_connections(4)
-            .connect_with(opts)
-            .await?;
+        let pool = SqlitePoolOptions::new().max_connections(4).connect_with(opts).await?;
 
         let store = Self { pool };
         store.migrate().await?;
@@ -44,10 +41,7 @@ impl HistoryStore {
     #[cfg(test)]
     pub async fn open_in_memory() -> anyhow::Result<Self> {
         let opts = SqliteConnectOptions::from_str("sqlite::memory:")?;
-        let pool = SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect_with(opts)
-            .await?;
+        let pool = SqlitePoolOptions::new().max_connections(1).connect_with(opts).await?;
         let store = Self { pool };
         store.migrate().await?;
         Ok(store)
@@ -118,10 +112,9 @@ impl HistoryStore {
         let queue_cols = sqlx::query("PRAGMA table_info(queue_tasks)")
             .fetch_all(&self.pool)
             .await?;
-        let has_is_live_col = queue_cols.iter().any(|row| {
-            row.try_get::<String, _>("name")
-                .is_ok_and(|name| name == "is_live")
-        });
+        let has_is_live_col = queue_cols
+            .iter()
+            .any(|row| row.try_get::<String, _>("name").is_ok_and(|name| name == "is_live"));
         if !has_is_live_col {
             sqlx::query("ALTER TABLE queue_tasks ADD COLUMN is_live INTEGER NOT NULL DEFAULT 0")
                 .execute(&self.pool)
@@ -209,28 +202,21 @@ impl HistoryStore {
     }
 
     pub async fn clear_all(&self) -> anyhow::Result<()> {
-        sqlx::query("DELETE FROM download_history")
-            .execute(&self.pool)
-            .await?;
+        sqlx::query("DELETE FROM download_history").execute(&self.pool).await?;
         Ok(())
     }
 
     /// Atomically replace the persisted download queue snapshot while preserving task order.
     pub async fn replace_queue_tasks(&self, tasks: &[DownloadTask]) -> anyhow::Result<()> {
         let mut tx = self.pool.begin().await?;
-        sqlx::query("DELETE FROM queue_tasks")
-            .execute(&mut *tx)
-            .await?;
+        sqlx::query("DELETE FROM queue_tasks").execute(&mut *tx).await?;
 
         for (idx, task) in tasks.iter().enumerate() {
             let options_json = serde_json::to_string(&task.options)?;
             let engine_kind = serde_json::to_string(&task.engine_kind)?;
             let status_json = serde_json::to_string(&task.status)?;
             let progress_json = serde_json::to_string(&task.progress)?;
-            let output_path = task
-                .output_path
-                .as_ref()
-                .map(|p| p.to_string_lossy().to_string());
+            let output_path = task.output_path.as_ref().map(|p| p.to_string_lossy().to_string());
             let created_at = task.created_at.to_rfc3339();
             let completed_at = task.completed_at.map(|dt| dt.to_rfc3339());
 
@@ -296,16 +282,13 @@ impl HistoryStore {
                 continue;
             };
             let engine_raw: String = row.try_get("engine_kind")?;
-            let engine_kind =
-                serde_json::from_str::<EngineKind>(&engine_raw).unwrap_or_else(|_| {
-                    if engine_raw.eq_ignore_ascii_case("Rust HTTP")
-                        || engine_raw.eq_ignore_ascii_case("NativeHttp")
-                    {
-                        EngineKind::NativeHttp
-                    } else {
-                        EngineKind::YtDlp
-                    }
-                });
+            let engine_kind = serde_json::from_str::<EngineKind>(&engine_raw).unwrap_or_else(|_| {
+                if engine_raw.eq_ignore_ascii_case("Rust HTTP") || engine_raw.eq_ignore_ascii_case("NativeHttp") {
+                    EngineKind::NativeHttp
+                } else {
+                    EngineKind::YtDlp
+                }
+            });
             let status_json: String = row.try_get("status_json")?;
             let Ok(status) = serde_json::from_str::<TaskStatus>(&status_json) else {
                 tracing::warn!("skipping persisted queue task {id_str}: invalid status_json");
@@ -319,11 +302,8 @@ impl HistoryStore {
                 .map(|dt| dt.with_timezone(&Utc))
                 .unwrap_or_else(|_| Utc::now());
             let completed_raw: Option<String> = row.try_get("completed_at")?;
-            let completed_at = completed_raw.and_then(|s| {
-                DateTime::parse_from_rfc3339(&s)
-                    .ok()
-                    .map(|dt| dt.with_timezone(&Utc))
-            });
+            let completed_at =
+                completed_raw.and_then(|s| DateTime::parse_from_rfc3339(&s).ok().map(|dt| dt.with_timezone(&Utc)));
 
             tasks.push(DownloadTask {
                 id,
@@ -335,9 +315,7 @@ impl HistoryStore {
                 command_preview: row.try_get("command_preview")?,
                 status,
                 progress,
-                output_path: output_path
-                    .filter(|s| !s.trim().is_empty())
-                    .map(PathBuf::from),
+                output_path: output_path.filter(|s| !s.trim().is_empty()).map(PathBuf::from),
                 logs: VecDeque::with_capacity(128),
                 created_at,
                 completed_at,
@@ -394,9 +372,7 @@ pub fn normalize_restored_task(task: &mut DownloadTask) -> (bool, bool) {
                 task.progress.eta_seconds = None;
                 changed = true;
             }
-            if task.progress.stage_label.trim().is_empty()
-                || task.progress.stage_label.contains("正在暂停")
-            {
+            if task.progress.stage_label.trim().is_empty() || task.progress.stage_label.contains("正在暂停") {
                 task.progress.stage_label = "已暂停（支持断点续传）".to_string();
                 changed = true;
             }
@@ -406,9 +382,7 @@ pub fn normalize_restored_task(task: &mut DownloadTask) -> (bool, bool) {
                 task.progress.eta_seconds = None;
                 changed = true;
             }
-            if task.progress.stage_label.trim().is_empty()
-                || task.progress.stage_label.contains("正在取消")
-            {
+            if task.progress.stage_label.trim().is_empty() || task.progress.stage_label.contains("正在取消") {
                 task.progress.stage_label = "已取消".to_string();
                 changed = true;
             }
@@ -525,10 +499,7 @@ mod tests {
         assert_eq!(loaded[1].id, id2);
         assert_eq!(loaded[1].engine_kind, EngineKind::NativeHttp);
         assert_eq!(loaded[1].status, TaskStatus::Completed);
-        assert_eq!(
-            loaded[1].output_path,
-            Some(PathBuf::from(r"C:\tmp\file.mp4"))
-        );
+        assert_eq!(loaded[1].output_path, Some(PathBuf::from(r"C:\tmp\file.mp4")));
 
         // Replacing with empty slice clears persisted queue.
         store.replace_queue_tasks(&[]).await.unwrap();

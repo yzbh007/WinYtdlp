@@ -4,8 +4,8 @@ use std::path::PathBuf;
 use crate::config::AppConfig;
 use crate::models::{BinaryStatus, HistoryRecord, format_bytes, format_timestamp_local};
 use crate::ui::theme::{
-    Palette, badge, card_frame, custom_progress_bar, danger_button, elevated_card_frame,
-    primary_button, secondary_button, url_copy_icon_button,
+    Palette, badge, card_frame, custom_progress_bar, danger_button, elevated_card_frame, primary_button,
+    secondary_button, url_copy_icon_button,
 };
 
 pub enum ToolboxAction {
@@ -16,7 +16,7 @@ pub enum ToolboxAction {
     UpdateCustomFfmpeg(Option<PathBuf>),
     RefreshHistory,
     CopyUrl(String),
-    RequeueFromHistory(HistoryRecord),
+    RequeueFromHistory(Box<HistoryRecord>),
     RevealHistoryFile(PathBuf),
     DeleteHistoryItem(String),
     ClearHistory,
@@ -65,8 +65,7 @@ pub fn render_toolbox_tab(
 
         let avail_w = ui.available_width();
         let height_cache_id = ui.id().with("kernel_cards_height_cache");
-        let (cached_w, cached_h): (f32, f32) =
-            ui.data(|d| d.get_temp(height_cache_id)).unwrap_or((0.0, 0.0));
+        let (cached_w, cached_h): (f32, f32) = ui.data(|d| d.get_temp(height_cache_id)).unwrap_or((0.0, 0.0));
         let target_min_h = if (cached_w - avail_w).abs() < 1.0 {
             cached_h
         } else {
@@ -81,119 +80,107 @@ pub fn render_toolbox_tab(
                 ui.set_width(ui.available_width());
                 ui.set_min_height(target_min_h);
                 ui.with_layout(egui::Layout::top_down(egui::Align::LEFT), |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new("yt-dlp 核心引擎")
-                            .size(15.0)
-                            .strong()
-                            .color(palette.text_primary),
-                    );
-                    if binaries.ytdlp_path.is_some() {
-                        badge(
-                            ui,
-                            "已就绪",
-                            palette.success,
-                            palette.success.gamma_multiply(0.16),
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("yt-dlp 核心引擎")
+                                .size(15.0)
+                                .strong()
+                                .color(palette.text_primary),
                         );
-                    } else {
-                        badge(
-                            ui,
-                            "未安装",
-                            palette.warning,
-                            palette.warning.gamma_multiply(0.16),
-                        );
-                    }
-                });
-
-                ui.add_space(4.0);
-                ui.label(
-                    RichText::new(format!(
-                        "版本: {}",
-                        binaries
-                            .ytdlp_version
-                            .as_deref()
-                            .map(|v| format!("v{v}"))
-                            .unwrap_or_else(|| "未安装".to_string())
-                    ))
-                    .size(12.0)
-                    .color(palette.text_secondary),
-                );
-                ui.label(
-                    RichText::new(format!(
-                        "来源: {}",
                         if binaries.ytdlp_path.is_some() {
-                            binaries.ytdlp_source.as_str()
+                            badge(ui, "已就绪", palette.success, palette.success.gamma_multiply(0.16));
                         } else {
-                            "未安装"
-                        }
-                    ))
-                    .size(12.0)
-                    .color(palette.text_secondary),
-                );
-                let path_display = binaries
-                    .ytdlp_path
-                    .as_ref()
-                    .map(|p| p.display().to_string())
-                    .unwrap_or_else(|| "未安装（可点击下方按钮一键获取）".to_string());
-                ui.label(
-                    RichText::new(format!("路径: {path_display}"))
-                        .size(11.5)
-                        .color(palette.text_muted),
-                );
-
-                ui.add_space(8.0);
-                if state.installing_ytdlp {
-                    let pct = state
-                        .install_total
-                        .map(|t| ((state.install_downloaded as f64 / t.max(1) as f64) * 100.0) as f32)
-                        .unwrap_or(0.0);
-                    let txt = match state.install_total {
-                        Some(t) => format!(
-                            "正在下载 yt-dlp.exe: {pct:.1}% ({} / {})",
-                            format_bytes(state.install_downloaded),
-                            format_bytes(t)
-                        ),
-                        None => format!(
-                            "正在下载 yt-dlp.exe: {}",
-                            format_bytes(state.install_downloaded)
-                        ),
-                    };
-                    custom_progress_bar(ui, palette, pct, palette.accent, &txt);
-                } else {
-                    ui.horizontal_wrapped(|ui| {
-                        let btn_text = if binaries.ytdlp_path.is_some() {
-                            "一键更新 yt-dlp"
-                        } else {
-                            "一键下载安装 yt-dlp"
-                        };
-                        if primary_button(ui, palette, btn_text).clicked() {
-                            actions.push(ToolboxAction::InstallOrUpdateYtdlp);
-                        }
-                        if secondary_button(ui, palette, "手动指定路径...").clicked()
-                            && let Some(file) = rfd::FileDialog::new()
-                                .add_filter("Executable", &["exe"])
-                                .pick_file()
-                        {
-                            actions.push(ToolboxAction::UpdateCustomYtdlp(Some(file)));
-                        }
-                        if config.custom_ytdlp_path.is_some()
-                            && secondary_button(ui, palette, "清除自定义路径").clicked()
-                        {
-                            actions.push(ToolboxAction::UpdateCustomYtdlp(None));
+                            badge(ui, "未安装", palette.warning, palette.warning.gamma_multiply(0.16));
                         }
                     });
-                }
 
-                if let Some(msg) = &state.install_message {
                     ui.add_space(4.0);
-                    ui.label(RichText::new(msg).size(12.0).color(palette.accent));
-                }
-                ui.add_space(4.0);
-                ui.label(
-                    RichText::new("用于解析 YouTube、Bilibili 等千余个站点媒体信息、音视频流、播放列表、字幕及高速分片下载。")
+                    ui.label(
+                        RichText::new(format!(
+                            "版本: {}",
+                            binaries
+                                .ytdlp_version
+                                .as_deref()
+                                .map(|v| format!("v{v}"))
+                                .unwrap_or_else(|| "未安装".to_string())
+                        ))
+                        .size(12.0)
+                        .color(palette.text_secondary),
+                    );
+                    ui.label(
+                        RichText::new(format!(
+                            "来源: {}",
+                            if binaries.ytdlp_path.is_some() {
+                                binaries.ytdlp_source.as_str()
+                            } else {
+                                "未安装"
+                            }
+                        ))
+                        .size(12.0)
+                        .color(palette.text_secondary),
+                    );
+                    let path_display = binaries
+                        .ytdlp_path
+                        .as_ref()
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_else(|| "未安装（可点击下方按钮一键获取）".to_string());
+                    ui.label(
+                        RichText::new(format!("路径: {path_display}"))
+                            .size(11.5)
+                            .color(palette.text_muted),
+                    );
+
+                    ui.add_space(8.0);
+                    if state.installing_ytdlp {
+                        let pct = state
+                            .install_total
+                            .map(|t| ((state.install_downloaded as f64 / t.max(1) as f64) * 100.0) as f32)
+                            .unwrap_or(0.0);
+                        let txt = match state.install_total {
+                            Some(t) => format!(
+                                "正在下载 yt-dlp.exe: {pct:.1}% ({} / {})",
+                                format_bytes(state.install_downloaded),
+                                format_bytes(t)
+                            ),
+                            None => format!("正在下载 yt-dlp.exe: {}", format_bytes(state.install_downloaded)),
+                        };
+                        custom_progress_bar(ui, palette, pct, palette.accent, &txt);
+                    } else {
+                        ui.horizontal_wrapped(|ui| {
+                            let btn_text = if binaries.ytdlp_path.is_some() {
+                                "一键更新 yt-dlp"
+                            } else {
+                                "一键下载安装 yt-dlp"
+                            };
+                            if primary_button(ui, palette, btn_text).clicked() {
+                                actions.push(ToolboxAction::InstallOrUpdateYtdlp);
+                            }
+                            if secondary_button(ui, palette, "手动指定路径...").clicked()
+                                && let Some(file) =
+                                    rfd::FileDialog::new().add_filter("Executable", &["exe"]).pick_file()
+                            {
+                                actions.push(ToolboxAction::UpdateCustomYtdlp(Some(file)));
+                            }
+                            if config.custom_ytdlp_path.is_some()
+                                && secondary_button(ui, palette, "清除自定义路径").clicked()
+                            {
+                                actions.push(ToolboxAction::UpdateCustomYtdlp(None));
+                            }
+                        });
+                    }
+
+                    if let Some(msg) = &state.install_message {
+                        ui.add_space(4.0);
+                        ui.label(RichText::new(msg).size(12.0).color(palette.accent));
+                    }
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(
+                            "用于解析 YouTube、Bilibili 等千余个站点媒体信息、音视频流、播放列表、字幕及高速分片下载。",
+                        )
                         .size(11.5)
                         .color(palette.text_muted),
-                );
+                    );
                 });
                 ui.min_rect().height()
             });
@@ -204,126 +191,106 @@ pub fn render_toolbox_tab(
                 ui.set_width(ui.available_width());
                 ui.set_min_height(target_min_h);
                 ui.with_layout(egui::Layout::top_down(egui::Align::LEFT), |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new("ffmpeg 混流套件")
-                            .size(15.0)
-                            .strong()
-                            .color(palette.text_primary),
-                    );
-                    if binaries.ffmpeg_path.is_some() {
-                        badge(
-                            ui,
-                            "已就绪",
-                            palette.success,
-                            palette.success.gamma_multiply(0.16),
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("ffmpeg 混流套件")
+                                .size(15.0)
+                                .strong()
+                                .color(palette.text_primary),
                         );
-                    } else {
-                        badge(
-                            ui,
-                            "未安装",
-                            palette.warning,
-                            palette.warning.gamma_multiply(0.16),
-                        );
-                    }
-                });
-
-                ui.add_space(4.0);
-                ui.label(
-                    RichText::new(format!(
-                        "版本: {}",
-                        binaries
-                            .ffmpeg_version
-                            .as_deref()
-                            .unwrap_or("未安装")
-                    ))
-                    .size(12.0)
-                    .color(palette.text_secondary),
-                );
-                ui.label(
-                    RichText::new(format!(
-                        "来源: {}",
                         if binaries.ffmpeg_path.is_some() {
-                            binaries.ffmpeg_source.as_str()
+                            badge(ui, "已就绪", palette.success, palette.success.gamma_multiply(0.16));
                         } else {
-                            "未安装"
-                        }
-                    ))
-                    .size(12.0)
-                    .color(palette.text_secondary),
-                );
-                let ff_path = binaries
-                    .ffmpeg_path
-                    .as_ref()
-                    .map(|p| p.display().to_string())
-                    .unwrap_or_else(|| "未安装（可点击下方按钮一键获取）".to_string());
-                ui.label(
-                    RichText::new(format!("路径: {ff_path}"))
-                        .size(11.5)
-                        .color(palette.text_muted),
-                );
-
-                ui.add_space(8.0);
-                if state.installing_ffmpeg {
-                    let pct = state
-                        .ffmpeg_install_total
-                        .map(|t| {
-                            ((state.ffmpeg_install_downloaded as f64 / t.max(1) as f64) * 100.0)
-                                as f32
-                        })
-                        .unwrap_or(0.0);
-                    let stage = if state.ffmpeg_install_stage.is_empty() {
-                        "正在下载 ffmpeg"
-                    } else {
-                        &state.ffmpeg_install_stage
-                    };
-                    let txt = match state.ffmpeg_install_total {
-                        Some(t) => format!(
-                            "{stage}: {pct:.1}% ({} / {})",
-                            format_bytes(state.ffmpeg_install_downloaded),
-                            format_bytes(t)
-                        ),
-                        None => format!(
-                            "{stage}: {}",
-                            format_bytes(state.ffmpeg_install_downloaded)
-                        ),
-                    };
-                    custom_progress_bar(ui, palette, pct, palette.accent, &txt);
-                } else {
-                    ui.horizontal_wrapped(|ui| {
-                        let btn_text = if binaries.ffmpeg_path.is_some() {
-                            "一键更新 ffmpeg"
-                        } else {
-                            "一键下载安装 ffmpeg"
-                        };
-                        if primary_button(ui, palette, btn_text).clicked() {
-                            actions.push(ToolboxAction::InstallOrUpdateFfmpeg);
-                        }
-                        if secondary_button(ui, palette, "手动指定路径...").clicked()
-                            && let Some(file) = rfd::FileDialog::new()
-                                .add_filter("Executable", &["exe"])
-                                .pick_file()
-                        {
-                            actions.push(ToolboxAction::UpdateCustomFfmpeg(Some(file)));
-                        }
-                        if config.custom_ffmpeg_path.is_some()
-                            && secondary_button(ui, palette, "清除自定义路径").clicked()
-                        {
-                            actions.push(ToolboxAction::UpdateCustomFfmpeg(None));
+                            badge(ui, "未安装", palette.warning, palette.warning.gamma_multiply(0.16));
                         }
                     });
-                }
 
-                if let Some(msg) = &state.ffmpeg_install_message {
                     ui.add_space(4.0);
-                    ui.label(RichText::new(msg).size(12.0).color(palette.accent));
-                }
-                ui.add_space(4.0);
-                ui.label(
-                    RichText::new("用于 1080p/4K 音视频合并、MP3/FLAC 转码、字幕封面内嵌及 SponsorBlock 剪辑。")
-                        .size(11.5)
-                        .color(palette.text_muted),
-                );
+                    ui.label(
+                        RichText::new(format!(
+                            "版本: {}",
+                            binaries.ffmpeg_version.as_deref().unwrap_or("未安装")
+                        ))
+                        .size(12.0)
+                        .color(palette.text_secondary),
+                    );
+                    ui.label(
+                        RichText::new(format!(
+                            "来源: {}",
+                            if binaries.ffmpeg_path.is_some() {
+                                binaries.ffmpeg_source.as_str()
+                            } else {
+                                "未安装"
+                            }
+                        ))
+                        .size(12.0)
+                        .color(palette.text_secondary),
+                    );
+                    let ff_path = binaries
+                        .ffmpeg_path
+                        .as_ref()
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_else(|| "未安装（可点击下方按钮一键获取）".to_string());
+                    ui.label(
+                        RichText::new(format!("路径: {ff_path}"))
+                            .size(11.5)
+                            .color(palette.text_muted),
+                    );
+
+                    ui.add_space(8.0);
+                    if state.installing_ffmpeg {
+                        let pct = state
+                            .ffmpeg_install_total
+                            .map(|t| ((state.ffmpeg_install_downloaded as f64 / t.max(1) as f64) * 100.0) as f32)
+                            .unwrap_or(0.0);
+                        let stage = if state.ffmpeg_install_stage.is_empty() {
+                            "正在下载 ffmpeg"
+                        } else {
+                            &state.ffmpeg_install_stage
+                        };
+                        let txt = match state.ffmpeg_install_total {
+                            Some(t) => format!(
+                                "{stage}: {pct:.1}% ({} / {})",
+                                format_bytes(state.ffmpeg_install_downloaded),
+                                format_bytes(t)
+                            ),
+                            None => format!("{stage}: {}", format_bytes(state.ffmpeg_install_downloaded)),
+                        };
+                        custom_progress_bar(ui, palette, pct, palette.accent, &txt);
+                    } else {
+                        ui.horizontal_wrapped(|ui| {
+                            let btn_text = if binaries.ffmpeg_path.is_some() {
+                                "一键更新 ffmpeg"
+                            } else {
+                                "一键下载安装 ffmpeg"
+                            };
+                            if primary_button(ui, palette, btn_text).clicked() {
+                                actions.push(ToolboxAction::InstallOrUpdateFfmpeg);
+                            }
+                            if secondary_button(ui, palette, "手动指定路径...").clicked()
+                                && let Some(file) =
+                                    rfd::FileDialog::new().add_filter("Executable", &["exe"]).pick_file()
+                            {
+                                actions.push(ToolboxAction::UpdateCustomFfmpeg(Some(file)));
+                            }
+                            if config.custom_ffmpeg_path.is_some()
+                                && secondary_button(ui, palette, "清除自定义路径").clicked()
+                            {
+                                actions.push(ToolboxAction::UpdateCustomFfmpeg(None));
+                            }
+                        });
+                    }
+
+                    if let Some(msg) = &state.ffmpeg_install_message {
+                        ui.add_space(4.0);
+                        ui.label(RichText::new(msg).size(12.0).color(palette.accent));
+                    }
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new("用于 1080p/4K 音视频合并、MP3/FLAC 转码、字幕封面内嵌及 SponsorBlock 剪辑。")
+                            .size(11.5)
+                            .color(palette.text_muted),
+                    );
                 });
                 ui.min_rect().height()
             });
@@ -381,11 +348,7 @@ pub fn render_toolbox_tab(
             elevated_card_frame(palette).show(ui, |ui| {
                 ui.vertical_centered(|ui| {
                     ui.add_space(16.0);
-                    ui.label(
-                        RichText::new("暂无匹配的历史记录")
-                            .size(13.5)
-                            .color(palette.text_muted),
-                    );
+                    ui.label(RichText::new("暂无匹配的历史记录").size(13.5).color(palette.text_muted));
                     ui.add_space(16.0);
                 });
             });
@@ -414,18 +377,12 @@ pub fn render_toolbox_tab(
                         .x;
                     let measure_badge = |text: &str| -> f32 {
                         ui.painter()
-                            .layout_no_wrap(
-                                text.to_string(),
-                                egui::FontId::proportional(11.5),
-                                palette.text_primary,
-                            )
+                            .layout_no_wrap(text.to_string(), egui::FontId::proportional(11.5), palette.text_primary)
                             .size()
                             .x
                             + 18.0
                     };
-                    let mut badges_w = measure_badge(&rec.format_summary)
-                        + measure_badge(&rec.status)
-                        + spacing * 2.0;
+                    let mut badges_w = measure_badge(&rec.format_summary) + measure_badge(&rec.status) + spacing * 2.0;
                     if rec.engine_kind != "yt-dlp" {
                         badges_w += measure_badge(&rec.engine_kind) + spacing;
                     }
@@ -467,8 +424,7 @@ pub fn render_toolbox_tab(
                     let font_meta = egui::FontId::proportional(11.5);
                     let fmt_url = egui::TextFormat::simple(font_meta.clone(), palette.accent);
                     let fmt_muted = egui::TextFormat::simple(font_meta.clone(), palette.text_muted);
-                    let fmt_secondary =
-                        egui::TextFormat::simple(font_meta.clone(), palette.text_secondary);
+                    let fmt_secondary = egui::TextFormat::simple(font_meta.clone(), palette.text_secondary);
 
                     let mut url_job = egui::text::LayoutJob::default();
                     url_job.append(&rec.url, 0.0, fmt_url);
@@ -494,8 +450,7 @@ pub fn render_toolbox_tab(
 
                     let mut meta_job = egui::text::LayoutJob::default();
                     let mut has_prev = false;
-                    if let Some(path) = rec.output_path.as_deref().filter(|s| !s.trim().is_empty())
-                    {
+                    if let Some(path) = rec.output_path.as_deref().filter(|s| !s.trim().is_empty()) {
                         meta_job.append(path, 0.0, fmt_muted.clone());
                         has_prev = true;
                     }
@@ -507,17 +462,12 @@ pub fn render_toolbox_tab(
                         has_prev = true;
                     }
                     if rec.status == "已完成"
-                        && let Some(done_at) =
-                            rec.completed_at.as_deref().filter(|s| !s.trim().is_empty())
+                        && let Some(done_at) = rec.completed_at.as_deref().filter(|s| !s.trim().is_empty())
                     {
                         if has_prev {
                             meta_job.append(" • ", 0.0, fmt_muted.clone());
                         }
-                        meta_job.append(
-                            &format!("完成 {}", format_timestamp_local(done_at)),
-                            0.0,
-                            fmt_muted,
-                        );
+                        meta_job.append(&format!("完成 {}", format_timestamp_local(done_at)), 0.0, fmt_muted);
                     }
 
                     let has_meta = !meta_job.text.is_empty();
@@ -534,11 +484,7 @@ pub fn render_toolbox_tab(
                     let btn_pad_x = ui.spacing().button_padding.x * 2.0 + 2.0;
                     let measure_btn = |label: &str| -> f32 {
                         ui.painter()
-                            .layout_no_wrap(
-                                label.to_string(),
-                                btn_font.clone(),
-                                palette.text_primary,
-                            )
+                            .layout_no_wrap(label.to_string(), btn_font.clone(), palette.text_primary)
                             .size()
                             .x
                             + btn_pad_x
@@ -560,7 +506,7 @@ pub fn render_toolbox_tab(
                     let mut render_btn = |ui: &mut egui::Ui, btn: HistoryBtn| match btn {
                         HistoryBtn::Requeue => {
                             if secondary_button(ui, palette, "重新下载").clicked() {
-                                actions.push(ToolboxAction::RequeueFromHistory(rec.clone()));
+                                actions.push(ToolboxAction::RequeueFromHistory(Box::new(rec.clone())));
                             }
                         }
                         HistoryBtn::Reveal => {
@@ -585,18 +531,11 @@ pub fn render_toolbox_tab(
                                 if has_meta {
                                     ui.add(egui::Label::new(meta_job).wrap());
                                 }
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        for btn in [
-                                            HistoryBtn::Delete,
-                                            HistoryBtn::Reveal,
-                                            HistoryBtn::Requeue,
-                                        ] {
-                                            render_btn(ui, btn);
-                                        }
-                                    },
-                                );
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    for btn in [HistoryBtn::Delete, HistoryBtn::Reveal, HistoryBtn::Requeue] {
+                                        render_btn(ui, btn);
+                                    }
+                                });
                             },
                         );
                     } else {
@@ -609,45 +548,30 @@ pub fn render_toolbox_tab(
                                 egui::vec2(row_w, 32.0),
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
-                                    for btn in [
-                                        HistoryBtn::Delete,
-                                        HistoryBtn::Reveal,
-                                        HistoryBtn::Requeue,
-                                    ] {
+                                    for btn in [HistoryBtn::Delete, HistoryBtn::Reveal, HistoryBtn::Requeue] {
                                         render_btn(ui, btn);
                                     }
                                 },
                             );
                         } else {
                             ui.horizontal_wrapped(|ui| {
-                                for btn in
-                                    [HistoryBtn::Requeue, HistoryBtn::Reveal, HistoryBtn::Delete]
-                                {
+                                for btn in [HistoryBtn::Requeue, HistoryBtn::Reveal, HistoryBtn::Delete] {
                                     render_btn(ui, btn);
                                 }
                             });
                         }
                     }
 
-                    if let Some(err) = rec.error_message.as_deref().filter(|s| !s.trim().is_empty())
-                    {
+                    if let Some(err) = rec.error_message.as_deref().filter(|s| !s.trim().is_empty()) {
                         ui.add_space(4.0);
                         egui::Frame::NONE
                             .fill(palette.danger.gamma_multiply(0.10))
-                            .stroke(egui::Stroke::new(
-                                1.0_f32,
-                                palette.danger.gamma_multiply(0.40),
-                            ))
+                            .stroke(egui::Stroke::new(1.0_f32, palette.danger.gamma_multiply(0.40)))
                             .corner_radius(egui::CornerRadius::same(8))
                             .inner_margin(egui::Margin::symmetric(10, 6))
                             .show(ui, |ui| {
                                 ui.set_width(ui.available_width());
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(err).size(12.0).color(palette.danger),
-                                    )
-                                    .wrap(),
-                                );
+                                ui.add(egui::Label::new(RichText::new(err).size(12.0).color(palette.danger)).wrap());
                             });
                     }
                 });

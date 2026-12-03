@@ -8,5 +8,9 @@
         "statusBar.debuggingBackground": "#8c50a4",
         "statusBarItem.hoverBackground": "#884ea0",
         "statusBarItem.remoteBackground": "#8f52a7"
+    },
+    "[rust]": {
+        "editor.defaultFormatter": "rust-lang.rust-analyzer",
+        "editor.formatOnSave": true
     }
 }

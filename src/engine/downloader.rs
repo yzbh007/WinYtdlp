@@ -125,10 +125,7 @@ pub(crate) fn find_next_available_path(target: &Path) -> PathBuf {
 
 fn find_next_available_path_locked(target: &Path, reserved: &HashSet<PathBuf>) -> PathBuf {
     let parent = target.parent().unwrap_or_else(|| Path::new("."));
-    let stem = target
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("output");
+    let stem = target.file_stem().and_then(|s| s.to_str()).unwrap_or("output");
     let ext = target.extension().and_then(|s| s.to_str()).unwrap_or("");
 
     let mut idx = 1usize;
@@ -255,11 +252,7 @@ enum YtdlpRunOutcome {
     NeedsAutoRename(PathBuf),
 }
 
-async fn run_ytdlp_process(
-    job: &DownloadJob,
-    ytdlp_exe: &Path,
-    tx: &mpsc::UnboundedSender<WorkerEvent>,
-) {
+async fn run_ytdlp_process(job: &DownloadJob, ytdlp_exe: &Path, tx: &mpsc::UnboundedSender<WorkerEvent>) {
     match run_ytdlp_once(job, ytdlp_exe, &job.options, tx, true).await {
         YtdlpRunOutcome::Finished => {}
         YtdlpRunOutcome::NeedsAutoRename(existing_path) => {
@@ -279,10 +272,7 @@ async fn run_ytdlp_process(
 
             let _ = tx.send(WorkerEvent::LogLine {
                 task_id: job.task_id,
-                line: format!(
-                    "[WinYtdlp] 检测到同名文件已存在，自动重命名为: {}",
-                    next_path.display()
-                ),
+                line: format!("[WinYtdlp] 检测到同名文件已存在，自动重命名为: {}", next_path.display()),
             });
             let _ = tx.send(WorkerEvent::OutputFile {
                 task_id: job.task_id,
@@ -312,12 +302,7 @@ async fn run_ytdlp_once(
     tx: &mpsc::UnboundedSender<WorkerEvent>,
     allow_auto_rename: bool,
 ) -> YtdlpRunOutcome {
-    let mut args = build_download_args(
-        &job.url,
-        options,
-        job.ffmpeg_path.as_deref(),
-        false,
-    );
+    let mut args = build_download_args(&job.url, options, job.ffmpeg_path.as_deref(), false);
 
     let mut desired_live_ext: Option<&'static str> = None;
     let mut archived_live_segs: Vec<PathBuf> = Vec::new();
@@ -348,9 +333,7 @@ async fn run_ytdlp_once(
 
     let mut cmd = Command::new(ytdlp_exe);
     configure_subprocess(&mut cmd);
-    cmd.args(&args)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+    cmd.args(&args).stdout(Stdio::piped()).stderr(Stdio::piped());
 
     let mut child = match cmd.spawn() {
         Ok(c) => c,
@@ -683,25 +666,21 @@ async fn run_ytdlp_once(
                 detected_output_path = fallback_sidecar_path;
             }
 
-            if job.is_live
-                && (!archived_live_segs.is_empty() || desired_live_ext.is_some())
-            {
+            if job.is_live && (!archived_live_segs.is_empty() || desired_live_ext.is_some()) {
                 let _ = tx.send(WorkerEvent::StatusChanged {
                     task_id: job.task_id,
-                    status: TaskStatus::PostProcessing(
-                        "正在无损合并/封装直播视频...".to_string(),
-                    ),
+                    status: TaskStatus::PostProcessing("正在无损合并/封装直播视频...".to_string()),
                 });
-                if let Some(merged) = finalize_live_output(
-                    &temp_dir,
-                    &options.save_dir,
-                    job.ffmpeg_path.as_deref(),
-                    &archived_live_segs,
-                    detected_output_path.clone(),
-                    desired_live_ext,
-                    job.task_id,
+                if let Some(merged) = finalize_live_output(LiveFinalizeParams {
+                    temp_dir: &temp_dir,
+                    save_dir: &options.save_dir,
+                    ffmpeg_path: job.ffmpeg_path.as_deref(),
+                    archived_segs: &archived_live_segs,
+                    final_seg: detected_output_path.clone(),
+                    desired_ext: desired_live_ext,
+                    task_id: job.task_id,
                     tx,
-                )
+                })
                 .await
                 {
                     detected_output_path = Some(merged);
@@ -752,20 +731,18 @@ async fn run_ytdlp_once(
                     });
                     let _ = tx.send(WorkerEvent::StatusChanged {
                         task_id: job.task_id,
-                        status: TaskStatus::PostProcessing(
-                            "正在合并保存已录直播分段...".to_string(),
-                        ),
+                        status: TaskStatus::PostProcessing("正在合并保存已录直播分段...".to_string()),
                     });
-                    if let Some(rescued) = finalize_live_output(
-                        &temp_dir,
-                        &options.save_dir,
-                        job.ffmpeg_path.as_deref(),
-                        &rescue_segs,
-                        None,
-                        desired_live_ext,
-                        job.task_id,
+                    if let Some(rescued) = finalize_live_output(LiveFinalizeParams {
+                        temp_dir: &temp_dir,
+                        save_dir: &options.save_dir,
+                        ffmpeg_path: job.ffmpeg_path.as_deref(),
+                        archived_segs: &rescue_segs,
+                        final_seg: None,
+                        desired_ext: desired_live_ext,
+                        task_id: job.task_id,
                         tx,
-                    )
+                    })
                     .await
                     {
                         cleanup_task_temp_dir(&options.save_dir, job.task_id);
@@ -782,8 +759,7 @@ async fn run_ytdlp_once(
                     }
                 }
             }
-            let err_msg = last_error_line
-                .unwrap_or_else(|| format!("yt-dlp 异常退出 (code: {:?})", status.code()));
+            let err_msg = last_error_line.unwrap_or_else(|| format!("yt-dlp 异常退出 (code: {:?})", status.code()));
             let _ = tx.send(WorkerEvent::Finished {
                 task_id: job.task_id,
                 final_path: detected_output_path.filter(|p| p.exists()),
@@ -808,10 +784,7 @@ async fn run_ytdlp_once(
 }
 
 /// Terminate a child process and its entire descendant process tree (e.g. PyInstaller worker + ffmpeg).
-async fn terminate_child_tree(
-    child: &mut tokio::process::Child,
-    job_guard: &mut Option<ProcessJobGuard>,
-) {
+async fn terminate_child_tree(child: &mut tokio::process::Child, job_guard: &mut Option<ProcessJobGuard>) {
     let used_job = if let Some(guard) = job_guard.as_mut()
         && guard.is_assigned()
     {
@@ -822,9 +795,7 @@ async fn terminate_child_tree(
     };
 
     #[cfg(windows)]
-    if !used_job
-        && let Some(pid) = child.id()
-    {
+    if !used_job && let Some(pid) = child.id() {
         let mut kill_cmd = Command::new("taskkill");
         configure_subprocess(&mut kill_cmd);
         kill_cmd
@@ -852,17 +823,11 @@ async fn run_native_http(job: &DownloadJob, tx: &mpsc::UnboundedSender<WorkerEve
                 let guard = reserve_available_path(&final_path);
                 final_path = guard.0.clone();
                 _reserved_guard = Some(guard);
-                let new_name = final_path
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or(&filename);
+                let new_name = final_path.file_name().and_then(|s| s.to_str()).unwrap_or(&filename);
                 part_path = job.options.save_dir.join(format!("{new_name}.part"));
                 let _ = tx.send(WorkerEvent::LogLine {
                     task_id: job.task_id,
-                    line: format!(
-                        "[NativeHTTP] 检测到同名文件，自动重命名为: {}",
-                        final_path.display()
-                    ),
+                    line: format!("[NativeHTTP] 检测到同名文件，自动重命名为: {}", final_path.display()),
                 });
             }
             OverwriteMode::SkipExisting => {
@@ -931,10 +896,7 @@ async fn run_native_http(job: &DownloadJob, tx: &mpsc::UnboundedSender<WorkerEve
         OverwriteMode::AutoRename | OverwriteMode::SkipExisting
     ) && part_path.exists()
     {
-        tokio::fs::metadata(&part_path)
-            .await
-            .map(|m| m.len())
-            .unwrap_or(0)
+        tokio::fs::metadata(&part_path).await.map(|m| m.len()).unwrap_or(0)
     } else {
         0
     };
@@ -1214,20 +1176,11 @@ async fn archive_live_segments(temp_dir: &Path) -> Vec<PathBuf> {
             .and_then(|e| e.to_str())
             .unwrap_or("mkv")
             .to_ascii_lowercase();
-        if !matches!(
-            raw_ext.as_str(),
-            "flv" | "mkv" | "ts" | "mp4" | "fmp4" | "webm"
-        ) {
+        if !matches!(raw_ext.as_str(), "flv" | "mkv" | "ts" | "mp4" | "fmp4" | "webm") {
             continue;
         }
-        let real_ext = if raw_ext == "fmp4" {
-            "ts".to_string()
-        } else {
-            raw_ext
-        };
-        let modified = meta
-            .modified()
-            .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+        let real_ext = if raw_ext == "fmp4" { "ts".to_string() } else { raw_ext };
+        let modified = meta.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH);
         pending.push((modified, path, real_ext));
     }
 
@@ -1246,16 +1199,28 @@ async fn archive_live_segments(temp_dir: &Path) -> Vec<PathBuf> {
     result
 }
 
-async fn finalize_live_output(
-    temp_dir: &Path,
-    save_dir: &Path,
-    ffmpeg_path: Option<&Path>,
-    archived_segs: &[PathBuf],
+struct LiveFinalizeParams<'a> {
+    temp_dir: &'a Path,
+    save_dir: &'a Path,
+    ffmpeg_path: Option<&'a Path>,
+    archived_segs: &'a [PathBuf],
     final_seg: Option<PathBuf>,
-    desired_ext: Option<&str>,
+    desired_ext: Option<&'a str>,
     task_id: Uuid,
-    tx: &mpsc::UnboundedSender<WorkerEvent>,
-) -> Option<PathBuf> {
+    tx: &'a mpsc::UnboundedSender<WorkerEvent>,
+}
+
+async fn finalize_live_output(params: LiveFinalizeParams<'_>) -> Option<PathBuf> {
+    let LiveFinalizeParams {
+        temp_dir,
+        save_dir,
+        ffmpeg_path,
+        archived_segs,
+        final_seg,
+        desired_ext,
+        task_id,
+        tx,
+    } = params;
     let ffmpeg = ffmpeg_path
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("ffmpeg"));
@@ -1488,11 +1453,13 @@ mod tests {
             engine_hint: EngineKind::YtDlp,
         };
 
-        let mut opts = DownloadOptions::default();
-        opts.save_dir = dir.clone();
-        opts.output_template = "%(uploader)s - %(title)s.%(ext)s".to_string();
-        opts.merge_output_format = "mp4".to_string();
-        opts.overwrite_mode = OverwriteMode::AutoRename;
+        let mut opts = DownloadOptions {
+            save_dir: dir.clone(),
+            output_template: "%(uploader)s - %(title)s.%(ext)s".to_string(),
+            merge_output_format: "mp4".to_string(),
+            overwrite_mode: OverwriteMode::AutoRename,
+            ..Default::default()
+        };
 
         let renamed = preflight_auto_rename_options(&info, &mut opts).expect("should rename");
         assert_eq!(renamed, dir.join("Alice - Demo Video (1).mp4"));
@@ -1500,10 +1467,12 @@ mod tests {
         assert_eq!(opts.overwrite_mode, OverwriteMode::SkipExisting);
 
         // Complex unexpanded template should return None without mutating options.
-        let mut complex_opts = DownloadOptions::default();
-        complex_opts.save_dir = dir.clone();
-        complex_opts.output_template = "%(upload_date>%Y-%m)s/%(title)s.%(ext)s".to_string();
-        complex_opts.overwrite_mode = OverwriteMode::AutoRename;
+        let mut complex_opts = DownloadOptions {
+            save_dir: dir.clone(),
+            output_template: "%(upload_date>%Y-%m)s/%(title)s.%(ext)s".to_string(),
+            overwrite_mode: OverwriteMode::AutoRename,
+            ..Default::default()
+        };
         assert!(preflight_auto_rename_options(&info, &mut complex_opts).is_none());
         assert_eq!(complex_opts.overwrite_mode, OverwriteMode::AutoRename);
 

@@ -3,13 +3,11 @@ use std::collections::VecDeque;
 use std::path::PathBuf;
 use uuid::Uuid;
 
-use crate::models::{
-    DownloadTask, EngineKind, TaskStatus, format_bytes, format_duration, format_eta, format_speed,
-};
+use crate::models::{DownloadTask, EngineKind, TaskStatus, format_bytes, format_duration, format_eta, format_speed};
 use crate::ui::theme::{
-    Palette, adaptive_thumb_size, badge, card_frame, custom_progress_bar, danger_button,
-    danger_button_enabled, elevated_card_frame, primary_button, secondary_button,
-    secondary_button_enabled, speed_sparkline, url_copy_icon_button,
+    Palette, adaptive_thumb_size, badge, card_frame, custom_progress_bar, danger_button, danger_button_enabled,
+    elevated_card_frame, primary_button, secondary_button, secondary_button_enabled, speed_sparkline,
+    url_copy_icon_button,
 };
 
 pub enum QueueAction {
@@ -41,14 +39,8 @@ pub fn render_queue_tab(
     let mut actions = Vec::new();
 
     let active_count = tasks.iter().filter(|t| t.status.is_active()).count();
-    let queued_count = tasks
-        .iter()
-        .filter(|t| matches!(t.status, TaskStatus::Queued))
-        .count();
-    let paused_count = tasks
-        .iter()
-        .filter(|t| matches!(t.status, TaskStatus::Paused))
-        .count();
+    let queued_count = tasks.iter().filter(|t| matches!(t.status, TaskStatus::Queued)).count();
+    let paused_count = tasks.iter().filter(|t| matches!(t.status, TaskStatus::Paused)).count();
     let failed_count = tasks
         .iter()
         .filter(|t| matches!(t.status, TaskStatus::Failed(_)))
@@ -101,11 +93,7 @@ pub fn render_queue_tab(
                     .x;
                 let vw = ui
                     .painter()
-                    .layout_no_wrap(
-                        val.clone(),
-                        egui::FontId::proportional(13.0),
-                        palette.text_primary,
-                    )
+                    .layout_no_wrap(val.clone(), egui::FontId::proportional(13.0), palette.text_primary)
                     .size()
                     .x;
                 let w = lw + vw + 5.0 + 22.0;
@@ -137,20 +125,13 @@ pub fn render_queue_tab(
                 *max_concurrent = conc;
                 actions.push(QueueAction::ConcurrencyChanged(conc));
             }
-            ui.label(
-                RichText::new("最大并发:")
-                    .size(12.0)
-                    .color(palette.text_secondary),
-            );
+            ui.label(RichText::new("最大并发:").size(12.0).color(palette.text_secondary));
         };
 
         if chips_w + 12.0 + conc_w <= row_w {
             ui.horizontal(|ui| {
                 ui.horizontal(render_chips);
-                ui.with_layout(
-                    egui::Layout::right_to_left(egui::Align::Center),
-                    render_concurrency,
-                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), render_concurrency);
             });
         } else {
             ui.horizontal_wrapped(render_chips);
@@ -197,9 +178,7 @@ pub fn render_queue_tab(
                 .iter()
                 .any(|t| t.status.is_active() || matches!(t.status, TaskStatus::Queued));
             let can_resume_paused = tasks.iter().any(|t| matches!(t.status, TaskStatus::Paused));
-            let can_retry_failed = tasks
-                .iter()
-                .any(|t| matches!(t.status, TaskStatus::Failed(_)));
+            let can_retry_failed = tasks.iter().any(|t| matches!(t.status, TaskStatus::Failed(_)));
             let can_clear_completed = tasks.iter().any(|t| t.status.is_terminal());
 
             if secondary_button_enabled(ui, palette, "全部暂停", can_pause_all).clicked() {
@@ -208,13 +187,10 @@ pub fn render_queue_tab(
             if secondary_button_enabled(ui, palette, "全部继续", can_resume_paused).clicked() {
                 actions.push(QueueAction::ResumeAllPaused);
             }
-            if secondary_button_enabled(ui, palette, "全部重试失败", can_retry_failed).clicked()
-            {
+            if secondary_button_enabled(ui, palette, "全部重试失败", can_retry_failed).clicked() {
                 actions.push(QueueAction::RetryAllFailed);
             }
-            if danger_button_enabled(ui, palette, "清理已完成/已取消", can_clear_completed)
-                .clicked()
-            {
+            if danger_button_enabled(ui, palette, "清理已完成/已取消", can_clear_completed).clicked() {
                 actions.push(QueueAction::ClearCompleted);
             }
         });

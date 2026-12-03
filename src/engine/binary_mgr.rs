@@ -8,8 +8,7 @@ use tokio::process::Command;
 use crate::config::AppConfig;
 use crate::models::BinaryStatus;
 
-const YTDLP_RELEASE_URL: &str =
-    "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_win.zip";
+const YTDLP_RELEASE_URL: &str = "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_win.zip";
 const FFMPEG_RELEASE_URL: &str =
     "https://github.com/yt-dlp/FFmpeg-Builds/releases/latest/download/ffmpeg-master-latest-win64-gpl.zip";
 
@@ -45,21 +44,14 @@ pub fn managed_ytdlp_path() -> PathBuf {
 }
 
 /// Detect available `yt-dlp` and `ffmpeg` binaries and query their versions.
-pub async fn detect_binaries(
-    custom_ytdlp: Option<&Path>,
-    custom_ffmpeg: Option<&Path>,
-) -> BinaryStatus {
+pub async fn detect_binaries(custom_ytdlp: Option<&Path>, custom_ffmpeg: Option<&Path>) -> BinaryStatus {
     let mut status = BinaryStatus {
         ytdlp_source: "未检测到".to_string(),
         ffmpeg_source: "未检测到".to_string(),
         ..Default::default()
     };
 
-    if let Some((path, source)) = locate_binary(
-        custom_ytdlp,
-        &["yt-dlp.exe", "yt-dlp"],
-        Some(&managed_ytdlp_path()),
-    ) {
+    if let Some((path, source)) = locate_binary(custom_ytdlp, &["yt-dlp.exe", "yt-dlp"], Some(&managed_ytdlp_path())) {
         status.ytdlp_version = read_version_output(&path, &["--version"]).await;
         status.ytdlp_path = Some(path);
         status.ytdlp_source = source;
@@ -72,14 +64,7 @@ pub async fn detect_binaries(
     ) {
         status.ffmpeg_version = read_version_output(&path, &["-version"])
             .await
-            .map(|first| {
-                first
-                    .split(" Copyright")
-                    .next()
-                    .unwrap_or(&first)
-                    .trim()
-                    .to_string()
-            });
+            .map(|first| first.split(" Copyright").next().unwrap_or(&first).trim().to_string());
         status.ffmpeg_path = Some(path);
         status.ffmpeg_source = source;
     }
@@ -87,11 +72,7 @@ pub async fn detect_binaries(
     status
 }
 
-fn locate_binary(
-    custom: Option<&Path>,
-    names: &[&str],
-    managed_candidate: Option<&Path>,
-) -> Option<(PathBuf, String)> {
+fn locate_binary(custom: Option<&Path>, names: &[&str], managed_candidate: Option<&Path>) -> Option<(PathBuf, String)> {
     if let Some(p) = custom
         && p.is_file()
     {
@@ -186,8 +167,7 @@ where
 
     let zip_clone = zip_part.clone();
     let bin_clone = bin_dir.clone();
-    tokio::task::spawn_blocking(move || extract_ytdlp_from_zip(&zip_clone, &bin_clone))
-        .await??;
+    tokio::task::spawn_blocking(move || extract_ytdlp_from_zip(&zip_clone, &bin_clone)).await??;
 
     let _ = tokio::fs::remove_file(&zip_part).await;
 
@@ -288,8 +268,7 @@ where
 
     let zip_path_clone = zip_part.clone();
     let bin_dir_clone = bin_dir.clone();
-    tokio::task::spawn_blocking(move || extract_ffmpeg_from_zip(&zip_path_clone, &bin_dir_clone))
-        .await??;
+    tokio::task::spawn_blocking(move || extract_ffmpeg_from_zip(&zip_path_clone, &bin_dir_clone)).await??;
 
     let _ = tokio::fs::remove_file(&zip_part).await;
 
@@ -300,14 +279,7 @@ where
 
     let version = read_version_output(&target_ffmpeg, &["-version"])
         .await
-        .map(|first| {
-            first
-                .split(" Copyright")
-                .next()
-                .unwrap_or(&first)
-                .trim()
-                .to_string()
-        })
+        .map(|first| first.split(" Copyright").next().unwrap_or(&first).trim().to_string())
         .unwrap_or_else(|| "已安装".to_string());
 
     Ok((target_ffmpeg, version))
@@ -360,10 +332,7 @@ mod tests {
 
     #[test]
     fn extract_ytdlp_from_zip_replaces_old_internal_and_cleans_staging() {
-        let root = std::env::temp_dir().join(format!(
-            "winytdlp_zip_test_{}",
-            uuid::Uuid::new_v4().simple()
-        ));
+        let root = std::env::temp_dir().join(format!("winytdlp_zip_test_{}", uuid::Uuid::new_v4().simple()));
         let bin_dir = root.join("bin");
         let old_internal = bin_dir.join("_internal");
         std::fs::create_dir_all(&old_internal).unwrap();

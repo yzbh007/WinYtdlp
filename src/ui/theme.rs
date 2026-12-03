@@ -1,6 +1,5 @@
 use egui::{
-    Color32, CornerRadius, FontData, FontDefinitions, FontFamily, Margin, Pos2, Rect, Sense,
-    Stroke, Vec2, Visuals,
+    Color32, CornerRadius, FontData, FontDefinitions, FontFamily, Margin, Pos2, Rect, Sense, Stroke, Vec2, Visuals,
 };
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -210,12 +209,7 @@ pub fn primary_button(ui: &mut egui::Ui, palette: Palette, label: &str) -> egui:
     primary_button_enabled(ui, palette, label, true)
 }
 
-pub fn primary_button_enabled(
-    ui: &mut egui::Ui,
-    palette: Palette,
-    label: &str,
-    enabled: bool,
-) -> egui::Response {
+pub fn primary_button_enabled(ui: &mut egui::Ui, palette: Palette, label: &str, enabled: bool) -> egui::Response {
     let btn = egui::Button::new(egui::RichText::new(label).strong().color(palette.accent_fg))
         .fill(palette.accent)
         .stroke(Stroke::NONE)
@@ -233,12 +227,7 @@ pub fn secondary_button(ui: &mut egui::Ui, palette: Palette, label: &str) -> egu
     secondary_button_enabled(ui, palette, label, true)
 }
 
-pub fn secondary_button_enabled(
-    ui: &mut egui::Ui,
-    palette: Palette,
-    label: &str,
-    enabled: bool,
-) -> egui::Response {
+pub fn secondary_button_enabled(ui: &mut egui::Ui, palette: Palette, label: &str, enabled: bool) -> egui::Response {
     let btn = egui::Button::new(egui::RichText::new(label).color(palette.text_primary))
         .fill(palette.bg_card_elevated)
         .stroke(Stroke::new(1.0_f32, palette.border))
@@ -256,12 +245,7 @@ pub fn danger_button(ui: &mut egui::Ui, palette: Palette, label: &str) -> egui::
     danger_button_enabled(ui, palette, label, true)
 }
 
-pub fn danger_button_enabled(
-    ui: &mut egui::Ui,
-    palette: Palette,
-    label: &str,
-    enabled: bool,
-) -> egui::Response {
+pub fn danger_button_enabled(ui: &mut egui::Ui, palette: Palette, label: &str, enabled: bool) -> egui::Response {
     let btn = egui::Button::new(egui::RichText::new(label).color(palette.danger))
         .fill(palette.danger.gamma_multiply(0.12))
         .stroke(Stroke::new(1.0_f32, palette.danger.gamma_multiply(0.45)))
@@ -277,11 +261,7 @@ pub fn danger_button_enabled(
 
 /// Render a standard square-ish checkbox (`corner_radius = 3`) instead of inheriting
 /// the global `CornerRadius::same(8)` which turns 14x14 checkboxes into circles.
-pub fn square_checkbox(
-    ui: &mut egui::Ui,
-    checked: &mut bool,
-    text: impl Into<egui::WidgetText>,
-) -> egui::Response {
+pub fn square_checkbox(ui: &mut egui::Ui, checked: &mut bool, text: impl Into<egui::WidgetText>) -> egui::Response {
     // Mutate and restore corner_radius directly on `ui` (without `ui.scope`) so
     // `horizontal_wrapped` measures the checkbox's full width instead of squeezing
     // its label into remaining line space.
@@ -309,14 +289,8 @@ pub fn square_checkbox(
 }
 
 /// Compute a thumbnail frame size that hugs the loaded image's aspect ratio within `max_size`.
-pub fn adaptive_thumb_size(
-    ctx: &egui::Context,
-    uri: &str,
-    max_size: Vec2,
-    min_width: f32,
-) -> Vec2 {
-    if let Ok(egui::load::TexturePoll::Ready { texture }) =
-        egui::Image::from_uri(uri).load_for_size(ctx, max_size)
+pub fn adaptive_thumb_size(ctx: &egui::Context, uri: &str, max_size: Vec2, min_width: f32) -> Vec2 {
+    if let Ok(egui::load::TexturePoll::Ready { texture }) = egui::Image::from_uri(uri).load_for_size(ctx, max_size)
         && texture.size.x > 0.0
         && texture.size.y > 0.0
     {
@@ -328,11 +302,7 @@ pub fn adaptive_thumb_size(
 }
 
 /// Compact copy-to-clipboard icon button placed beside URLs; switches to a checkmark for 1 second after click.
-pub fn url_copy_icon_button(
-    ui: &mut egui::Ui,
-    palette: Palette,
-    id_salt: impl std::hash::Hash,
-) -> bool {
+pub fn url_copy_icon_button(ui: &mut egui::Ui, palette: Palette, id_salt: impl std::hash::Hash) -> bool {
     let id = egui::Id::new(("url_copy_btn", id_salt));
     let now = ui.ctx().input(|i| i.time);
     let copied_until = ui.ctx().data_mut(|d| d.get_temp::<f64>(id));
@@ -357,7 +327,7 @@ pub fn url_copy_icon_button(
 
     let painter = ui.painter();
     if is_copied {
-        let stroke = Stroke::new(1.8, palette.success);
+        let stroke = Stroke::new(1.8_f32, palette.success);
         let c = rect.center();
         painter.line_segment(
             [Pos2::new(c.x - 4.0, c.y + 0.5), Pos2::new(c.x - 1.2, c.y + 3.5)],
@@ -375,15 +345,11 @@ pub fn url_copy_icon_button(
             .show(ui.ctx(), |ui| {
                 egui::Frame::NONE
                     .fill(palette.bg_card_elevated)
-                    .stroke(Stroke::new(1.0, palette.border))
+                    .stroke(Stroke::new(1.0_f32, palette.border))
                     .corner_radius(CornerRadius::same(5))
                     .inner_margin(egui::Margin::symmetric(7, 3))
                     .show(ui, |ui| {
-                        ui.label(
-                            egui::RichText::new("已复制")
-                                .size(11.5)
-                                .color(palette.success),
-                        );
+                        ui.label(egui::RichText::new("已复制").size(11.5).color(palette.success));
                     });
             });
     } else {
@@ -395,7 +361,7 @@ pub fn url_copy_icon_button(
         if resp.hovered() {
             painter.rect_filled(rect, CornerRadius::same(4), palette.accent_soft);
         }
-        let stroke = Stroke::new(1.25, color);
+        let stroke = Stroke::new(1.25_f32, color);
         let front = egui::Rect::from_min_max(
             Pos2::new(rect.left() + 5.0, rect.top() + 5.0),
             Pos2::new(rect.right() - 2.5, rect.bottom() - 2.0),
@@ -410,21 +376,14 @@ pub fn url_copy_icon_button(
 
     if resp.clicked() {
         ui.ctx().data_mut(|d| d.insert_temp(id, now + 1.0));
-        ui.ctx()
-            .request_repaint_after(std::time::Duration::from_secs(1));
+        ui.ctx().request_repaint_after(std::time::Duration::from_secs(1));
         true
     } else {
         false
     }
 }
 
-pub fn custom_progress_bar(
-    ui: &mut egui::Ui,
-    palette: Palette,
-    percent: f32,
-    bar_color: Color32,
-    overlay_text: &str,
-) {
+pub fn custom_progress_bar(ui: &mut egui::Ui, palette: Palette, percent: f32, bar_color: Color32, overlay_text: &str) {
     let desired = Vec2::new(ui.available_width(), 20.0);
     let (rect, _resp) = ui.allocate_exact_size(desired, Sense::hover());
     let painter = ui.painter_at(rect);
@@ -475,10 +434,7 @@ pub fn speed_sparkline(ui: &mut egui::Ui, palette: Palette, samples: &VecDeque<f
     for frac in [0.25_f32, 0.5, 0.75] {
         let y = rect.bottom() - rect.height() * frac;
         painter.line_segment(
-            [
-                Pos2::new(rect.left() + 4.0, y),
-                Pos2::new(rect.right() - 4.0, y),
-            ],
+            [Pos2::new(rect.left() + 4.0, y), Pos2::new(rect.right() - 4.0, y)],
             Stroke::new(0.6_f32, palette.border.gamma_multiply(0.5)),
         );
     }

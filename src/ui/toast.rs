@@ -57,10 +57,10 @@ impl ToastKind {
     /// Signature React-Toastify accent color for each notification level.
     pub fn accent_color(self) -> Color32 {
         match self {
-            Self::Info => Color32::from_rgb(52, 152, 219), // #3498DB
+            Self::Info => Color32::from_rgb(52, 152, 219),  // #3498DB
             Self::Success => Color32::from_rgb(7, 188, 12), // #07BC0C
-            Self::Warn => Color32::from_rgb(241, 196, 15), // #F1C40F
-            Self::Error => Color32::from_rgb(231, 76, 60), // #E74C3C
+            Self::Warn => Color32::from_rgb(241, 196, 15),  // #F1C40F
+            Self::Error => Color32::from_rgb(231, 76, 60),  // #E74C3C
         }
     }
 }
@@ -142,12 +142,7 @@ impl ToastHost {
         self.push_with_duration(kind, message, kind.default_duration());
     }
 
-    pub fn push_with_duration(
-        &mut self,
-        kind: ToastKind,
-        message: impl Into<String>,
-        duration: Duration,
-    ) {
+    pub fn push_with_duration(&mut self, kind: ToastKind, message: impl Into<String>, duration: Duration) {
         let id = self.next_id;
         self.next_id = self.next_id.wrapping_add(1);
         let item = ToastItem::new(id, kind, message.into(), duration);
@@ -343,23 +338,19 @@ impl ToastItem {
 
     fn opacity(&self, now: Instant) -> f32 {
         if let Some(started) = self.dismissing_at {
-            let t = (now.saturating_duration_since(started).as_secs_f32() / EXIT_ANIM_SECS)
-                .clamp(0.0, 1.0);
+            let t = (now.saturating_duration_since(started).as_secs_f32() / EXIT_ANIM_SECS).clamp(0.0, 1.0);
             return 1.0 - t;
         }
-        let t = (now.saturating_duration_since(self.created_at).as_secs_f32() / ENTER_ANIM_SECS)
-            .clamp(0.0, 1.0);
+        let t = (now.saturating_duration_since(self.created_at).as_secs_f32() / ENTER_ANIM_SECS).clamp(0.0, 1.0);
         ease_out_cubic(t)
     }
 
     fn slide_offset_x(&self, now: Instant) -> f32 {
         if let Some(started) = self.dismissing_at {
-            let t = (now.saturating_duration_since(started).as_secs_f32() / EXIT_ANIM_SECS)
-                .clamp(0.0, 1.0);
+            let t = (now.saturating_duration_since(started).as_secs_f32() / EXIT_ANIM_SECS).clamp(0.0, 1.0);
             return 28.0 * (t * t);
         }
-        let t = (now.saturating_duration_since(self.created_at).as_secs_f32() / ENTER_ANIM_SECS)
-            .clamp(0.0, 1.0);
+        let t = (now.saturating_duration_since(self.created_at).as_secs_f32() / ENTER_ANIM_SECS).clamp(0.0, 1.0);
         26.0 * (1.0 - ease_out_cubic(t))
     }
 }
@@ -464,8 +455,7 @@ fn render_toast_card(
                         ui.spacing_mut().item_spacing.x = icon_gap;
 
                         // Vector status icon (solid shape + crisp geometric glyph)
-                        let (icon_rect, _) =
-                            ui.allocate_exact_size(Vec2::splat(icon_size), Sense::hover());
+                        let (icon_rect, _) = ui.allocate_exact_size(Vec2::splat(icon_size), Sense::hover());
                         paint_toast_icon(
                             ui.painter(),
                             icon_rect,
@@ -509,18 +499,9 @@ fn render_toast_card(
             } else {
                 close_idle_color
             };
-            paint_close_cross(
-                &painter,
-                close_hit_rect.center(),
-                4.5,
-                with_opacity(close_col, alpha),
-            );
+            paint_close_cross(&painter, close_hit_rect.center(), 4.5, with_opacity(close_col, alpha));
 
-            let card_sense = if close_on_click {
-                Sense::click()
-            } else {
-                Sense::hover()
-            };
+            let card_sense = if close_on_click { Sense::click() } else { Sense::hover() };
             let card_resp = ui.interact(card_rect, area_id, card_sense);
 
             if close_resp.clicked() || (close_on_click && card_resp.clicked()) {
@@ -531,13 +512,7 @@ fn render_toast_card(
     (card_rect, dismiss_clicked)
 }
 
-fn paint_toast_icon(
-    painter: &egui::Painter,
-    rect: Rect,
-    kind: ToastKind,
-    fill: Color32,
-    glyph: Color32,
-) {
+fn paint_toast_icon(painter: &egui::Painter, rect: Rect, kind: ToastKind, fill: Color32, glyph: Color32) {
     let c = rect.center();
     let r = rect.width().min(rect.height()) * 0.5;
 
@@ -668,21 +643,12 @@ mod tests {
             ToastKind::infer("未检测到 yt-dlp.exe，请前往「内核与历史」一键安装"),
             ToastKind::Warn
         );
-        assert_eq!(
-            ToastKind::infer("已捕获剪贴板链接并开始解析"),
-            ToastKind::Info
-        );
+        assert_eq!(ToastKind::infer("已捕获剪贴板链接并开始解析"), ToastKind::Info);
 
         assert_eq!(ToastKind::Info.default_duration(), Duration::from_secs(2));
-        assert_eq!(
-            ToastKind::Success.default_duration(),
-            Duration::from_secs(2)
-        );
+        assert_eq!(ToastKind::Success.default_duration(), Duration::from_secs(2));
         assert_eq!(ToastKind::Warn.default_duration(), Duration::from_secs(2));
-        assert_eq!(
-            ToastKind::Error.default_duration(),
-            Duration::from_millis(5500)
-        );
+        assert_eq!(ToastKind::Error.default_duration(), Duration::from_millis(5500));
     }
 
     #[test]

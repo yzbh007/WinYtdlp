@@ -14,16 +14,15 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
 use crate::command_builder::{
-    build_download_args, can_auto_retry_with_firefox_cookies, format_command_preview,
-    is_youtube_bot_check_error,
+    build_download_args, can_auto_retry_with_firefox_cookies, format_command_preview, is_youtube_bot_check_error,
 };
 use crate::config::{AppConfig, CookieBrowser, DownloadOptions, QualityPreset, SavedPreset};
 use crate::engine::downloader::{WorkerEvent, cleanup_task_temp_dir};
 use crate::engine::prober::looks_like_direct_media_url;
 use crate::engine::{EngineEvent, EngineHandle};
 use crate::models::{
-    BinaryStatus, DownloadTask, EngineKind, HistoryRecord, TaskStatus, VideoInfo,
-    next_available_path, parse_file_lock_error,
+    BinaryStatus, DownloadTask, EngineKind, HistoryRecord, TaskStatus, VideoInfo, next_available_path,
+    parse_file_lock_error,
 };
 use crate::storage::normalize_restored_task;
 use crate::ui::tab_probe::{ProbeAction, ProbeTabState, render_probe_tab};
@@ -79,13 +78,9 @@ impl WinYtdlpApp {
         let palette = Palette::from_dark(config.dark_mode);
         apply_theme(ctx, palette);
 
-        let (engine, event_rx) =
-            EngineHandle::new(config.max_concurrent_downloads).expect("init tokio engine");
+        let (engine, event_rx) = EngineHandle::new(config.max_concurrent_downloads).expect("init tokio engine");
         engine.bind_egui_context(ctx.clone());
-        engine.detect_binaries(
-            config.custom_ytdlp_path.clone(),
-            config.custom_ffmpeg_path.clone(),
-        );
+        engine.detect_binaries(config.custom_ytdlp_path.clone(), config.custom_ffmpeg_path.clone());
         engine.load_history();
 
         let mut tasks = engine.load_queue_sync();
@@ -104,10 +99,7 @@ impl WinYtdlpApp {
         }
 
         let mut clipboard = arboard::Clipboard::new().ok();
-        let initial_clip = clipboard
-            .as_mut()
-            .and_then(|cb| cb.get_text().ok())
-            .unwrap_or_default();
+        let initial_clip = clipboard.as_mut().and_then(|cb| cb.get_text().ok()).unwrap_or_default();
         engine.start_clipboard_watcher(config.clipboard_monitor, initial_clip);
 
         let mut speed_history = VecDeque::with_capacity(60);
@@ -153,10 +145,7 @@ impl WinYtdlpApp {
                 return false;
             }
             if self.binaries.ytdlp_path.is_none() {
-                self.show_toast_kind(
-                    ToastKind::Warn,
-                    "未检测到 yt-dlp.exe，请前往「内核与历史」一键安装",
-                );
+                self.show_toast_kind(ToastKind::Warn, "未检测到 yt-dlp.exe，请前往「内核与历史」一键安装");
                 self.tab = AppTab::Toolbox;
                 return false;
             }
@@ -221,14 +210,9 @@ impl WinYtdlpApp {
                     self.toolbox_state.installing_ytdlp = false;
                     match res {
                         Ok((path, version)) => {
-                            self.toolbox_state.install_message = Some(format!(
-                                "成功安装 yt-dlp.exe v{version} ({})",
-                                path.display()
-                            ));
-                            self.show_toast_kind(
-                                ToastKind::Success,
-                                format!("yt-dlp.exe v{version} 已就绪"),
-                            );
+                            self.toolbox_state.install_message =
+                                Some(format!("成功安装 yt-dlp.exe v{version} ({})", path.display()));
+                            self.show_toast_kind(ToastKind::Success, format!("yt-dlp.exe v{version} 已就绪"));
                             self.engine.detect_binaries(
                                 self.config.custom_ytdlp_path.clone(),
                                 self.config.custom_ffmpeg_path.clone(),
@@ -262,8 +246,7 @@ impl WinYtdlpApp {
                             );
                         }
                         Err(err) => {
-                            self.toolbox_state.ffmpeg_install_message =
-                                Some(format!("下载或解压失败: {err}"));
+                            self.toolbox_state.ffmpeg_install_message = Some(format!("下载或解压失败: {err}"));
                         }
                     }
                 }
@@ -304,10 +287,7 @@ impl WinYtdlpApp {
                     let display_title = title.clone();
                     self.enqueue_task(url, title, extractor, thumbnail, false, *options);
                     self.tab = AppTab::Queue;
-                    self.show_toast_kind(
-                        ToastKind::Success,
-                        format!("已加入下载队列: {display_title}"),
-                    );
+                    self.show_toast_kind(ToastKind::Success, format!("已加入下载队列: {display_title}"));
                 }
                 EngineEvent::EnqueueRejected { url, reason } => {
                     self.probe_state.direct_enqueuing = false;
@@ -319,10 +299,7 @@ impl WinYtdlpApp {
                     if is_youtube_bot_check_error(&reason) {
                         self.show_toast_kind(ToastKind::Error, YOUTUBE_BOT_LOGIN_TOAST);
                     } else {
-                        self.show_toast_kind(
-                            ToastKind::Error,
-                            format!("无效的媒体链接，未加入队列: {reason}"),
-                        );
+                        self.show_toast_kind(ToastKind::Error, format!("无效的媒体链接，未加入队列: {reason}"));
                     }
                 }
                 EngineEvent::ClipboardUrlDetected(url) => {
@@ -455,14 +432,10 @@ impl WinYtdlpApp {
                             return;
                         }
 
-                        if let Some((target_path, temp_path)) =
-                            parse_file_lock_error(&err, task.output_path.as_deref())
+                        if let Some((target_path, temp_path)) = parse_file_lock_error(&err, task.output_path.as_deref())
                         {
                             task.output_path = Some(target_path.clone());
-                            task.status = TaskStatus::FileLocked {
-                                target_path,
-                                temp_path,
-                            };
+                            task.status = TaskStatus::FileLocked { target_path, temp_path };
                             task.progress.stage_label = "目标文件被占用".to_string();
                         } else {
                             if is_youtube_bot_check_error(&err) {
@@ -478,10 +451,7 @@ impl WinYtdlpApp {
                                 url: task.url.clone(),
                                 title: task.title.clone(),
                                 format_summary: task.options.format_summary(),
-                                output_path: task
-                                    .output_path
-                                    .as_ref()
-                                    .map(|p| p.to_string_lossy().to_string()),
+                                output_path: task.output_path.as_ref().map(|p| p.to_string_lossy().to_string()),
                                 file_size,
                                 status: "失败".to_string(),
                                 error_message: Some(err),
@@ -508,10 +478,7 @@ impl WinYtdlpApp {
                             url: task.url.clone(),
                             title: task.title.clone(),
                             format_summary: task.options.format_summary(),
-                            output_path: task
-                                .output_path
-                                .as_ref()
-                                .map(|p| p.to_string_lossy().to_string()),
+                            output_path: task.output_path.as_ref().map(|p| p.to_string_lossy().to_string()),
                             file_size,
                             status: "已完成".to_string(),
                             error_message: None,
@@ -568,9 +535,7 @@ impl WinYtdlpApp {
             .probe_state
             .preset_options
             .get_or_insert_with(|| self.config.default_options.clone());
-        if active_opts.selected_video_format_id.is_some()
-            || active_opts.selected_audio_format_id.is_some()
-        {
+        if active_opts.selected_video_format_id.is_some() || active_opts.selected_audio_format_id.is_some() {
             active_opts.selected_video_format_id = None;
             active_opts.selected_audio_format_id = None;
         }
@@ -597,10 +562,7 @@ impl WinYtdlpApp {
         } else if looks_like_direct_media_url(&url) {
             EngineKind::NativeHttp
         } else {
-            self.show_toast_kind(
-                ToastKind::Warn,
-                "未检测到 yt-dlp.exe，请前往「内核与历史」一键安装",
-            );
+            self.show_toast_kind(ToastKind::Warn, "未检测到 yt-dlp.exe，请前往「内核与历史」一键安装");
             self.tab = AppTab::Toolbox;
             return;
         };
@@ -611,8 +573,7 @@ impl WinYtdlpApp {
             .as_ref()
             .map(|p| p.to_string_lossy().to_string())
             .unwrap_or_else(|| "yt-dlp".to_string());
-        let preview_args =
-            build_download_args(&url, &options, self.binaries.ffmpeg_path.as_deref(), true);
+        let preview_args = build_download_args(&url, &options, self.binaries.ffmpeg_path.as_deref(), true);
         let cmd_preview = format_command_preview(&exe_name, &preview_args);
 
         let task = DownloadTask::new(
@@ -645,18 +606,14 @@ impl WinYtdlpApp {
         if selected.is_empty() {
             return;
         }
-        if options.quality_preset != QualityPreset::CustomFormat
-            || options.custom_format_expr.trim().is_empty()
-        {
+        if options.quality_preset != QualityPreset::CustomFormat || options.custom_format_expr.trim().is_empty() {
             options.selected_video_format_id = None;
             options.selected_audio_format_id = None;
         }
         for entry in selected {
             let mut entry_opts = options.clone();
-            entry_opts.output_template =
-                expand_playlist_template(&entry_opts.output_template, &info, entry.index);
-            let entry_url = if entry.url.starts_with("http://") || entry.url.starts_with("https://")
-            {
+            entry_opts.output_template = expand_playlist_template(&entry_opts.output_template, &info, entry.index);
+            let entry_url = if entry.url.starts_with("http://") || entry.url.starts_with("https://") {
                 entry_opts.playlist_mode = crate::config::PlaylistMode::SingleVideo;
                 entry_opts.playlist_items.clear();
                 entry.url.clone()
@@ -722,9 +679,7 @@ impl WinYtdlpApp {
         self.drain_engine_events();
         self.sample_bandwidth();
 
-        if self.queue_progress_dirty
-            && self.last_queue_progress_flush.elapsed() >= Duration::from_secs(2)
-        {
+        if self.queue_progress_dirty && self.last_queue_progress_flush.elapsed() >= Duration::from_secs(2) {
             self.persist_queue_now();
         }
 
@@ -753,12 +708,7 @@ impl WinYtdlpApp {
                         egui::Image::new(egui::include_image!("../../assets/sidebar_icon.png"))
                             .fit_to_exact_size(egui::vec2(26.0, 26.0)),
                     );
-                    ui.label(
-                        RichText::new("WinYtdlp")
-                            .size(22.0)
-                            .strong()
-                            .color(palette.accent),
-                    );
+                    ui.label(RichText::new("WinYtdlp").size(22.0).strong().color(palette.accent));
                 });
                 ui.add_space(14.0);
 
@@ -783,8 +733,7 @@ impl WinYtdlpApp {
                 for (target, label, count_badge) in nav_items {
                     let selected = self.tab == target;
                     let item_id = ui.id().with(("nav_item", format!("{target:?}")));
-                    let hovered =
-                        !selected && ui.ctx().read_response(item_id).is_some_and(|r| r.hovered());
+                    let hovered = !selected && ui.ctx().read_response(item_id).is_some_and(|r| r.hovered());
                     let fill = if selected {
                         palette.accent_soft
                     } else if hovered {
@@ -799,11 +748,7 @@ impl WinYtdlpApp {
                     } else {
                         Stroke::new(1.2_f32, egui::Color32::TRANSPARENT)
                     };
-                    let text_col = if selected {
-                        palette.accent
-                    } else {
-                        palette.text_primary
-                    };
+                    let text_col = if selected { palette.accent } else { palette.text_primary };
 
                     let frame_resp = egui::Frame::NONE
                         .fill(fill)
@@ -814,18 +759,13 @@ impl WinYtdlpApp {
                             ui.set_width(ui.available_width());
                             ui.horizontal(|ui| {
                                 ui.add(
-                                    egui::Label::new(
-                                        RichText::new(label).size(14.0).strong().color(text_col),
-                                    )
-                                    .selectable(false),
+                                    egui::Label::new(RichText::new(label).size(14.0).strong().color(text_col))
+                                        .selectable(false),
                                 );
                                 if let Some(cnt) = count_badge {
-                                    ui.with_layout(
-                                        egui::Layout::right_to_left(egui::Align::Center),
-                                        |ui| {
-                                            badge(ui, &cnt, palette.accent, palette.accent_soft);
-                                        },
-                                    );
+                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                        badge(ui, &cnt, palette.accent, palette.accent_soft);
+                                    });
                                 }
                             });
                         });
@@ -843,10 +783,7 @@ impl WinYtdlpApp {
                     .show_separator_line(false)
                     .show_inside(ui, |ui| {
                         let status_card_id = ui.id().with("sidebar_kernel_status_card");
-                        let status_hovered = ui
-                            .ctx()
-                            .read_response(status_card_id)
-                            .is_some_and(|r| r.hovered());
+                        let status_hovered = ui.ctx().read_response(status_card_id).is_some_and(|r| r.hovered());
                         let status_stroke = if status_hovered {
                             Stroke::new(1.0_f32, palette.accent.gamma_multiply(0.7))
                         } else {
@@ -879,10 +816,8 @@ impl WinYtdlpApp {
                                     palette.warning
                                 };
                                 ui.add(
-                                    egui::Label::new(
-                                        RichText::new(ytdlp_lbl).size(11.5).color(ytdlp_col),
-                                    )
-                                    .selectable(false),
+                                    egui::Label::new(RichText::new(ytdlp_lbl).size(11.5).color(ytdlp_col))
+                                        .selectable(false),
                                 );
 
                                 let ff_lbl = if self.binaries.ffmpeg_path.is_some() {
@@ -896,18 +831,11 @@ impl WinYtdlpApp {
                                     palette.warning
                                 };
                                 ui.add(
-                                    egui::Label::new(
-                                        RichText::new(ff_lbl).size(11.5).color(ff_col),
-                                    )
-                                    .selectable(false),
+                                    egui::Label::new(RichText::new(ff_lbl).size(11.5).color(ff_col)).selectable(false),
                                 );
                             });
                         if ui
-                            .interact(
-                                status_frame_resp.response.rect,
-                                status_card_id,
-                                egui::Sense::click(),
-                            )
+                            .interact(status_frame_resp.response.rect, status_card_id, egui::Sense::click())
                             .on_hover_cursor(egui::CursorIcon::PointingHand)
                             .on_hover_text("点击前往「内核与历史」")
                             .clicked()
@@ -939,31 +867,21 @@ impl WinYtdlpApp {
 
         // Main central panel
         egui::CentralPanel::default()
-            .frame(
-                egui::Frame::NONE
-                    .fill(palette.bg_canvas)
-                    .inner_margin(Margin::same(16)),
-            )
+            .frame(egui::Frame::NONE.fill(palette.bg_canvas).inner_margin(Margin::same(16)))
             .show_inside(ui, |ui| {
                 if self.tab == AppTab::Settings {
                     let is_dirty = self.config.default_options != self.saved_config.default_options
                         || self.config.saved_presets != self.saved_config.saved_presets
                         || self.config.clipboard_monitor != self.saved_config.clipboard_monitor;
-                    let actions = render_settings_tab(
-                        ui,
-                        palette,
-                        &mut self.settings_state,
-                        &mut self.config,
-                        is_dirty,
-                    );
+                    let actions =
+                        render_settings_tab(ui, palette, &mut self.settings_state, &mut self.config, is_dirty);
                     self.handle_settings_actions(actions);
                 } else {
                     egui::ScrollArea::vertical()
                         .auto_shrink([false, false])
                         .show(ui, |ui| match self.tab {
                             AppTab::Probe => {
-                                let ytdlp_ready =
-                                    !self.binaries_checked || self.binaries.ytdlp_path.is_some();
+                                let ytdlp_ready = !self.binaries_checked || self.binaries.ytdlp_path.is_some();
                                 let actions = render_probe_tab(
                                     ui,
                                     palette,
@@ -1020,20 +938,13 @@ impl WinYtdlpApp {
                     options,
                 } => {
                     if title == url {
-                        if self.binaries.ytdlp_path.is_none() && !looks_like_direct_media_url(&url)
-                        {
+                        if self.binaries.ytdlp_path.is_none() && !looks_like_direct_media_url(&url) {
                             self.probe_state.direct_enqueuing = false;
-                            self.show_toast_kind(
-                                ToastKind::Warn,
-                                "未检测到 yt-dlp.exe，请前往「内核与历史」一键安装",
-                            );
+                            self.show_toast_kind(ToastKind::Warn, "未检测到 yt-dlp.exe，请前往「内核与历史」一键安装");
                             self.tab = AppTab::Toolbox;
                         } else {
-                            self.engine.validate_and_prepare_enqueue(
-                                url,
-                                *options,
-                                self.binaries.ytdlp_path.clone(),
-                            );
+                            self.engine
+                                .validate_and_prepare_enqueue(url, *options, self.binaries.ytdlp_path.clone());
                             self.show_toast_kind(ToastKind::Info, "正在校验链接并加入下载队列...");
                         }
                     } else {
@@ -1079,12 +990,7 @@ impl WinYtdlpApp {
                     }
                 }
                 QueueAction::ResumeOrRetry(id) => {
-                    let Some(kind) = self
-                        .tasks
-                        .iter()
-                        .find(|t| t.id == id)
-                        .map(|t| t.engine_kind)
-                    else {
+                    let Some(kind) = self.tasks.iter().find(|t| t.id == id).map(|t| t.engine_kind) else {
                         continue;
                     };
                     if !self.can_resume_engine(kind) {
@@ -1149,9 +1055,10 @@ impl WinYtdlpApp {
                     }
                 }
                 QueueAction::ResumeAllPaused => {
-                    let needs_ytdlp = self.tasks.iter().any(|t| {
-                        matches!(t.status, TaskStatus::Paused) && t.engine_kind == EngineKind::YtDlp
-                    });
+                    let needs_ytdlp = self
+                        .tasks
+                        .iter()
+                        .any(|t| matches!(t.status, TaskStatus::Paused) && t.engine_kind == EngineKind::YtDlp);
                     if needs_ytdlp && !self.can_resume_engine(EngineKind::YtDlp) {
                         continue;
                     }
@@ -1181,10 +1088,10 @@ impl WinYtdlpApp {
                     }
                 }
                 QueueAction::RetryAllFailed => {
-                    let needs_ytdlp = self.tasks.iter().any(|t| {
-                        matches!(t.status, TaskStatus::Failed(_))
-                            && t.engine_kind == EngineKind::YtDlp
-                    });
+                    let needs_ytdlp = self
+                        .tasks
+                        .iter()
+                        .any(|t| matches!(t.status, TaskStatus::Failed(_)) && t.engine_kind == EngineKind::YtDlp);
                     if needs_ytdlp && !self.can_resume_engine(EngineKind::YtDlp) {
                         continue;
                     }
@@ -1241,10 +1148,7 @@ impl WinYtdlpApp {
                 }
                 QueueAction::OpenFile(path) => {
                     if !path.exists() {
-                        self.show_toast_kind(
-                            ToastKind::Warn,
-                            "目标文件或目录不存在（可能已被移动或删除）",
-                        );
+                        self.show_toast_kind(ToastKind::Warn, "目标文件或目录不存在（可能已被移动或删除）");
                     } else {
                         let _ = open::that(&path);
                     }
@@ -1263,11 +1167,7 @@ impl WinYtdlpApp {
 
     fn resolve_locked_task(&mut self, id: uuid::Uuid, ask_dialog: bool) {
         let locked_info = self.tasks.iter().find(|t| t.id == id).and_then(|t| {
-            if let TaskStatus::FileLocked {
-                target_path,
-                temp_path,
-            } = &t.status
-            {
+            if let TaskStatus::FileLocked { target_path, temp_path } = &t.status {
                 Some((target_path.clone(), temp_path.clone()))
             } else {
                 None
@@ -1347,8 +1247,7 @@ impl WinYtdlpApp {
                 SettingsAction::SaveGlobalConfig => match self.config.save() {
                     Ok(()) => {
                         self.saved_config = self.config.clone();
-                        self.engine
-                            .set_clipboard_monitor(self.saved_config.clipboard_monitor);
+                        self.engine.set_clipboard_monitor(self.saved_config.clipboard_monitor);
                         self.reset_probe_options_to_template();
                         let msg = match self.settings_state.editing_preset_name.as_deref() {
                             Some(name) => format!("模板「{name}」配置已保存到本地"),
@@ -1366,12 +1265,11 @@ impl WinYtdlpApp {
                     self.config.default_options = self.saved_config.default_options.clone();
                     self.config.saved_presets = self.saved_config.saved_presets.clone();
                     self.config.clipboard_monitor = self.saved_config.clipboard_monitor;
-                    self.config.max_concurrent_downloads =
-                        self.saved_config.max_concurrent_downloads;
+                    self.config.max_concurrent_downloads = self.saved_config.max_concurrent_downloads;
                     self.config.saved_presets.retain(|p| p.name != name);
                     self.config.saved_presets.push(SavedPreset {
                         name: name.clone(),
-                        options,
+                        options: *options,
                     });
                     match self.config.save() {
                         Ok(()) => {
@@ -1388,16 +1286,14 @@ impl WinYtdlpApp {
                     self.config.default_options = self.saved_config.default_options.clone();
                     self.config.saved_presets = self.saved_config.saved_presets.clone();
                     self.config.clipboard_monitor = self.saved_config.clipboard_monitor;
-                    self.config.max_concurrent_downloads =
-                        self.saved_config.max_concurrent_downloads;
+                    self.config.max_concurrent_downloads = self.saved_config.max_concurrent_downloads;
                     self.show_toast_kind(ToastKind::Info, "已取消未保存的更改");
                 }
                 SettingsAction::ResetDefaults => {
                     self.config.default_options = DownloadOptions::default();
                     if self.config.save().is_ok() {
                         self.saved_config = self.config.clone();
-                        self.engine
-                            .set_clipboard_monitor(self.saved_config.clipboard_monitor);
+                        self.engine.set_clipboard_monitor(self.saved_config.clipboard_monitor);
                     }
                     self.reset_probe_options_to_template();
                     self.show_toast_kind(ToastKind::Success, "已恢复默认下载参数");
@@ -1491,9 +1387,7 @@ impl WinYtdlpApp {
 }
 
 fn update_title_from_output_path(task: &mut DownloadTask, path: &Path) {
-    if (task.title == task.url
-        || task.title.starts_with("http://")
-        || task.title.starts_with("https://"))
+    if (task.title == task.url || task.title.starts_with("http://") || task.title.starts_with("https://"))
         && let Some(stem) = path.file_stem().and_then(|s| s.to_str())
         && !stem.trim().is_empty()
     {
@@ -1628,9 +1522,7 @@ fn expand_playlist_template(template: &str, info: &VideoInfo, entry_index: usize
                 continue;
             }
             if ch == '0' {
-                let digits_end = after[1..]
-                    .find(|c: char| !c.is_ascii_digit())
-                    .map(|i| 1 + i);
+                let digits_end = after[1..].find(|c: char| !c.is_ascii_digit()).map(|i| 1 + i);
                 if let Some(end) = digits_end
                     && after[end..].starts_with('d')
                     && let Ok(width) = after[1..end].parse::<usize>()

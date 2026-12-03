@@ -144,11 +144,7 @@ mod imp {
 
     pub fn mark_dir_hidden(path: &Path) {
         use std::os::windows::ffi::OsStrExt;
-        let wide: Vec<u16> = path
-            .as_os_str()
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect();
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
         // SAFETY: `wide` is a valid NUL-terminated UTF-16 path string.
         unsafe {
             let _ = SetFileAttributesW(wide.as_ptr(), FILE_ATTRIBUTE_HIDDEN);

@@ -7,9 +7,7 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::command_builder::{build_download_args, format_command_preview};
-use crate::config::{
-    AppConfig, CookieBrowser, DownloadOptions, PlaylistMode, QualityPreset, SponsorBlockMode,
-};
+use crate::config::{AppConfig, CookieBrowser, DownloadOptions, PlaylistMode, QualityPreset, SponsorBlockMode};
 use crate::engine::binary_mgr;
 use crate::engine::downloader::{DownloadJob, WorkerEvent, run_download_job};
 use crate::engine::prober::{looks_like_direct_media_url, probe_media};
@@ -278,9 +276,7 @@ pub fn apply_cli_to_options(cli: &CliArgs, base: &DownloadOptions) -> DownloadOp
 }
 
 pub fn run_cli_mode(cli: CliArgs) -> anyhow::Result<()> {
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()?;
+    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
 
     rt.block_on(async move {
         let config = AppConfig::load();
@@ -329,12 +325,7 @@ pub fn run_cli_mode(cli: CliArgs) -> anyhow::Result<()> {
                     .as_ref()
                     .map(|p| p.to_string_lossy().to_string())
                     .unwrap_or_else(|| "yt-dlp".to_string());
-                let args = build_download_args(
-                    url,
-                    &options,
-                    binaries.ffmpeg_path.as_deref(),
-                    true,
-                );
+                let args = build_download_args(url, &options, binaries.ffmpeg_path.as_deref(), true);
                 println!("{}", format_command_preview(&exe_label, &args));
                 continue;
             }
@@ -400,9 +391,7 @@ pub fn run_cli_mode(cli: CliArgs) -> anyhow::Result<()> {
                     WorkerEvent::OutputFile { path, .. } => {
                         println!("\n[输出] {}", path.display());
                     }
-                    WorkerEvent::Finished {
-                        error: Some(err), ..
-                    } => {
+                    WorkerEvent::Finished { error: Some(err), .. } => {
                         eprintln!("\n[错误] {err}");
                     }
                     WorkerEvent::Finished {

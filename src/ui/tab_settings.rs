@@ -1,13 +1,12 @@
 use egui::{CornerRadius, Margin, RichText};
 
 use crate::config::{
-    AppConfig, CookieBrowser, DownloadOptions, OUTPUT_TEMPLATE_PRESETS, OverwriteMode,
-    PlaylistMode, QualityPreset, SPONSORBLOCK_CATEGORIES, SUBTITLE_LANGUAGE_OPTIONS,
-    SponsorBlockMode, TEMPLATE_VARIABLES,
+    AppConfig, CookieBrowser, DownloadOptions, OUTPUT_TEMPLATE_PRESETS, OverwriteMode, PlaylistMode, QualityPreset,
+    SPONSORBLOCK_CATEGORIES, SUBTITLE_LANGUAGE_OPTIONS, SponsorBlockMode, TEMPLATE_VARIABLES,
 };
 use crate::ui::theme::{
-    Palette, badge, card_frame, danger_button, danger_button_enabled, primary_button,
-    primary_button_enabled, secondary_button, secondary_button_enabled, square_checkbox,
+    Palette, badge, card_frame, danger_button, danger_button_enabled, primary_button, primary_button_enabled,
+    secondary_button, secondary_button_enabled, square_checkbox,
 };
 
 const PANEL_WIDTH: f32 = 748.0;
@@ -18,7 +17,7 @@ pub enum SettingsAction {
     SaveGlobalConfig,
     SaveAsPreset {
         name: String,
-        options: DownloadOptions,
+        options: Box<DownloadOptions>,
     },
     DiscardChanges,
     ResetDefaults,
@@ -36,11 +35,7 @@ pub struct SettingsTabState {
     pub busy: bool,
 }
 
-fn request_preset_switch(
-    state: &mut SettingsTabState,
-    target: Option<String>,
-    is_dirty: bool,
-) {
+fn request_preset_switch(state: &mut SettingsTabState, target: Option<String>, is_dirty: bool) {
     if state.editing_preset_name == target {
         return;
     }
@@ -63,12 +58,7 @@ fn split_active_options<'a>(
     (&mut config.default_options, &mut config.clipboard_monitor)
 }
 
-fn styled_text_edit(
-    ui: &mut egui::Ui,
-    text: &mut String,
-    width: f32,
-    hint: &str,
-) -> egui::Response {
+fn styled_text_edit(ui: &mut egui::Ui, text: &mut String, width: f32, hint: &str) -> egui::Response {
     ui.add_sized(
         [width, ROW_HEIGHT],
         egui::TextEdit::singleline(text)
@@ -109,10 +99,7 @@ pub fn render_settings_tab(
             );
             if !config.saved_presets.is_empty() {
                 ui.add_space(8.0);
-                let editing_label = state
-                    .editing_preset_name
-                    .as_deref()
-                    .unwrap_or("通用默认配置");
+                let editing_label = state.editing_preset_name.as_deref().unwrap_or("通用默认配置");
                 egui::ComboBox::from_id_salt("settings_editing_preset_combo")
                     .height(360.0)
                     .selected_text(format!("当前模板: {editing_label}"))
@@ -124,8 +111,7 @@ pub fn render_settings_tab(
                             request_preset_switch(state, None, is_dirty);
                         }
                         for preset in &config.saved_presets {
-                            let is_sel = state.editing_preset_name.as_deref()
-                                == Some(preset.name.as_str());
+                            let is_sel = state.editing_preset_name.as_deref() == Some(preset.name.as_str());
                             if ui.selectable_label(is_sel, &preset.name).clicked() {
                                 request_preset_switch(state, Some(preset.name.clone()), is_dirty);
                             }
@@ -145,8 +131,7 @@ pub fn render_settings_tab(
                     state.busy = true;
                     actions.push(SettingsAction::DiscardChanges);
                 }
-                if primary_button_enabled(ui, palette, "保存配置", is_dirty && can_act).clicked()
-                {
+                if primary_button_enabled(ui, palette, "保存配置", is_dirty && can_act).clicked() {
                     state.busy = true;
                     actions.push(SettingsAction::SaveGlobalConfig);
                 }
@@ -156,21 +141,52 @@ pub fn render_settings_tab(
 
     ui.add_space(10.0);
 
-    egui::ScrollArea::vertical()
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
-            let avail_w = ui.available_width();
-            let two_cols = avail_w >= PANEL_WIDTH * 2.0 + COL_GAP;
+    egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+        let avail_w = ui.available_width();
+        let two_cols = avail_w >= PANEL_WIDTH * 2.0 + COL_GAP;
 
-            if two_cols {
-                let col_w = (avail_w - COL_GAP) * 0.5;
-                ui.horizontal_top(|ui| {
-                    let orig_spacing_x = ui.spacing().item_spacing.x;
-                    ui.spacing_mut().item_spacing.x = 0.0;
+        if two_cols {
+            let col_w = (avail_w - COL_GAP) * 0.5;
+            ui.horizontal_top(|ui| {
+                let orig_spacing_x = ui.spacing().item_spacing.x;
+                ui.spacing_mut().item_spacing.x = 0.0;
 
-                    ui.vertical(|ui| {
-                        ui.spacing_mut().item_spacing.x = orig_spacing_x;
-                        ui.set_width(col_w);
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.x = orig_spacing_x;
+                    ui.set_width(col_w);
+                    let (options, clipboard_monitor) =
+                        split_active_options(config, state.editing_preset_name.as_deref());
+                    render_output_panel(ui, palette, options, clipboard_monitor, &mut actions);
+                    ui.add_space(10.0);
+                    render_subtitles_panel(ui, palette, options);
+                    ui.add_space(10.0);
+                    render_format_panel(ui, palette, options);
+                });
+
+                ui.add_space(COL_GAP);
+
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.x = orig_spacing_x;
+                    ui.set_width(col_w);
+                    {
+                        let (options, _) = split_active_options(config, state.editing_preset_name.as_deref());
+                        render_sponsorblock_panel(ui, palette, options);
+                        ui.add_space(10.0);
+                        render_network_panel(ui, palette, options);
+                    }
+                    ui.add_space(10.0);
+                    render_presets_panel(ui, palette, state, config, is_dirty, &mut actions);
+                });
+            });
+        } else {
+            let left_pad = ((avail_w - PANEL_WIDTH) * 0.5).max(0.0);
+            ui.horizontal_top(|ui| {
+                if left_pad > 0.0 {
+                    ui.add_space(left_pad);
+                }
+                ui.vertical(|ui| {
+                    ui.set_width(PANEL_WIDTH);
+                    {
                         let (options, clipboard_monitor) =
                             split_active_options(config, state.editing_preset_name.as_deref());
                         render_output_panel(ui, palette, options, clipboard_monitor, &mut actions);
@@ -178,67 +194,22 @@ pub fn render_settings_tab(
                         render_subtitles_panel(ui, palette, options);
                         ui.add_space(10.0);
                         render_format_panel(ui, palette, options);
-                    });
-
-                    ui.add_space(COL_GAP);
-
-                    ui.vertical(|ui| {
-                        ui.spacing_mut().item_spacing.x = orig_spacing_x;
-                        ui.set_width(col_w);
-                        {
-                            let (options, _) =
-                                split_active_options(config, state.editing_preset_name.as_deref());
-                            render_sponsorblock_panel(ui, palette, options);
-                            ui.add_space(10.0);
-                            render_network_panel(ui, palette, options);
-                        }
                         ui.add_space(10.0);
-                        render_presets_panel(ui, palette, state, config, is_dirty, &mut actions);
-                    });
-                });
-            } else {
-                let left_pad = ((avail_w - PANEL_WIDTH) * 0.5).max(0.0);
-                ui.horizontal_top(|ui| {
-                    if left_pad > 0.0 {
-                        ui.add_space(left_pad);
+                        render_sponsorblock_panel(ui, palette, options);
+                        ui.add_space(10.0);
+                        render_network_panel(ui, palette, options);
                     }
-                    ui.vertical(|ui| {
-                        ui.set_width(PANEL_WIDTH);
-                        {
-                            let (options, clipboard_monitor) =
-                                split_active_options(config, state.editing_preset_name.as_deref());
-                            render_output_panel(
-                                ui,
-                                palette,
-                                options,
-                                clipboard_monitor,
-                                &mut actions,
-                            );
-                            ui.add_space(10.0);
-                            render_subtitles_panel(ui, palette, options);
-                            ui.add_space(10.0);
-                            render_format_panel(ui, palette, options);
-                            ui.add_space(10.0);
-                            render_sponsorblock_panel(ui, palette, options);
-                            ui.add_space(10.0);
-                            render_network_panel(ui, palette, options);
-                        }
-                        ui.add_space(10.0);
-                        render_presets_panel(ui, palette, state, config, is_dirty, &mut actions);
-                    });
+                    ui.add_space(10.0);
+                    render_presets_panel(ui, palette, state, config, is_dirty, &mut actions);
                 });
-            }
-        });
+            });
+        }
+    });
 
     if let Some(target) = state.pending_switch_preset.clone() {
-        let current_label = state
-            .editing_preset_name
-            .as_deref()
-            .unwrap_or("通用默认配置");
+        let current_label = state.editing_preset_name.as_deref().unwrap_or("通用默认配置");
         let target_label = target.as_deref().unwrap_or("通用默认配置");
-        let prompt_text = format!(
-            "当前「{current_label}」有未保存的修改，切换到「{target_label}」前请先处理："
-        );
+        let prompt_text = format!("当前「{current_label}」有未保存的修改，切换到「{target_label}」前请先处理：");
         let ctx = ui.ctx().clone();
         let screen_rect = ctx.input(|i| i.viewport_rect());
 
@@ -247,11 +218,8 @@ pub fn render_settings_tab(
             .order(egui::Order::Foreground)
             .show(&ctx, |ui| {
                 let resp = ui.allocate_rect(screen_rect, egui::Sense::click());
-                ui.painter().rect_filled(
-                    screen_rect,
-                    CornerRadius::ZERO,
-                    egui::Color32::from_black_alpha(110),
-                );
+                ui.painter()
+                    .rect_filled(screen_rect, CornerRadius::ZERO, egui::Color32::from_black_alpha(110));
                 if resp.clicked() || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
                     state.pending_switch_preset = None;
                 }
@@ -282,12 +250,8 @@ pub fn render_settings_tab(
                         );
                         ui.add_space(10.0);
                         ui.add(
-                            egui::Label::new(
-                                RichText::new(&prompt_text)
-                                    .size(14.0)
-                                    .color(palette.text_secondary),
-                            )
-                            .wrap(),
+                            egui::Label::new(RichText::new(&prompt_text).size(14.0).color(palette.text_secondary))
+                                .wrap(),
                         );
                         ui.add_space(16.0);
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -367,10 +331,7 @@ fn render_output_panel(
         ui.horizontal_wrapped(|ui| {
             for (label, tpl) in OUTPUT_TEMPLATE_PRESETS {
                 if ui
-                    .add(
-                        egui::Button::new(RichText::new(*label).size(11.0))
-                            .corner_radius(CornerRadius::same(6)),
-                    )
+                    .add(egui::Button::new(RichText::new(*label).size(11.0)).corner_radius(CornerRadius::same(6)))
                     .on_hover_cursor(egui::CursorIcon::PointingHand)
                     .clicked()
                 {
@@ -380,11 +341,7 @@ fn render_output_panel(
         });
 
         ui.add_space(4.0);
-        ui.label(
-            RichText::new("点击插入模板变量:")
-                .size(11.5)
-                .color(palette.text_muted),
-        );
+        ui.label(RichText::new("点击插入模板变量:").size(11.5).color(palette.text_muted));
         ui.horizontal_wrapped(|ui| {
             for (var, desc) in TEMPLATE_VARIABLES {
                 if ui
@@ -441,13 +398,10 @@ fn render_subtitles_panel(ui: &mut egui::Ui, palette: Palette, options: &mut Dow
 
         ui.horizontal_wrapped(|ui| {
             square_checkbox(ui, &mut options.write_subs, "下载人工字幕 (--write-subs)");
-            square_checkbox(
-                ui,
-                &mut options.write_auto_subs,
-                "下载自动字幕 (--write-auto-subs)",
+            square_checkbox(ui, &mut options.write_auto_subs, "下载自动字幕 (--write-auto-subs)");
+            square_checkbox(ui, &mut options.embed_subs, "内嵌字幕到容器 (--embed-subs)").on_hover_text(
+                "单独勾选时仅内嵌人工字幕并在完成后删除临时字幕文件；若视频只有自动字幕，需同时勾选「下载自动字幕」。",
             );
-            square_checkbox(ui, &mut options.embed_subs, "内嵌字幕到容器 (--embed-subs)")
-                .on_hover_text("单独勾选时仅内嵌人工字幕并在完成后删除临时字幕文件；若视频只有自动字幕，需同时勾选「下载自动字幕」。");
         });
 
         let any_sub_enabled = options.write_subs || options.write_auto_subs || options.embed_subs;
@@ -476,8 +430,7 @@ fn render_subtitles_panel(ui: &mut egui::Ui, palette: Palette, options: &mut Dow
                         for (codes_csv, label) in SUBTITLE_LANGUAGE_OPTIONS {
                             let codes: Vec<&str> = codes_csv.split(',').collect();
                             all_known.extend(codes.iter().copied());
-                            let mut checked =
-                                codes.iter().any(|c| tokens.iter().any(|t| t == c));
+                            let mut checked = codes.iter().any(|c| tokens.iter().any(|t| t == c));
                             if square_checkbox(ui, &mut checked, *label).changed() {
                                 if checked {
                                     for c in codes {
@@ -513,17 +466,9 @@ fn render_subtitles_panel(ui: &mut egui::Ui, palette: Palette, options: &mut Dow
         ui.add_space(4.0);
         ui.horizontal_wrapped(|ui| {
             square_checkbox(ui, &mut options.embed_thumbnail, "内嵌封面 (--embed-thumbnail)");
-            square_checkbox(
-                ui,
-                &mut options.write_thumbnail,
-                "另存封面图 (--write-thumbnail)",
-            );
+            square_checkbox(ui, &mut options.write_thumbnail, "另存封面图 (--write-thumbnail)");
             square_checkbox(ui, &mut options.embed_metadata, "写入元数据 (--embed-metadata)");
-            square_checkbox(
-                ui,
-                &mut options.embed_chapters,
-                "写入章节信息 (--embed-chapters)",
-            );
+            square_checkbox(ui, &mut options.embed_chapters, "写入章节信息 (--embed-chapters)");
         });
     });
 }
@@ -615,12 +560,7 @@ fn render_sponsorblock_panel(ui: &mut egui::Ui, palette: Palette, options: &mut 
         ui.add_space(6.0);
         field_label(ui, palette, "时间段裁剪 (--download-sections):");
         let sec_w = ui.available_width();
-        styled_text_edit(
-            ui,
-            &mut options.download_sections,
-            sec_w,
-            "如 00:01:15-00:03:40",
-        );
+        styled_text_edit(ui, &mut options.download_sections, sec_w, "如 00:01:15-00:03:40");
 
         ui.add_space(4.0);
         ui.horizontal_wrapped(|ui| {
@@ -669,31 +609,19 @@ fn render_network_panel(ui: &mut egui::Ui, palette: Palette, options: &mut Downl
             |ui| {
                 ui.spacing_mut().interact_size.y = ROW_HEIGHT;
                 if secondary_button(ui, palette, "选择文件...").clicked()
-                    && let Some(file) = rfd::FileDialog::new()
-                        .add_filter("Cookies", &["txt"])
-                        .pick_file()
+                    && let Some(file) = rfd::FileDialog::new().add_filter("Cookies", &["txt"]).pick_file()
                 {
                     options.cookies_file = file.to_string_lossy().to_string();
                 }
                 let input_w = ui.available_width().max(120.0);
-                styled_text_edit(
-                    ui,
-                    &mut options.cookies_file,
-                    input_w,
-                    "可选 cookies.txt 路径",
-                );
+                styled_text_edit(ui, &mut options.cookies_file, input_w, "可选 cookies.txt 路径");
             },
         );
 
         ui.add_space(6.0);
         field_label(ui, palette, "网络代理 (--proxy):");
         let proxy_w = ui.available_width();
-        styled_text_edit(
-            ui,
-            &mut options.proxy,
-            proxy_w,
-            "http://127.0.0.1:7890 或 socks5://...",
-        );
+        styled_text_edit(ui, &mut options.proxy, proxy_w, "http://127.0.0.1:7890 或 socks5://...");
 
         ui.add_space(6.0);
         ui.horizontal(|ui| {
@@ -766,33 +694,26 @@ fn render_presets_panel(
             |ui| {
                 ui.spacing_mut().interact_size.y = ROW_HEIGHT;
                 let can_save_new = can_act && !state.new_preset_name.trim().is_empty();
-                if primary_button_enabled(ui, palette, "保存当前为模板", can_save_new).clicked()
-                {
+                if primary_button_enabled(ui, palette, "保存当前为模板", can_save_new).clicked() {
                     let name = state.new_preset_name.trim().to_string();
                     if name == "通用默认配置" {
                         actions.push(SettingsAction::ShowToast(
                             "「通用默认配置」为系统保留名称，请使用其他模板名".to_string(),
                         ));
                     } else {
-                        let source_options =
-                            split_active_options(config, state.editing_preset_name.as_deref())
-                                .0
-                                .clone();
+                        let source_options = split_active_options(config, state.editing_preset_name.as_deref())
+                            .0
+                            .clone();
                         state.new_preset_name.clear();
                         state.busy = true;
                         actions.push(SettingsAction::SaveAsPreset {
                             name,
-                            options: source_options,
+                            options: Box::new(source_options),
                         });
                     }
                 }
                 let input_w = ui.available_width().max(140.0);
-                styled_text_edit(
-                    ui,
-                    &mut state.new_preset_name,
-                    input_w,
-                    "输入模板名称（如：B站）",
-                );
+                styled_text_edit(ui, &mut state.new_preset_name, input_w, "输入模板名称（如：B站）");
             },
         );
 
@@ -804,12 +725,7 @@ fn render_presets_panel(
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.spacing_mut().interact_size.y = ROW_HEIGHT;
                     if state.editing_preset_name.is_none() {
-                        badge(
-                            ui,
-                            "编辑中",
-                            palette.success,
-                            palette.success.gamma_multiply(0.16),
-                        );
+                        badge(ui, "编辑中", palette.success, palette.success.gamma_multiply(0.16));
                     } else if secondary_button_enabled(ui, palette, "编辑", can_act).clicked() {
                         request_preset_switch(state, None, is_dirty);
                     }
@@ -828,21 +744,14 @@ fn render_presets_panel(
             ui.horizontal(|ui| {
                 ui.spacing_mut().interact_size.y = ROW_HEIGHT;
                 if is_renaming {
-                    let resp = styled_text_edit(
-                        ui,
-                        &mut state.rename_preset_buf,
-                        160.0,
-                        "输入新模板名",
-                    );
-                    let enter_pressed =
-                        resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    let resp = styled_text_edit(ui, &mut state.rename_preset_buf, 160.0, "输入新模板名");
+                    let enter_pressed = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.spacing_mut().interact_size.y = ROW_HEIGHT;
                         if secondary_button_enabled(ui, palette, "取消", can_act).clicked() {
                             to_cancel_rename = true;
                         }
-                        if primary_button_enabled(ui, palette, "确定", can_act).clicked()
-                            || (can_act && enter_pressed)
+                        if primary_button_enabled(ui, palette, "确定", can_act).clicked() || (can_act && enter_pressed)
                         {
                             to_commit_rename = Some((idx, state.rename_preset_buf.clone()));
                         }
@@ -858,14 +767,8 @@ fn render_presets_panel(
                             to_start_rename = Some((idx, preset.name.clone()));
                         }
                         if is_editing {
-                            badge(
-                                ui,
-                                "编辑中",
-                                palette.success,
-                                palette.success.gamma_multiply(0.16),
-                            );
-                        } else if secondary_button_enabled(ui, palette, "编辑", can_act).clicked()
-                        {
+                            badge(ui, "编辑中", palette.success, palette.success.gamma_multiply(0.16));
+                        } else if secondary_button_enabled(ui, palette, "编辑", can_act).clicked() {
                             to_edit = Some(preset.name.clone());
                         }
                     });
@@ -894,9 +797,7 @@ fn render_presets_panel(
                 .enumerate()
                 .any(|(i, p)| i != idx && p.name == new_name)
             {
-                actions.push(SettingsAction::ShowToast(format!(
-                    "模板「{new_name}」已存在"
-                )));
+                actions.push(SettingsAction::ShowToast(format!("模板「{new_name}」已存在")));
             } else {
                 let old_name = config.saved_presets[idx].name.clone();
                 config.saved_presets[idx].name = new_name.clone();
@@ -907,9 +808,7 @@ fn render_presets_panel(
                 state.rename_preset_buf.clear();
                 state.busy = true;
                 actions.push(SettingsAction::SaveGlobalConfig);
-                actions.push(SettingsAction::ShowToast(format!(
-                    "已重命名模板为: {new_name}"
-                )));
+                actions.push(SettingsAction::ShowToast(format!("已重命名模板为: {new_name}")));
             }
         }
         if let Some(name) = to_edit {
@@ -924,10 +823,7 @@ fn render_presets_panel(
             }
             state.busy = true;
             actions.push(SettingsAction::SaveGlobalConfig);
-            actions.push(SettingsAction::ShowToast(format!(
-                "已删除模板: {}",
-                removed.name
-            )));
+            actions.push(SettingsAction::ShowToast(format!("已删除模板: {}", removed.name)));
         }
     });
 }
@@ -937,11 +833,7 @@ fn normalize_legacy_sub_langs(sub_langs: &mut String) {
         .iter()
         .flat_map(|(codes, _)| codes.split(','))
         .collect();
-    let tokens: Vec<&str> = sub_langs
-        .split(',')
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .collect();
+    let tokens: Vec<&str> = sub_langs.split(',').map(str::trim).filter(|s| !s.is_empty()).collect();
     if tokens.iter().all(|t| known.contains(t)) {
         return;
     }
@@ -972,11 +864,7 @@ fn normalize_legacy_sub_langs(sub_langs: &mut String) {
 }
 
 fn format_sub_langs_summary(raw: &str) -> String {
-    let tokens: Vec<&str> = raw
-        .split(',')
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .collect();
+    let tokens: Vec<&str> = raw.split(',').map(str::trim).filter(|s| !s.is_empty()).collect();
     if tokens.is_empty() {
         return "未选择".to_string();
     }
@@ -1007,9 +895,7 @@ mod tests {
     fn formats_subtitle_language_summary_readably() {
         assert_eq!(format_sub_langs_summary(""), "未选择");
         assert_eq!(
-            format_sub_langs_summary(
-                "zh-Hans(-[A-Za-z0-9_-]{11})?,en(-[A-Za-z0-9_-]{11})?,ja(-[A-Za-z0-9_-]{11})?"
-            ),
+            format_sub_langs_summary("zh-Hans(-[A-Za-z0-9_-]{11})?,en(-[A-Za-z0-9_-]{11})?,ja(-[A-Za-z0-9_-]{11})?"),
             "简体中文、英文、日文"
         );
         assert_eq!(

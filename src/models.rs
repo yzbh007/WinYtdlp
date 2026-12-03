@@ -51,10 +51,7 @@ impl TaskStatus {
     pub fn is_terminal(&self) -> bool {
         matches!(
             self,
-            TaskStatus::Completed
-                | TaskStatus::FileLocked { .. }
-                | TaskStatus::Failed(_)
-                | TaskStatus::Cancelled
+            TaskStatus::Completed | TaskStatus::FileLocked { .. } | TaskStatus::Failed(_) | TaskStatus::Cancelled
         )
     }
 
@@ -188,14 +185,8 @@ impl FormatInfo {
     }
 
     pub fn codec_display(&self) -> String {
-        let v = self
-            .vcodec
-            .as_deref()
-            .filter(|s| !s.is_empty() && *s != "none");
-        let a = self
-            .acodec
-            .as_deref()
-            .filter(|s| !s.is_empty() && *s != "none");
+        let v = self.vcodec.as_deref().filter(|s| !s.is_empty() && *s != "none");
+        let a = self.acodec.as_deref().filter(|s| !s.is_empty() && *s != "none");
         match (v, a) {
             (Some(vc), Some(ac)) => format!("{vc} + {ac}"),
             (Some(vc), None) => vc.to_string(),
@@ -300,11 +291,7 @@ impl VideoInfo {
                 if item.is_null() {
                     continue;
                 }
-                let entry_id = item
-                    .get("id")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string();
+                let entry_id = item.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
                 if is_rd && !entry_id.is_empty() && !seen_ids.insert(entry_id.clone()) {
                     continue;
                 }
@@ -330,8 +317,7 @@ impl VideoInfo {
                     match current_vid {
                         Some(vid) if !vid.is_empty() => {
                             let is_match = entry_id == vid
-                                || (entry_id.is_empty()
-                                    && raw_entry_url.is_some_and(|u| u.contains(vid)));
+                                || (entry_id.is_empty() && raw_entry_url.is_some_and(|u| u.contains(vid)));
                             if is_match && !matched_current {
                                 matched_current = true;
                                 true
@@ -361,11 +347,7 @@ impl VideoInfo {
         let mut formats = Vec::new();
         if let Some(arr) = obj.get("formats").and_then(|v| v.as_array()) {
             for item in arr {
-                let format_id = item
-                    .get("format_id")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string();
+                let format_id = item.get("format_id").and_then(|v| v.as_str()).unwrap_or("").to_string();
                 if format_id.is_empty() {
                     continue;
                 }
@@ -374,24 +356,11 @@ impl VideoInfo {
                     .and_then(|v| v.as_str())
                     .unwrap_or("unknown")
                     .to_string();
-                let vcodec = item
-                    .get("vcodec")
-                    .and_then(|v| v.as_str())
-                    .map(|s| s.to_string());
-                let acodec = item
-                    .get("acodec")
-                    .and_then(|v| v.as_str())
-                    .map(|s| s.to_string());
-                let format_note = item
-                    .get("format_note")
-                    .and_then(|v| v.as_str())
-                    .map(|s| s.to_string());
-                let has_v = vcodec
-                    .as_deref()
-                    .is_some_and(|v| !v.is_empty() && v != "none");
-                let has_a = acodec
-                    .as_deref()
-                    .is_some_and(|a| !a.is_empty() && a != "none");
+                let vcodec = item.get("vcodec").and_then(|v| v.as_str()).map(|s| s.to_string());
+                let acodec = item.get("acodec").and_then(|v| v.as_str()).map(|s| s.to_string());
+                let format_note = item.get("format_note").and_then(|v| v.as_str()).map(|s| s.to_string());
+                let has_v = vcodec.as_deref().is_some_and(|v| !v.is_empty() && v != "none");
+                let has_a = acodec.as_deref().is_some_and(|a| !a.is_empty() && a != "none");
                 if ext == "mhtml"
                     || format_note
                         .as_deref()
@@ -403,15 +372,9 @@ impl VideoInfo {
                 formats.push(FormatInfo {
                     format_id,
                     ext,
-                    resolution: item
-                        .get("resolution")
-                        .and_then(|v| v.as_str())
-                        .map(|s| s.to_string()),
+                    resolution: item.get("resolution").and_then(|v| v.as_str()).map(|s| s.to_string()),
                     width: item.get("width").and_then(|v| v.as_u64()).map(|n| n as u32),
-                    height: item
-                        .get("height")
-                        .and_then(|v| v.as_u64())
-                        .map(|n| n as u32),
+                    height: item.get("height").and_then(|v| v.as_u64()).map(|n| n as u32),
                     fps: item.get("fps").and_then(|v| v.as_f64()),
                     vcodec,
                     acodec,
@@ -425,18 +388,9 @@ impl VideoInfo {
                         .and_then(|v| v.as_str())
                         .map(|s| s.to_string()),
                     format_note,
-                    language: item
-                        .get("language")
-                        .and_then(|v| v.as_str())
-                        .map(|s| s.to_string()),
-                    protocol: item
-                        .get("protocol")
-                        .and_then(|v| v.as_str())
-                        .map(|s| s.to_string()),
-                    url: item
-                        .get("url")
-                        .and_then(|v| v.as_str())
-                        .map(|s| s.to_string()),
+                    language: item.get("language").and_then(|v| v.as_str()).map(|s| s.to_string()),
+                    protocol: item.get("protocol").and_then(|v| v.as_str()).map(|s| s.to_string()),
+                    url: item.get("url").and_then(|v| v.as_str()).map(|s| s.to_string()),
                 });
             }
         }
@@ -481,12 +435,9 @@ impl VideoInfo {
                     .as_deref()
                     .is_some_and(|k| k.to_ascii_lowercase().contains("youtube"));
                 if is_yt {
-                    let vid = current_vid.filter(|v| !v.is_empty()).or_else(|| {
-                        entries
-                            .first()
-                            .map(|e| e.id.as_str())
-                            .filter(|id| !id.is_empty())
-                    });
+                    let vid = current_vid
+                        .filter(|v| !v.is_empty())
+                        .or_else(|| entries.first().map(|e| e.id.as_str()).filter(|id| !id.is_empty()));
                     vid.map(|id| format!("https://i.ytimg.com/vi/{id}/hqdefault.jpg"))
                 } else {
                     None
@@ -601,11 +552,7 @@ pub fn strip_playlist_params(url: &str) -> String {
 }
 
 fn extract_thumbnail(val: &Value) -> Option<String> {
-    if let Some(s) = val
-        .get("thumbnail")
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.is_empty())
-    {
+    if let Some(s) = val.get("thumbnail").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
         return Some(s.to_string());
     }
     let arr = val.get("thumbnails").and_then(|v| v.as_array())?;
@@ -632,14 +579,8 @@ fn parse_subtitles_map(val: Option<&Value>) -> BTreeMap<String, Vec<SubtitleTrac
             .iter()
             .filter_map(|item| {
                 let ext = item.get("ext")?.as_str()?.to_string();
-                let name = item
-                    .get("name")
-                    .and_then(|v| v.as_str())
-                    .map(|s| s.to_string());
-                let url = item
-                    .get("url")
-                    .and_then(|v| v.as_str())
-                    .map(|s| s.to_string());
+                let name = item.get("name").and_then(|v| v.as_str()).map(|s| s.to_string());
+                let url = item.get("url").and_then(|v| v.as_str()).map(|s| s.to_string());
                 Some(SubtitleTrack { ext, name, url })
             })
             .collect();
@@ -812,9 +753,7 @@ pub fn format_subtitle_summary(langs: &[String]) -> String {
             .iter()
             .filter(|l| {
                 let low = l.to_ascii_lowercase();
-                low == prefix
-                    || low.starts_with(&format!("{prefix}-"))
-                    || low.starts_with(&format!("{prefix}_"))
+                low == prefix || low.starts_with(&format!("{prefix}-")) || low.starts_with(&format!("{prefix}_"))
             })
             .min_by_key(|l| {
                 let low = l.to_ascii_lowercase();
@@ -856,10 +795,7 @@ pub fn format_subtitle_summary(langs: &[String]) -> String {
 
 pub fn format_timestamp_local(raw: &str) -> String {
     if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(raw) {
-        return dt
-            .with_timezone(&chrono::Local)
-            .format("%Y-%m-%d %H:%M:%S")
-            .to_string();
+        return dt.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M:%S").to_string();
     }
     if let Ok(ndt) = chrono::NaiveDateTime::parse_from_str(raw, "%Y-%m-%d %H:%M:%S") {
         let utc_dt = chrono::DateTime::<chrono::Utc>::from_naive_utc_and_offset(ndt, chrono::Utc);
@@ -872,10 +808,7 @@ pub fn format_timestamp_local(raw: &str) -> String {
 }
 
 /// Detect Windows file-lock / access-denied errors when renaming `.temp.<ext>` -> `<target>`.
-pub fn parse_file_lock_error(
-    err: &str,
-    known_output: Option<&std::path::Path>,
-) -> Option<(PathBuf, Option<PathBuf>)> {
+pub fn parse_file_lock_error(err: &str, known_output: Option<&std::path::Path>) -> Option<(PathBuf, Option<PathBuf>)> {
     let lower = err.to_ascii_lowercase();
     let is_lock_err = lower.contains("winerror 5")
         || lower.contains("winerror 32")
@@ -1001,9 +934,6 @@ mod tests {
     fn parses_winerror5_file_lock_paths() {
         let err = r"ERROR: [WinError 5] 拒绝访问。: 'C:\\Users\\Administrator\\Downloads\\Demo.temp.mp4' -> 'C:\\Users\\Administrator\\Downloads\\Demo.mp4'";
         let parsed = parse_file_lock_error(err, None).unwrap();
-        assert_eq!(
-            parsed.0,
-            PathBuf::from(r"C:\Users\Administrator\Downloads\Demo.mp4")
-        );
+        assert_eq!(parsed.0, PathBuf::from(r"C:\Users\Administrator\Downloads\Demo.mp4"));
     }
 }

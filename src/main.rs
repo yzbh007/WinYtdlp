@@ -71,8 +71,8 @@ fn build_viewport_builder() -> egui::ViewportBuilder {
 }
 
 fn launch_cpu_software_gui() -> anyhow::Result<()> {
-    let settings = egui_software_backend::SoftwareBackendAppConfiguration::new()
-        .viewport_builder(build_viewport_builder());
+    let settings =
+        egui_software_backend::SoftwareBackendAppConfiguration::new().viewport_builder(build_viewport_builder());
 
     egui_software_backend::run_app_with_software_backend(settings, |ctx| {
         WinYtdlpApp::init_with_ctx(&ctx, "CPU 软件渲染")
@@ -125,9 +125,7 @@ fn main() -> anyhow::Result<()> {
             ) {
                 Ok(()) => return Ok(()),
                 Err(err) => {
-                    write_crash_log(&format!(
-                        "硬件加速渲染不可用，自动切换为 CPU 软件渲染: {err}"
-                    ));
+                    write_crash_log(&format!("硬件加速渲染不可用，自动切换为 CPU 软件渲染: {err}"));
                 }
             }
 

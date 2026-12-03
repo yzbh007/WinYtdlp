@@ -4,20 +4,14 @@ use std::path::Path;
 use std::process::Stdio;
 use tokio::process::Command;
 
-use crate::command_builder::{
-    append_youtube_js_runtime_args, build_probe_args, normalize_url_for_ytdlp,
-};
+use crate::command_builder::{append_youtube_js_runtime_args, build_probe_args, normalize_url_for_ytdlp};
 use crate::config::DownloadOptions;
 use crate::engine::binary_mgr::{configure_subprocess, managed_bin_dir};
 use crate::models::{EngineKind, FormatInfo, VideoInfo};
 
 /// Probe media information for a URL using `yt-dlp --dump-single-json`,
 /// falling back to direct HTTP HEAD inspection for direct file URLs.
-pub async fn probe_media(
-    url: &str,
-    options: &DownloadOptions,
-    ytdlp_path: Option<&Path>,
-) -> anyhow::Result<VideoInfo> {
+pub async fn probe_media(url: &str, options: &DownloadOptions, ytdlp_path: Option<&Path>) -> anyhow::Result<VideoInfo> {
     let trimmed = url.trim();
     if trimmed.is_empty() {
         anyhow::bail!("请输入有效的视频或媒体链接");
@@ -28,14 +22,12 @@ pub async fn probe_media(
         let args = build_probe_args(trimmed, options);
         let mut cmd = Command::new(exe);
         configure_subprocess(&mut cmd);
-        cmd.args(&args)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+        cmd.args(&args).stdout(Stdio::piped()).stderr(Stdio::piped());
 
         let output = cmd.output().await?;
         if output.status.success() && !output.stdout.is_empty() {
-            let value: serde_json::Value = serde_json::from_slice(&output.stdout)
-                .map_err(|e| anyhow::anyhow!("解析 yt-dlp JSON 失败: {e}"))?;
+            let value: serde_json::Value =
+                serde_json::from_slice(&output.stdout).map_err(|e| anyhow::anyhow!("解析 yt-dlp JSON 失败: {e}"))?;
             let normalized = normalize_url_for_ytdlp(trimmed);
             let mut info = VideoInfo::from_ytdlp_json(&value, &normalized)?;
             if info.is_playlist && info.entries.is_empty() && info.formats.is_empty() {
@@ -46,21 +38,17 @@ pub async fn probe_media(
                     .extractor_key
                     .as_deref()
                     .is_some_and(|k| k.eq_ignore_ascii_case("BiliBili"))
-                && (info.thumbnail.is_none()
-                    || info.entries.iter().any(|e| e.title == "未命名条目"))
+                && (info.thumbnail.is_none() || info.entries.iter().any(|e| e.title == "未命名条目"))
             {
                 enrich_bilibili_multipart(&mut info, &normalized, exe, options).await;
             }
-            if (looks_like_direct_media_url(trimmed)
-                || info.extractor_key.as_deref() == Some("Generic"))
+            if (looks_like_direct_media_url(trimmed) || info.extractor_key.as_deref() == Some("Generic"))
                 && info.duration.is_none()
             {
                 enrich_with_ffprobe(&mut info, trimmed, ytdlp_path, options).await;
             }
             if info.thumbnail.is_none() && looks_like_direct_media_url(trimmed) {
-                info.thumbnail =
-                    extract_first_frame_thumbnail(trimmed, info.duration, ytdlp_path, options)
-                        .await;
+                info.thumbnail = extract_first_frame_thumbnail(trimmed, info.duration, ytdlp_path, options).await;
             }
             return Ok(info);
         }
@@ -71,9 +59,7 @@ pub async fn probe_media(
         {
             enrich_with_ffprobe(&mut direct, trimmed, ytdlp_path, options).await;
             if direct.thumbnail.is_none() {
-                direct.thumbnail =
-                    extract_first_frame_thumbnail(trimmed, direct.duration, ytdlp_path, options)
-                        .await;
+                direct.thumbnail = extract_first_frame_thumbnail(trimmed, direct.duration, ytdlp_path, options).await;
             }
             return Ok(direct);
         }
@@ -87,8 +73,7 @@ pub async fn probe_media(
         let mut direct = probe_direct_http(trimmed, options).await?;
         enrich_with_ffprobe(&mut direct, trimmed, ytdlp_path, options).await;
         if direct.thumbnail.is_none() {
-            direct.thumbnail =
-                extract_first_frame_thumbnail(trimmed, direct.duration, ytdlp_path, options).await;
+            direct.thumbnail = extract_first_frame_thumbnail(trimmed, direct.duration, ytdlp_path, options).await;
         }
         return Ok(direct);
     }
@@ -120,9 +105,7 @@ fn format_ytdlp_stderr_error(stderr: &str, exit_code: Option<i32>) -> String {
         || trimmed.contains("根据版权方要求");
 
     if is_geo_restricted {
-        format!(
-            "受版权/地区限制，当前网络所在地区无法观看（可在「进阶配置」中设置对应地区的代理）\n{primary_err}"
-        )
+        format!("受版权/地区限制，当前网络所在地区无法观看（可在「进阶配置」中设置对应地区的代理）\n{primary_err}")
     } else {
         primary_err.to_string()
     }
@@ -199,9 +182,7 @@ pub async fn validate_media_url(
 
         let mut cmd = Command::new(exe);
         configure_subprocess(&mut cmd);
-        cmd.args(&args)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+        cmd.args(&args).stdout(Stdio::piped()).stderr(Stdio::piped());
 
         let output = cmd.output().await?;
         if output.status.success() {
@@ -216,8 +197,7 @@ pub async fn validate_media_url(
                 } else {
                     raw_title.to_string()
                 };
-                let extractor =
-                    (!raw_ext.is_empty() && raw_ext != "NA").then(|| raw_ext.to_string());
+                let extractor = (!raw_ext.is_empty() && raw_ext != "NA").then(|| raw_ext.to_string());
                 let thumbnail = (!raw_thumb.is_empty()
                     && raw_thumb != "NA"
                     && (raw_thumb.starts_with("http://") || raw_thumb.starts_with("https://")))
@@ -260,8 +240,8 @@ pub fn looks_like_direct_media_url(url: &str) -> bool {
     let lower = url.to_ascii_lowercase();
     let base = lower.split('?').next().unwrap_or(&lower);
     [
-        ".mp4", ".mkv", ".webm", ".mov", ".m4v", ".avi", ".mp3", ".m4a", ".flac", ".wav", ".ogg",
-        ".opus", ".aac", ".ts",
+        ".mp4", ".mkv", ".webm", ".mov", ".m4v", ".avi", ".mp3", ".m4a", ".flac", ".wav", ".ogg", ".opus", ".aac",
+        ".ts",
     ]
     .iter()
     .any(|ext| base.ends_with(ext))
@@ -306,10 +286,7 @@ async fn probe_direct_http(url: &str, options: &DownloadOptions) -> anyhow::Resu
         .unwrap_or("mp4")
         .to_ascii_lowercase();
 
-    let is_audio = matches!(
-        ext.as_str(),
-        "mp3" | "flac" | "m4a" | "wav" | "ogg" | "opus" | "aac"
-    );
+    let is_audio = matches!(ext.as_str(), "mp3" | "flac" | "m4a" | "wav" | "ogg" | "opus" | "aac");
 
     let fmt = FormatInfo {
         format_id: "direct".to_string(),
@@ -402,11 +379,7 @@ pub fn sanitize_windows_filename(name: &str) -> String {
         .collect()
 }
 
-fn find_ffmpeg_tool(
-    ytdlp_path: Option<&Path>,
-    exe_name: &str,
-    fallback_name: &str,
-) -> std::path::PathBuf {
+fn find_ffmpeg_tool(ytdlp_path: Option<&Path>, exe_name: &str, fallback_name: &str) -> std::path::PathBuf {
     if let Some(p) = ytdlp_path {
         let sibling = p.with_file_name(exe_name);
         if sibling.exists() {
@@ -463,9 +436,7 @@ async fn extract_first_frame_thumbnail(
         .stdout(Stdio::null())
         .stderr(Stdio::null());
 
-        let Ok(Ok(status)) =
-            tokio::time::timeout(std::time::Duration::from_secs(10), cmd.status()).await
-        else {
+        let Ok(Ok(status)) = tokio::time::timeout(std::time::Duration::from_secs(10), cmd.status()).await else {
             return None;
         };
         if !status.success() {
@@ -474,10 +445,7 @@ async fn extract_first_frame_thumbnail(
     }
 
     if std::fs::metadata(&out_path).ok().is_some_and(|m| m.len() > 0) {
-        Some(format!(
-            "file:///{}",
-            out_path.to_string_lossy().replace('\\', "/")
-        ))
+        Some(format!("file:///{}", out_path.to_string_lossy().replace('\\', "/")))
     } else {
         None
     }
@@ -494,34 +462,18 @@ fn parse_ffprobe_fps(rate: &str) -> Option<f64> {
     rate.parse::<f64>().ok().filter(|v| *v > 0.0)
 }
 
-async fn enrich_with_ffprobe(
-    info: &mut VideoInfo,
-    url: &str,
-    ytdlp_path: Option<&Path>,
-    options: &DownloadOptions,
-) {
+async fn enrich_with_ffprobe(info: &mut VideoInfo, url: &str, ytdlp_path: Option<&Path>, options: &DownloadOptions) {
     let ffprobe = find_ffmpeg_tool(ytdlp_path, "ffprobe.exe", "ffprobe");
 
     let mut cmd = Command::new(ffprobe);
     configure_subprocess(&mut cmd);
-    cmd.args([
-        "-v",
-        "quiet",
-        "-print_format",
-        "json",
-        "-show_format",
-        "-show_streams",
-    ]);
+    cmd.args(["-v", "quiet", "-print_format", "json", "-show_format", "-show_streams"]);
     if !options.proxy.trim().is_empty() {
         cmd.args(["-http_proxy", options.proxy.trim()]);
     }
-    cmd.arg(url)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+    cmd.arg(url).stdout(Stdio::piped()).stderr(Stdio::null());
 
-    let Ok(Ok(output)) =
-        tokio::time::timeout(std::time::Duration::from_secs(10), cmd.output()).await
-    else {
+    let Ok(Ok(output)) = tokio::time::timeout(std::time::Duration::from_secs(10), cmd.output()).await else {
         return;
     };
     if !output.status.success() || output.stdout.is_empty() {
@@ -563,10 +515,7 @@ async fn enrich_with_ffprobe(
         for st in streams {
             match st.get("codec_type").and_then(|v| v.as_str()) {
                 Some("video") if vcodec.is_none() => {
-                    vcodec = st
-                        .get("codec_name")
-                        .and_then(|v| v.as_str())
-                        .map(|s| s.to_string());
+                    vcodec = st.get("codec_name").and_then(|v| v.as_str()).map(|s| s.to_string());
                     width = st.get("width").and_then(|v| v.as_u64()).map(|n| n as u32);
                     height = st.get("height").and_then(|v| v.as_u64()).map(|n| n as u32);
                     fps = st
@@ -581,10 +530,7 @@ async fn enrich_with_ffprobe(
                         .map(|b| b / 1000.0);
                 }
                 Some("audio") if acodec.is_none() => {
-                    acodec = st
-                        .get("codec_name")
-                        .and_then(|v| v.as_str())
-                        .map(|s| s.to_string());
+                    acodec = st.get("codec_name").and_then(|v| v.as_str()).map(|s| s.to_string());
                     abr = st
                         .get("bit_rate")
                         .and_then(|v| v.as_str())
@@ -648,10 +594,7 @@ fn extract_bvid(raw: &str) -> Option<String> {
     None
 }
 
-async fn fetch_bilibili_pagelist(
-    bvid: &str,
-    options: &DownloadOptions,
-) -> Option<Vec<(usize, String, Option<f64>)>> {
+async fn fetch_bilibili_pagelist(bvid: &str, options: &DownloadOptions) -> Option<Vec<(usize, String, Option<f64>)>> {
     let mut builder = reqwest::Client::builder()
         .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
         .timeout(std::time::Duration::from_secs(8));
@@ -693,11 +636,7 @@ async fn fetch_bilibili_pagelist(
     Some(pages)
 }
 
-async fn fetch_bilibili_first_part(
-    url: &str,
-    ytdlp_exe: &Path,
-    options: &DownloadOptions,
-) -> Option<VideoInfo> {
+async fn fetch_bilibili_first_part(url: &str, ytdlp_exe: &Path, options: &DownloadOptions) -> Option<VideoInfo> {
     let mut first_opts = options.clone();
     first_opts.playlist_mode = crate::config::PlaylistMode::FullPlaylist;
     first_opts.playlist_items = "1".to_string();
@@ -706,9 +645,7 @@ async fn fetch_bilibili_first_part(
 
     let mut cmd = Command::new(ytdlp_exe);
     configure_subprocess(&mut cmd);
-    cmd.args(&args)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+    cmd.args(&args).stdout(Stdio::piped()).stderr(Stdio::piped());
 
     let output = cmd.output().await.ok()?;
     if !output.status.success() || output.stdout.is_empty() {
@@ -718,12 +655,7 @@ async fn fetch_bilibili_first_part(
     VideoInfo::from_ytdlp_json(&value, url).ok()
 }
 
-async fn enrich_bilibili_multipart(
-    info: &mut VideoInfo,
-    url: &str,
-    ytdlp_exe: &Path,
-    options: &DownloadOptions,
-) {
+async fn enrich_bilibili_multipart(info: &mut VideoInfo, url: &str, ytdlp_exe: &Path, options: &DownloadOptions) {
     let bvid = extract_bvid(url).or_else(|| extract_bvid(&info.id));
     let pagelist_fut = async {
         match bvid.as_deref() {
@@ -786,15 +718,11 @@ mod tests {
     #[test]
     fn rejects_youtube_non_media_paths_and_allows_videos() {
         assert!(
-            check_known_non_media_url(
-                "https://www.youtube.com/playables/UgkxuGW863fNuFOCutERJCiMa9n3ttKaiTCt"
-            )
-            .is_err()
+            check_known_non_media_url("https://www.youtube.com/playables/UgkxuGW863fNuFOCutERJCiMa9n3ttKaiTCt")
+                .is_err()
         );
         assert!(check_known_non_media_url("https://m.youtube.com/premium").is_err());
-        assert!(
-            check_known_non_media_url("https://www.youtube.com/watch?v=SndrafEEL8Q").is_ok()
-        );
+        assert!(check_known_non_media_url("https://www.youtube.com/watch?v=SndrafEEL8Q").is_ok());
         assert!(check_known_non_media_url("https://youtu.be/SndrafEEL8Q").is_ok());
     }
 

@@ -4,13 +4,12 @@ use egui_extras::{Column, TableBuilder};
 use crate::config::{DownloadOptions, QualityPreset, SavedPreset};
 use crate::engine::prober::is_valid_http_url;
 use crate::models::{
-    EngineKind, VideoInfo, extract_url_query_param, format_bytes, format_duration,
-    format_subtitle_summary, format_view_count, has_list_param, is_rd_playlist_url,
-    strip_playlist_params,
+    EngineKind, VideoInfo, extract_url_query_param, format_bytes, format_duration, format_subtitle_summary,
+    format_view_count, has_list_param, is_rd_playlist_url, strip_playlist_params,
 };
 use crate::ui::theme::{
-    Palette, adaptive_thumb_size, badge, card_frame, elevated_card_frame, primary_button,
-    primary_button_enabled, secondary_button, secondary_button_enabled, square_checkbox,
+    Palette, adaptive_thumb_size, badge, card_frame, elevated_card_frame, primary_button, primary_button_enabled,
+    secondary_button, secondary_button_enabled, square_checkbox,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -141,27 +140,20 @@ pub fn render_probe_tab(
 
                 if !saved_presets.is_empty() {
                     ui.add_space(6.0);
-                    let selected_label = state
-                        .selected_preset_name
-                        .as_deref()
-                        .unwrap_or("通用默认配置");
+                    let selected_label = state.selected_preset_name.as_deref().unwrap_or("通用默认配置");
                     egui::ComboBox::from_id_salt("probe_preset_combo")
                         .height(360.0)
                         .selected_text(format!("模板: {selected_label}"))
                         .show_ui(ui, |ui| {
                             if ui
-                                .selectable_label(
-                                    state.selected_preset_name.is_none(),
-                                    "通用默认配置",
-                                )
+                                .selectable_label(state.selected_preset_name.is_none(), "通用默认配置")
                                 .clicked()
                             {
                                 state.selected_preset_name = None;
                                 state.preset_options = Some(default_options.clone());
                             }
                             for preset in saved_presets {
-                                let is_sel = state.selected_preset_name.as_deref()
-                                    == Some(preset.name.as_str());
+                                let is_sel = state.selected_preset_name.as_deref() == Some(preset.name.as_str());
                                 if ui.selectable_label(is_sel, &preset.name).clicked() {
                                     state.selected_preset_name = Some(preset.name.clone());
                                     state.preset_options = Some(preset.options.clone());
@@ -175,9 +167,7 @@ pub fn render_probe_tab(
         ui.add_space(8.0);
 
         let avail_w = ui.available_width();
-        let has_clear = !state.url_input.is_empty()
-            || state.probed_info.is_some()
-            || state.probe_error.is_some();
+        let has_clear = !state.url_input.is_empty() || state.probed_info.is_some() || state.probe_error.is_some();
         let has_matching_probe = state.probed_info.as_ref().is_some_and(|i| {
             let trimmed = state.url_input.trim();
             !trimmed.is_empty() && i.webpage_url == trimmed
@@ -207,20 +197,15 @@ pub fn render_probe_tab(
                                   default_options: &DownloadOptions,
                                   actions: &mut Vec<ProbeAction>,
                                   enter_pressed: bool| {
-            let options = state
-                .preset_options
-                .get_or_insert_with(|| default_options.clone());
-            let can_probe =
-                !state.probing && !state.direct_enqueuing && !state.url_input.trim().is_empty();
-            if primary_button_enabled(ui, palette, "解析媒体", can_probe).clicked()
-                || (enter_pressed && can_probe)
+            let options = state.preset_options.get_or_insert_with(|| default_options.clone());
+            let can_probe = !state.probing && !state.direct_enqueuing && !state.url_input.trim().is_empty();
+            if primary_button_enabled(ui, palette, "解析媒体", can_probe).clicked() || (enter_pressed && can_probe)
             {
                 actions.push(ProbeAction::StartProbe(state.url_input.trim().to_string()));
             }
 
             if show_direct_enqueue {
-                let can_direct =
-                    !state.direct_enqueuing && !state.probing && !state.url_input.trim().is_empty();
+                let can_direct = !state.direct_enqueuing && !state.probing && !state.url_input.trim().is_empty();
                 let direct_label = if state.direct_enqueuing {
                     "校验中..."
                 } else {
@@ -277,9 +262,7 @@ pub fn render_probe_tab(
             });
         }
 
-        let options = state
-            .preset_options
-            .get_or_insert_with(|| default_options.clone());
+        let options = state.preset_options.get_or_insert_with(|| default_options.clone());
 
         if state.show_batch_box {
             ui.add_space(8.0);
@@ -292,9 +275,7 @@ pub fn render_probe_tab(
                 egui::TextEdit::multiline(&mut state.batch_urls_input)
                     .desired_rows(4)
                     .desired_width(f32::INFINITY)
-                    .hint_text(
-                        "https://www.youtube.com/watch?v=...\nhttps://www.bilibili.com/video/BV...",
-                    ),
+                    .hint_text("https://www.youtube.com/watch?v=...\nhttps://www.bilibili.com/video/BV..."),
             );
             ui.horizontal(|ui| {
                 if primary_button(ui, palette, "全部加入下载队列").clicked() {
@@ -363,11 +344,9 @@ pub fn render_probe_tab(
                     palette.warning.gamma_multiply(0.15),
                 );
                 ui.label(
-                    RichText::new(
-                        "直链媒体可直接下载；如需解析 YouTube/B站 等网页请一键安装内核：",
-                    )
-                    .size(12.5)
-                    .color(palette.text_secondary),
+                    RichText::new("直链媒体可直接下载；如需解析 YouTube/B站 等网页请一键安装内核：")
+                        .size(12.5)
+                        .color(palette.text_secondary),
                 );
                 if secondary_button(ui, palette, "前往内核与历史安装").clicked() {
                     actions.push(ProbeAction::OpenToolbox);
@@ -378,9 +357,7 @@ pub fn render_probe_tab(
 
     ui.add_space(10.0);
 
-    let options = state
-        .preset_options
-        .get_or_insert_with(|| default_options.clone());
+    let options = state.preset_options.get_or_insert_with(|| default_options.clone());
 
     // 2. Quality Preset Selector Cards
     card_frame(palette).show(ui, |ui| {
@@ -402,19 +379,14 @@ pub fn render_probe_tab(
         let spacing = 10.0_f32;
         let avail_w = ui.available_width();
         let min_card_w = 185.0_f32;
-        let cols = (((avail_w + spacing) / (min_card_w + spacing))
-            .floor()
-            .max(1.0) as usize)
-            .min(QualityPreset::ALL.len());
+        let cols =
+            (((avail_w + spacing) / (min_card_w + spacing)).floor().max(1.0) as usize).min(QualityPreset::ALL.len());
         let card_w = ((avail_w - spacing * (cols as f32 - 1.0)) / cols as f32).max(120.0);
         let card_h = 74.0_f32;
         let card_pad = 12.0_f32;
 
-        let is_playlist_without_expr = state
-            .probed_info
-            .as_ref()
-            .is_some_and(|i| i.is_playlist)
-            && options.custom_format_expr.trim().is_empty();
+        let is_playlist_without_expr =
+            state.probed_info.as_ref().is_some_and(|i| i.is_playlist) && options.custom_format_expr.trim().is_empty();
 
         ui.vertical(|ui| {
             ui.spacing_mut().item_spacing.y = spacing;
@@ -422,13 +394,9 @@ pub fn render_probe_tab(
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = spacing;
                     for &preset in row_presets {
-                        let disabled =
-                            preset == QualityPreset::CustomFormat && is_playlist_without_expr;
+                        let disabled = preset == QualityPreset::CustomFormat && is_playlist_without_expr;
                         let selected = !disabled && options.quality_preset == preset;
-                        let (rect, _) = ui.allocate_exact_size(
-                            Vec2::new(card_w, card_h),
-                            egui::Sense::empty(),
-                        );
+                        let (rect, _) = ui.allocate_exact_size(Vec2::new(card_w, card_h), egui::Sense::empty());
                         let hovered = !disabled && ui.rect_contains_pointer(rect);
                         let border = if selected {
                             Stroke::new(1.5_f32, palette.accent)
@@ -449,12 +417,7 @@ pub fn render_probe_tab(
 
                         let painter = ui.painter_at(rect);
                         painter.rect_filled(rect, CornerRadius::same(10), fill);
-                        painter.rect_stroke(
-                            rect,
-                            CornerRadius::same(10),
-                            border,
-                            egui::StrokeKind::Inside,
-                        );
+                        painter.rect_stroke(rect, CornerRadius::same(10), border, egui::StrokeKind::Inside);
 
                         let inner_rect = rect.shrink(card_pad);
                         let mut child_ui = ui.new_child(
@@ -464,18 +427,13 @@ pub fn render_probe_tab(
                         );
                         child_ui.spacing_mut().item_spacing.y = 4.0;
                         child_ui.add(
-                            egui::Label::new(
-                                RichText::new(preset.label())
-                                    .strong()
-                                    .size(13.5)
-                                    .color(if disabled {
-                                        palette.text_muted
-                                    } else if selected {
-                                        palette.accent
-                                    } else {
-                                        palette.text_primary
-                                    }),
-                            )
+                            egui::Label::new(RichText::new(preset.label()).strong().size(13.5).color(if disabled {
+                                palette.text_muted
+                            } else if selected {
+                                palette.accent
+                            } else {
+                                palette.text_primary
+                            }))
                             .selectable(false),
                         );
                         child_ui.add(
@@ -504,9 +462,8 @@ pub fn render_probe_tab(
                         if !disabled {
                             resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
                         } else {
-                            resp = resp.on_hover_text(
-                                "播放列表不支持单视频流选择器；如需自定义，请在进阶配置填写 -f 表达式",
-                            );
+                            resp = resp
+                                .on_hover_text("播放列表不支持单视频流选择器；如需自定义，请在进阶配置填写 -f 表达式");
                         }
 
                         if !disabled && resp.clicked() {
@@ -544,12 +501,7 @@ pub fn render_probe_tab(
             ui.set_width(card_w);
             ui.set_max_width(card_w);
             ui.horizontal(|ui| {
-                badge(
-                    ui,
-                    "解析失败",
-                    palette.danger,
-                    palette.danger.gamma_multiply(0.15),
-                );
+                badge(ui, "解析失败", palette.danger, palette.danger.gamma_multiply(0.15));
                 let text_w = ui.available_width().max(120.0);
                 ui.vertical(|ui| {
                     ui.set_width(text_w);
@@ -564,9 +516,11 @@ pub fn render_probe_tab(
             ui,
             palette,
             info,
-            &mut state.url_input,
-            &mut state.stream_filter,
-            &mut state.show_stream_selector,
+            ProbedViewControls {
+                url_input: &mut state.url_input,
+                stream_filter: &mut state.stream_filter,
+                show_stream_selector: &mut state.show_stream_selector,
+            },
             options,
             &mut actions,
         );
@@ -588,9 +542,11 @@ pub fn render_probe_tab(
                 );
                 ui.add(
                     egui::Label::new(
-                        RichText::new("支持分辨率/帧率/HDR/编码独立挑选、播放列表分P勾选、SponsorBlock 跳过与时间段裁剪")
-                            .size(12.5)
-                            .color(palette.text_muted),
+                        RichText::new(
+                            "支持分辨率/帧率/HDR/编码独立挑选、播放列表分P勾选、SponsorBlock 跳过与时间段裁剪",
+                        )
+                        .size(12.5)
+                        .color(palette.text_muted),
                     )
                     .wrap(),
                 );
@@ -602,19 +558,27 @@ pub fn render_probe_tab(
     actions
 }
 
+struct ProbedViewControls<'a> {
+    url_input: &'a mut String,
+    stream_filter: &'a mut StreamFilter,
+    show_stream_selector: &'a mut bool,
+}
+
 fn render_probed_info(
     ui: &mut egui::Ui,
     palette: Palette,
     info: &mut VideoInfo,
-    url_input: &mut String,
-    stream_filter: &mut StreamFilter,
-    show_stream_selector: &mut bool,
+    controls: ProbedViewControls<'_>,
     options: &mut DownloadOptions,
     actions: &mut Vec<ProbeAction>,
 ) {
+    let ProbedViewControls {
+        url_input,
+        stream_filter,
+        show_stream_selector,
+    } = controls;
     let has_audio_streams = info.formats.iter().any(|f| f.is_audio_only());
-    let video_only_without_audio: Option<String> = if options.quality_preset
-        == QualityPreset::CustomFormat
+    let video_only_without_audio: Option<String> = if options.quality_preset == QualityPreset::CustomFormat
         && has_audio_streams
         && options.custom_format_expr.trim().is_empty()
         && options.selected_audio_format_id.is_none()
@@ -898,32 +862,16 @@ fn render_probed_info(
                         let row_resp = ui.horizontal(|ui| {
                             ui.set_height(row_h);
                             let cb_resp = square_checkbox(ui, &mut entry.selected, "");
-                            badge(
-                                ui,
-                                &format!("#{:02}", entry.index),
-                                palette.accent,
-                                palette.accent_soft,
-                            );
+                            badge(ui, &format!("#{:02}", entry.index), palette.accent, palette.accent_soft);
                             ui.add(
-                                egui::Label::new(
-                                    RichText::new(&entry.title)
-                                        .size(13.0)
-                                        .color(palette.text_primary),
-                                )
-                                .selectable(false),
+                                egui::Label::new(RichText::new(&entry.title).size(13.0).color(palette.text_primary))
+                                    .selectable(false),
                             );
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    if let Some(d) = entry.duration {
-                                        ui.label(
-                                            RichText::new(format_duration(d))
-                                                .size(12.0)
-                                                .color(palette.text_muted),
-                                        );
-                                    }
-                                },
-                            );
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if let Some(d) = entry.duration {
+                                    ui.label(RichText::new(format_duration(d)).size(12.0).color(palette.text_muted));
+                                }
+                            });
                             cb_resp.rect
                         });
                         let cb_rect = row_resp.inner;
@@ -934,11 +882,7 @@ fn render_probed_info(
                                 row_rect.right_bottom(),
                             );
                             let click_resp = ui
-                                .interact(
-                                    rest_rect,
-                                    ui.id().with(("pl_row", entry.index)),
-                                    egui::Sense::click(),
-                                )
+                                .interact(rest_rect, ui.id().with(("pl_row", entry.index)), egui::Sense::click())
                                 .on_hover_cursor(egui::CursorIcon::PointingHand);
                             if click_resp.clicked() {
                                 entry.selected = !entry.selected;
@@ -960,13 +904,10 @@ fn render_probed_info(
                 let header_resp = ui
                     .add(
                         egui::Label::new(
-                            RichText::new(format!(
-                                "{arrow} 高级：音视频流选择器 (共 {} 条)",
-                                info.formats.len()
-                            ))
-                            .size(15.0)
-                            .strong()
-                            .color(palette.text_primary),
+                            RichText::new(format!("{arrow} 高级：音视频流选择器 (共 {} 条)", info.formats.len()))
+                                .size(15.0)
+                                .strong()
+                                .color(palette.text_primary),
                         )
                         .sense(egui::Sense::click()),
                     )
@@ -979,24 +920,18 @@ fn render_probed_info(
                     ui.add_space(8.0);
                     for flt in StreamFilter::ALL {
                         let active = *stream_filter == flt;
-                        let btn = egui::Button::new(RichText::new(flt.label()).size(12.0).color(
-                            if active {
-                                palette.accent_fg
-                            } else {
-                                palette.text_secondary
-                            },
-                        ))
+                        let btn = egui::Button::new(RichText::new(flt.label()).size(12.0).color(if active {
+                            palette.accent_fg
+                        } else {
+                            palette.text_secondary
+                        }))
                         .fill(if active {
                             palette.accent
                         } else {
                             palette.bg_card_elevated
                         })
                         .corner_radius(CornerRadius::same(6));
-                        if ui
-                            .add(btn)
-                            .on_hover_cursor(egui::CursorIcon::PointingHand)
-                            .clicked()
-                        {
+                        if ui.add(btn).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                             *stream_filter = flt;
                         }
                     }
@@ -1022,8 +957,7 @@ fn render_probed_info(
                     {
                         *show_stream_selector = !*show_stream_selector;
                     }
-                    if (options.selected_video_format_id.is_some()
-                        || options.selected_audio_format_id.is_some())
+                    if (options.selected_video_format_id.is_some() || options.selected_audio_format_id.is_some())
                         && secondary_button(ui, palette, "清除自选流").clicked()
                     {
                         options.selected_video_format_id = None;
@@ -1103,87 +1037,55 @@ fn render_probed_info(
                                 "备注",
                             ] {
                                 header.col(|ui| {
-                                    ui.label(
-                                        RichText::new(h)
-                                            .size(12.0)
-                                            .strong()
-                                            .color(palette.text_secondary),
-                                    );
+                                    ui.label(RichText::new(h).size(12.0).strong().color(palette.text_secondary));
                                 });
                             }
                         })
                         .body(|mut body| {
                             for fmt in filtered {
-                                let is_sel_v = options.selected_video_format_id.as_deref()
-                                    == Some(fmt.format_id.as_str());
-                                let is_sel_a = options.selected_audio_format_id.as_deref()
-                                    == Some(fmt.format_id.as_str());
+                                let is_sel_v =
+                                    options.selected_video_format_id.as_deref() == Some(fmt.format_id.as_str());
+                                let is_sel_a =
+                                    options.selected_audio_format_id.as_deref() == Some(fmt.format_id.as_str());
                                 let selected_any = is_sel_v || is_sel_a;
 
                                 body.row(28.0, |mut row| {
                                     row.col(|ui| {
-                                        let is_unknown_audio_video = fmt.has_video()
-                                            && !fmt.has_audio()
-                                            && !fmt.has_confirmed_no_audio();
+                                        let is_unknown_audio_video =
+                                            fmt.has_video() && !fmt.has_audio() && !fmt.has_confirmed_no_audio();
                                         let label = if fmt.is_combined() {
-                                            if is_sel_v {
-                                                "✓ 已选组合"
-                                            } else {
-                                                "选择"
-                                            }
+                                            if is_sel_v { "✓ 已选组合" } else { "选择" }
                                         } else if fmt.is_video_only() {
-                                            if is_sel_v {
-                                                "✓ 视频流"
-                                            } else {
-                                                "设为视频"
-                                            }
+                                            if is_sel_v { "✓ 视频流" } else { "设为视频" }
                                         } else if fmt.is_audio_only() {
-                                            if is_sel_a {
-                                                "✓ 音频流"
-                                            } else {
-                                                "设为音频"
-                                            }
+                                            if is_sel_a { "✓ 音频流" } else { "设为音频" }
                                         } else if is_unknown_audio_video {
-                                            if is_sel_v {
-                                                "✓ 已选"
-                                            } else {
-                                                "选择"
-                                            }
+                                            if is_sel_v { "✓ 已选" } else { "选择" }
                                         } else {
                                             "选择"
                                         };
-                                        let btn = egui::Button::new(
-                                            RichText::new(label).size(11.5).color(
-                                                if selected_any {
-                                                    palette.accent_fg
-                                                } else {
-                                                    palette.text_primary
-                                                },
-                                            ),
-                                        )
-                                        .fill(if selected_any {
-                                            palette.accent
-                                        } else {
-                                            palette.bg_card_elevated
-                                        })
-                                        .corner_radius(CornerRadius::same(6));
-                                        if ui
-                                            .add(btn)
-                                            .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                            .clicked()
-                                        {
+                                        let btn =
+                                            egui::Button::new(RichText::new(label).size(11.5).color(if selected_any {
+                                                palette.accent_fg
+                                            } else {
+                                                palette.text_primary
+                                            }))
+                                            .fill(if selected_any {
+                                                palette.accent
+                                            } else {
+                                                palette.bg_card_elevated
+                                            })
+                                            .corner_radius(CornerRadius::same(6));
+                                        if ui.add(btn).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                                             options.apply_preset(QualityPreset::CustomFormat);
                                             options.custom_format_expr.clear();
                                             if fmt.is_combined() || is_unknown_audio_video {
-                                                options.selected_video_format_id =
-                                                    Some(fmt.format_id.clone());
+                                                options.selected_video_format_id = Some(fmt.format_id.clone());
                                                 options.selected_audio_format_id = None;
                                             } else if fmt.is_video_only() {
-                                                options.selected_video_format_id =
-                                                    Some(fmt.format_id.clone());
+                                                options.selected_video_format_id = Some(fmt.format_id.clone());
                                             } else if fmt.is_audio_only() {
-                                                options.selected_audio_format_id =
-                                                    Some(fmt.format_id.clone());
+                                                options.selected_audio_format_id = Some(fmt.format_id.clone());
                                             }
                                         }
                                     });
@@ -1202,9 +1104,7 @@ fn render_probed_info(
                                         } else {
                                             palette.text_muted
                                         };
-                                        ui.label(
-                                            RichText::new(fmt.kind_label()).size(11.5).color(color),
-                                        );
+                                        ui.label(RichText::new(fmt.kind_label()).size(11.5).color(color));
                                     });
 
                                     row.col(|ui| {
@@ -1212,22 +1112,14 @@ fn render_probed_info(
                                     });
 
                                     row.col(|ui| {
-                                        let fps_txt = fmt
-                                            .fps
-                                            .map(|f| format!(" @ {f:.0}fps"))
-                                            .unwrap_or_default();
+                                        let fps_txt = fmt.fps.map(|f| format!(" @ {f:.0}fps")).unwrap_or_default();
                                         let hdr_txt = fmt
                                             .dynamic_range
                                             .as_deref()
                                             .filter(|d| *d != "SDR")
                                             .map(|d| format!(" [{d}]"))
                                             .unwrap_or_default();
-                                        ui.label(format!(
-                                            "{}{}{}",
-                                            fmt.resolution_display(),
-                                            fps_txt,
-                                            hdr_txt
-                                        ));
+                                        ui.label(format!("{}{}{}", fmt.resolution_display(), fps_txt, hdr_txt));
                                     });
 
                                     row.col(|ui| {
@@ -1252,11 +1144,7 @@ fn render_probed_info(
 
                                     row.col(|ui| {
                                         let note = fmt.format_note.as_deref().unwrap_or("-");
-                                        ui.label(
-                                            RichText::new(note)
-                                                .size(11.5)
-                                                .color(Color32::from_gray(165)),
-                                        );
+                                        ui.label(RichText::new(note).size(11.5).color(Color32::from_gray(165)));
                                     });
                                 });
                             }
@@ -1307,14 +1195,10 @@ fn custom_download_plan_summary(info: &VideoInfo, options: &DownloadOptions) -> 
                     Some(mf.to_string())
                 } else {
                     match (ext_for_id(v), ext_for_id(a)) {
-                        (Some(ve), Some(ae)) if ve.eq_ignore_ascii_case(ae) => {
-                            Some(ve.to_string())
-                        }
+                        (Some(ve), Some(ae)) if ve.eq_ignore_ascii_case(ae) => Some(ve.to_string()),
                         (Some(ve), Some(ae))
-                            if (ve.eq_ignore_ascii_case("mp4")
-                                && ae.eq_ignore_ascii_case("m4a"))
-                                || (ve.eq_ignore_ascii_case("m4a")
-                                    && ae.eq_ignore_ascii_case("mp4")) =>
+                            if (ve.eq_ignore_ascii_case("mp4") && ae.eq_ignore_ascii_case("m4a"))
+                                || (ve.eq_ignore_ascii_case("m4a") && ae.eq_ignore_ascii_case("mp4")) =>
                         {
                             Some("mp4".to_string())
                         }
@@ -1356,10 +1240,7 @@ mod tests {
         let mut max_content_w = 0.0_f32;
         let _ = ctx.run_ui(
             egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(
-                    egui::Pos2::ZERO,
-                    egui::vec2(panel_w, 800.0),
-                )),
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(panel_w, 800.0))),
                 ..Default::default()
             },
             |ctx| {
@@ -1438,24 +1319,15 @@ mod tests {
 
         opts.selected_video_format_id = Some("248".to_string());
         opts.selected_audio_format_id = Some("251".to_string());
-        assert_eq!(
-            custom_download_plan_summary(&info, &opts),
-            "自定义流 248+251 webm"
-        );
+        assert_eq!(custom_download_plan_summary(&info, &opts), "自定义流 248+251 webm");
 
         opts.selected_video_format_id = Some("137".to_string());
         opts.selected_audio_format_id = Some("140".to_string());
-        assert_eq!(
-            custom_download_plan_summary(&info, &opts),
-            "自定义流 137+140 mp4"
-        );
+        assert_eq!(custom_download_plan_summary(&info, &opts), "自定义流 137+140 mp4");
 
         opts.selected_video_format_id = Some("137".to_string());
         opts.selected_audio_format_id = Some("251".to_string());
-        assert_eq!(
-            custom_download_plan_summary(&info, &opts),
-            "自定义流 137+251 mkv"
-        );
+        assert_eq!(custom_download_plan_summary(&info, &opts), "自定义流 137+251 mkv");
 
         opts.selected_video_format_id = Some("ultra_high_res-0".to_string());
         opts.selected_audio_format_id = None;

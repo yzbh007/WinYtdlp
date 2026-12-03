@@ -126,14 +126,10 @@ fn clipboard_sequence_number() -> Option<u32> {
 }
 
 async fn read_clipboard_text() -> Option<String> {
-    tokio::task::spawn_blocking(|| {
-        arboard::Clipboard::new()
-            .ok()
-            .and_then(|mut cb| cb.get_text().ok())
-    })
-    .await
-    .ok()
-    .flatten()
+    tokio::task::spawn_blocking(|| arboard::Clipboard::new().ok().and_then(|mut cb| cb.get_text().ok()))
+        .await
+        .ok()
+        .flatten()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -180,14 +176,10 @@ impl ClipboardWatcherState {
                 return ClipboardPollAction::Skip;
             }
             self.last_seq = Some(cur);
-            ClipboardPollAction::Process {
-                dedup_by_text: false,
-            }
+            ClipboardPollAction::Process { dedup_by_text: false }
         } else {
             self.last_seq = current_seq;
-            ClipboardPollAction::Process {
-                dedup_by_text: true,
-            }
+            ClipboardPollAction::Process { dedup_by_text: true }
         }
     }
 }
@@ -212,9 +204,7 @@ pub struct EngineHandle {
 }
 
 impl EngineHandle {
-    pub fn new(
-        max_concurrent: usize,
-    ) -> anyhow::Result<(Self, mpsc::UnboundedReceiver<EngineEvent>)> {
+    pub fn new(max_concurrent: usize) -> anyhow::Result<(Self, mpsc::UnboundedReceiver<EngineEvent>)> {
         let runtime = Arc::new(
             tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
@@ -292,8 +282,7 @@ impl EngineHandle {
     }
 
     pub fn start_clipboard_watcher(&self, initial_enabled: bool, initial_text: String) {
-        self.clipboard_monitor
-            .store(initial_enabled, Ordering::SeqCst);
+        self.clipboard_monitor.store(initial_enabled, Ordering::SeqCst);
         let initial_seq = clipboard_sequence_number();
         let this = self.clone();
         self.runtime.spawn(async move {
@@ -301,11 +290,7 @@ impl EngineHandle {
             loop {
                 tokio::time::sleep(std::time::Duration::from_millis(650)).await;
                 let enabled = this.clipboard_monitor.load(Ordering::SeqCst);
-                let current_seq = if enabled {
-                    clipboard_sequence_number()
-                } else {
-                    None
-                };
+                let current_seq = if enabled { clipboard_sequence_number() } else { None };
                 let was_enabled_before = state.was_enabled;
                 let action = state.on_tick(enabled, current_seq);
 
@@ -433,9 +418,7 @@ impl EngineHandle {
     pub fn detect_binaries(&self, custom_ytdlp: Option<PathBuf>, custom_ffmpeg: Option<PathBuf>) {
         let this = self.clone();
         self.runtime.spawn(async move {
-            let status =
-                binary_mgr::detect_binaries(custom_ytdlp.as_deref(), custom_ffmpeg.as_deref())
-                    .await;
+            let status = binary_mgr::detect_binaries(custom_ytdlp.as_deref(), custom_ffmpeg.as_deref()).await;
             this.emit(EngineEvent::BinariesDetected(status));
         });
     }
@@ -468,13 +451,7 @@ impl EngineHandle {
         });
     }
 
-    pub fn probe(
-        &self,
-        seq: u64,
-        url: String,
-        options: DownloadOptions,
-        ytdlp_path: Option<PathBuf>,
-    ) {
+    pub fn probe(&self, seq: u64, url: String, options: DownloadOptions, ytdlp_path: Option<PathBuf>) {
         let this = self.clone();
         self.runtime.spawn(async move {
             let mut used_firefox_fallback = false;
@@ -499,17 +476,11 @@ impl EngineHandle {
         });
     }
 
-    pub fn validate_and_prepare_enqueue(
-        &self,
-        url: String,
-        options: DownloadOptions,
-        ytdlp_path: Option<PathBuf>,
-    ) {
+    pub fn validate_and_prepare_enqueue(&self, url: String, options: DownloadOptions, ytdlp_path: Option<PathBuf>) {
         let this = self.clone();
         self.runtime.spawn(async move {
             let mut active_opts = options;
-            let mut res =
-                prober::validate_media_url(&url, &active_opts, ytdlp_path.as_deref()).await;
+            let mut res = prober::validate_media_url(&url, &active_opts, ytdlp_path.as_deref()).await;
             if let Err(ref e) = res
                 && can_auto_retry_with_firefox_cookies(&url, &e.to_string(), &active_opts)
             {
@@ -672,11 +643,7 @@ impl EngineHandle {
 
     pub fn remove_task_and_cleanup(&self, task_id: Uuid, save_dir: PathBuf) {
         self.cancel_task(task_id);
-        let task_lock = self
-            .task_locks
-            .lock()
-            .ok()
-            .and_then(|mut map| map.remove(&task_id));
+        let task_lock = self.task_locks.lock().ok().and_then(|mut map| map.remove(&task_id));
         self.runtime.spawn(async move {
             if let Some(lock) = task_lock {
                 let _guard = lock.lock_owned().await;
@@ -785,20 +752,14 @@ pub fn extract_url_from_text(text: &str) -> Option<String> {
 /// Filter clipboard URLs so ordinary documentation/article web pages do not auto-probe.
 pub fn is_supported_clipboard_media_url(url: &str) -> bool {
     let lower = url.trim().to_ascii_lowercase();
-    let Some(after_scheme) = lower
-        .strip_prefix("https://")
-        .or_else(|| lower.strip_prefix("http://"))
-    else {
+    let Some(after_scheme) = lower.strip_prefix("https://").or_else(|| lower.strip_prefix("http://")) else {
         return false;
     };
 
-    let path_part = after_scheme
-        .split(['?', '#'])
-        .next()
-        .unwrap_or(after_scheme);
+    let path_part = after_scheme.split(['?', '#']).next().unwrap_or(after_scheme);
     const MEDIA_EXTS: &[&str] = &[
-        ".mp4", ".mkv", ".webm", ".mov", ".m4v", ".avi", ".flv", ".ts", ".mp3", ".m4a", ".flac",
-        ".wav", ".ogg", ".opus", ".aac", ".m3u8", ".mpd",
+        ".mp4", ".mkv", ".webm", ".mov", ".m4v", ".avi", ".flv", ".ts", ".mp3", ".m4a", ".flac", ".wav", ".ogg",
+        ".opus", ".aac", ".m3u8", ".mpd",
     ];
     if MEDIA_EXTS.iter().any(|ext| path_part.ends_with(ext)) {
         return true;
@@ -904,9 +865,7 @@ mod tests {
         // 2. Re-copying the exact same URL increments seq to 11 -> must process without text dedup.
         assert_eq!(
             state.on_tick(true, Some(11)),
-            ClipboardPollAction::Process {
-                dedup_by_text: false
-            }
+            ClipboardPollAction::Process { dedup_by_text: false }
         );
         // Next tick at seq 11 skips
         assert_eq!(state.on_tick(true, Some(11)), ClipboardPollAction::Skip);
@@ -916,15 +875,10 @@ mod tests {
     fn clipboard_watcher_falls_back_to_text_diff_without_sequence() {
         let mut state = ClipboardWatcherState::new(false, None, String::new());
         assert_eq!(state.on_tick(false, None), ClipboardPollAction::Skip);
+        assert_eq!(state.on_tick(true, None), ClipboardPollAction::SnapshotTextOnly);
         assert_eq!(
             state.on_tick(true, None),
-            ClipboardPollAction::SnapshotTextOnly
-        );
-        assert_eq!(
-            state.on_tick(true, None),
-            ClipboardPollAction::Process {
-                dedup_by_text: true
-            }
+            ClipboardPollAction::Process { dedup_by_text: true }
         );
     }
 }
