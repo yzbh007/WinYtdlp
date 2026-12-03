@@ -13,6 +13,14 @@ use crate::cli::{CliDecision, parse_cli_or_gui, run_cli_mode};
 use crate::config::AppConfig;
 use crate::ui::WinYtdlpApp;
 
+struct LocalChronoTimer;
+
+impl tracing_subscriber::fmt::time::FormatTime for LocalChronoTimer {
+    fn format_time(&self, w: &mut tracing_subscriber::fmt::format::Writer<'_>) -> std::fmt::Result {
+        write!(w, "{}", chrono::Local::now().format("%Y-%m-%dT%H:%M:%S%.3f%:z"))
+    }
+}
+
 #[cfg(windows)]
 fn attach_parent_console_if_cli() {
     if std::env::args_os().len() > 1 {
@@ -87,6 +95,7 @@ fn main() -> anyhow::Result<()> {
     install_panic_hook();
 
     tracing_subscriber::fmt()
+        .with_timer(LocalChronoTimer)
         .with_ansi(false)
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -157,5 +166,26 @@ fn main() -> anyhow::Result<()> {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::LocalChronoTimer;
+    use tracing_subscriber::fmt::format::Writer;
+    use tracing_subscriber::fmt::time::FormatTime;
+
+    #[test]
+    fn local_chrono_timer_formats_local_offset_timestamp() {
+        let mut buf = String::new();
+        let mut writer = Writer::new(&mut buf);
+        LocalChronoTimer.format_time(&mut writer).unwrap();
+
+        let expected_offset = chrono::Local::now().format("%:z").to_string();
+        assert!(
+            buf.ends_with(&expected_offset),
+            "expected local offset {expected_offset} in timestamp {buf}"
+        );
+        assert!(!buf.ends_with('Z'));
     }
 }
