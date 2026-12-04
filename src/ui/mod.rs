@@ -261,6 +261,7 @@ impl WinYtdlpApp {
                     match *result {
                         Ok(info) => {
                             self.probe_state.probe_error = None;
+                            self.probe_state.stream_filter = tab_probe::StreamFilter::All;
                             self.probe_state.probed_info = Some(info);
                             self.probe_state.used_firefox_cookies = used_firefox_fallback;
                         }

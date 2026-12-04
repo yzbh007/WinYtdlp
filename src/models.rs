@@ -130,10 +130,20 @@ impl FormatInfo {
     }
 
     pub fn has_audio(&self) -> bool {
-        self.acodec
+        if self
+            .acodec
             .as_deref()
-            .map(|a| !a.is_empty() && a != "none" && a != "unknown")
-            .unwrap_or(false)
+            .is_some_and(|a| !a.is_empty() && a != "none" && a != "unknown")
+        {
+            return true;
+        }
+        self.acodec.as_deref() != Some("none")
+            && !self.has_video()
+            && (self.acodec.as_deref() == Some("unknown")
+                || self
+                    .resolution
+                    .as_deref()
+                    .is_some_and(|r| r.eq_ignore_ascii_case("audio only")))
     }
 
     pub fn has_confirmed_no_audio(&self) -> bool {
@@ -357,10 +367,19 @@ impl VideoInfo {
                     .unwrap_or("unknown")
                     .to_string();
                 let vcodec = item.get("vcodec").and_then(|v| v.as_str()).map(|s| s.to_string());
-                let acodec = item.get("acodec").and_then(|v| v.as_str()).map(|s| s.to_string());
+                let mut acodec = item.get("acodec").and_then(|v| v.as_str()).map(|s| s.to_string());
                 let format_note = item.get("format_note").and_then(|v| v.as_str()).map(|s| s.to_string());
+                let audio_ext = item.get("audio_ext").and_then(|v| v.as_str());
+                let resolution_str = item.get("resolution").and_then(|v| v.as_str());
                 let has_v = vcodec.as_deref().is_some_and(|v| !v.is_empty() && v != "none");
-                let has_a = acodec.as_deref().is_some_and(|a| !a.is_empty() && a != "none");
+                let has_a = acodec.as_deref().is_some_and(|a| !a.is_empty() && a != "none")
+                    || (acodec.as_deref() != Some("none")
+                        && vcodec.as_deref() == Some("none")
+                        && (audio_ext.is_some_and(|e| !e.is_empty() && e != "none")
+                            || resolution_str.is_some_and(|r| r.eq_ignore_ascii_case("audio only"))));
+                if has_a && acodec.is_none() {
+                    acodec = Some("unknown".to_string());
+                }
                 if ext == "mhtml"
                     || format_note
                         .as_deref()
@@ -929,6 +948,40 @@ mod tests {
         assert!(info.formats[1].is_audio_only());
         assert_eq!(info.best_resolution_label(), "1080p");
         assert_eq!(info.subtitle_languages(), vec!["en".to_string()]);
+    }
+
+    #[test]
+    fn parses_audio_only_stream_with_null_acodec_like_ted() {
+        let json = serde_json::json!({
+            "id": "172996",
+            "title": "My year living with a robot",
+            "formats": [
+                {
+                    "format_id": "hls-audio0-high",
+                    "ext": "mp4",
+                    "audio_ext": "mp4",
+                    "video_ext": "none",
+                    "resolution": "audio only",
+                    "vcodec": "none",
+                    "acodec": null
+                },
+                {
+                    "format_id": "hls-2806",
+                    "ext": "mp4",
+                    "width": 1280,
+                    "height": 720,
+                    "vcodec": "avc1.64001f",
+                    "acodec": "none"
+                }
+            ]
+        });
+        let info = VideoInfo::from_ytdlp_json(&json, "https://www.ted.com/talks/example").unwrap();
+        assert_eq!(info.formats.len(), 2);
+        let audio = info.formats.iter().find(|f| f.format_id == "hls-audio0-high").unwrap();
+        let video = info.formats.iter().find(|f| f.format_id == "hls-2806").unwrap();
+        assert!(audio.is_audio_only());
+        assert_eq!(audio.kind_label(), "纯音频流");
+        assert!(video.is_video_only());
     }
 
     #[test]

@@ -254,7 +254,10 @@ fn append_format_args(args: &mut Vec<String>, options: &DownloadOptions) {
     match options.quality_preset {
         QualityPreset::BestMp4 => {
             args.push("-f".to_string());
-            args.push("bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4] / bv*[ext!=fmp4]+ba[ext!=fmp4]/b[ext!=fmp4]".to_string());
+            args.push(
+                "bv*[ext=mp4]+ba[ext=m4a]/bv*[ext=mp4]+ba[ext=mp4]/b[ext=mp4] / bv*[ext!=fmp4]+ba[ext!=fmp4]/b[ext!=fmp4]"
+                    .to_string(),
+            );
             args.push("--merge-output-format".to_string());
             args.push("mp4".to_string());
             args.push("--remux-video".to_string());
@@ -269,7 +272,7 @@ fn append_format_args(args: &mut Vec<String>, options: &DownloadOptions) {
         QualityPreset::Compat1080p => {
             args.push("-f".to_string());
             args.push(
-                "bv*[height<=1080][vcodec^=avc]+ba[acodec^=mp4a]/b[height<=1080][ext!=fmp4]/b[ext!=fmp4]".to_string(),
+                "bv*[height<=1080][vcodec^=avc]+ba[acodec^=mp4a]/bv*[height<=1080][vcodec^=avc]+ba[acodec=aac]/bv*[height<=1080][vcodec^=avc]+ba[ext=m4a]/bv*[height<=1080][vcodec^=avc]+ba[ext=mp4]/b[height<=1080][vcodec^=avc][acodec^=mp4a]/b[height<=1080][vcodec^=avc][acodec=aac]/b[height<=1080][vcodec^=avc][ext=mp4]".to_string(),
             );
             args.push("--merge-output-format".to_string());
             args.push("mp4".to_string());

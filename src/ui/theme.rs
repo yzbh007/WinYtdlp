@@ -295,8 +295,15 @@ pub fn adaptive_thumb_size(ctx: &egui::Context, uri: &str, max_size: Vec2, min_w
         && texture.size.y > 0.0
     {
         let aspect = texture.size.x / texture.size.y;
-        let w = (max_size.y * aspect).clamp(min_width, max_size.x);
-        return Vec2::new(w, max_size.y);
+        let mut w = max_size.y * aspect;
+        let mut h = max_size.y;
+        if w > max_size.x {
+            w = max_size.x;
+            h = (w / aspect).max(48.0);
+        } else if w < min_width {
+            w = min_width;
+        }
+        return Vec2::new(w, h);
     }
     max_size
 }
