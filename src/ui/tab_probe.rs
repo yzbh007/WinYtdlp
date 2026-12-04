@@ -4,7 +4,7 @@ use egui_extras::{Column, TableBuilder};
 use crate::config::{DownloadOptions, QualityPreset, SavedPreset};
 use crate::engine::prober::is_valid_http_url;
 use crate::models::{
-    EngineKind, VideoInfo, extract_url_query_param, format_bytes, format_duration, format_subtitle_summary,
+    EngineKind, VideoInfo, extract_current_video_id, format_bytes, format_duration, format_subtitle_summary,
     format_view_count, has_list_param, is_rd_playlist_url, strip_playlist_params,
 };
 use crate::ui::theme::{
@@ -688,7 +688,7 @@ fn render_probed_info(
                             palette.warning.gamma_multiply(0.16),
                         );
                         if has_list_param(url_input)
-                            && extract_url_query_param(url_input, "v").is_some()
+                            && extract_current_video_id(url_input).is_some()
                             && secondary_button(ui, palette, "仅解析当前视频").clicked()
                         {
                             let single_url = strip_playlist_params(url_input);

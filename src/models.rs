@@ -281,7 +281,7 @@ impl VideoInfo {
 
         let has_list = has_list_param(fallback_url);
         let is_rd = is_rd_playlist_url(fallback_url);
-        let current_vid = extract_url_query_param(fallback_url, "v");
+        let current_vid = extract_current_video_id(fallback_url);
         let mut seen_ids = std::collections::HashSet::new();
         let mut matched_current = false;
 
@@ -314,7 +314,7 @@ impl VideoInfo {
                 let entry_thumb = extract_thumbnail(item);
 
                 let selected = if has_list {
-                    match current_vid {
+                    match current_vid.as_deref() {
                         Some(vid) if !vid.is_empty() => {
                             let is_match = entry_id == vid
                                 || (entry_id.is_empty() && raw_entry_url.is_some_and(|u| u.contains(vid)));
@@ -436,6 +436,7 @@ impl VideoInfo {
                     .is_some_and(|k| k.to_ascii_lowercase().contains("youtube"));
                 if is_yt {
                     let vid = current_vid
+                        .as_deref()
                         .filter(|v| !v.is_empty())
                         .or_else(|| entries.first().map(|e| e.id.as_str()).filter(|id| !id.is_empty()));
                     vid.map(|id| format!("https://i.ytimg.com/vi/{id}/hqdefault.jpg"))
@@ -517,7 +518,27 @@ pub fn extract_url_query_param<'a>(url: &'a str, key: &str) -> Option<&'a str> {
 }
 
 pub fn has_list_param(url: &str) -> bool {
-    extract_url_query_param(url, "list").is_some()
+    extract_url_query_param(url, "list").is_some() || extract_url_query_param(url, "playlist").is_some()
+}
+
+pub fn extract_current_video_id(url: &str) -> Option<String> {
+    if let Some(vid) = extract_url_query_param(url, "v")
+        && !vid.is_empty()
+    {
+        return Some(vid.to_string());
+    }
+    let parsed = reqwest::Url::parse(url.trim()).ok()?;
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    if host == "dailymotion.com" || host.ends_with(".dailymotion.com") {
+        let segments: Vec<&str> = parsed.path_segments()?.filter(|s| !s.is_empty()).collect();
+        if let ["video", seg, ..] = segments.as_slice() {
+            let vid = seg.split('_').next().unwrap_or("").trim();
+            if !vid.is_empty() {
+                return Some(vid.to_string());
+            }
+        }
+    }
+    None
 }
 
 pub fn is_rd_playlist_url(url: &str) -> bool {
@@ -536,7 +557,7 @@ pub fn strip_playlist_params(url: &str) -> String {
         .split('&')
         .filter(|pair| {
             let key = pair.split_once('=').map(|(k, _)| k).unwrap_or(pair);
-            !pair.is_empty() && !matches!(key, "list" | "start_radio" | "index")
+            !pair.is_empty() && !matches!(key, "list" | "playlist" | "start_radio" | "index")
         })
         .collect();
     let mut out = base.to_string();
@@ -935,5 +956,28 @@ mod tests {
         let err = r"ERROR: [WinError 5] 拒绝访问。: 'C:\\Users\\Administrator\\Downloads\\Demo.temp.mp4' -> 'C:\\Users\\Administrator\\Downloads\\Demo.mp4'";
         let parsed = parse_file_lock_error(err, None).unwrap();
         assert_eq!(parsed.0, PathBuf::from(r"C:\Users\Administrator\Downloads\Demo.mp4"));
+    }
+
+    #[test]
+    fn dailymotion_video_with_playlist_selects_only_current_entry_and_strips_param() {
+        let url = "https://www.dailymotion.com/video/x85nytw?playlist=x758o6";
+        assert!(has_list_param(url));
+        assert_eq!(extract_current_video_id(url).as_deref(), Some("x85nytw"));
+        assert_eq!(
+            strip_playlist_params(url),
+            "https://www.dailymotion.com/video/x85nytw"
+        );
+
+        let payload = json!({
+            "_type": "playlist",
+            "id": "x758o6",
+            "entries": [
+                {"id": "x85nytw", "url": "https://www.dailymotion.com/video/x85nytw"},
+                {"id": "x85m6f2", "url": "https://www.dailymotion.com/video/x85m6f2"}
+            ]
+        });
+        let info = VideoInfo::from_ytdlp_json(&payload, url).unwrap();
+        assert!(info.entries[0].selected);
+        assert!(!info.entries[1].selected);
     }
 }

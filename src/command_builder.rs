@@ -1,7 +1,7 @@
 use std::path::Path;
 
 use crate::config::{CookieBrowser, DownloadOptions, OverwriteMode, PlaylistMode, QualityPreset, SponsorBlockMode};
-use crate::models::{extract_url_query_param, has_list_param};
+use crate::models::{extract_current_video_id, extract_url_query_param, has_list_param};
 
 /// Internal marker prefix used with `--progress-template` for structured telemetry parsing.
 pub const PROGRESS_MARKER: &str = "__WINYTDLP__";
@@ -59,7 +59,7 @@ pub fn build_probe_args(url: &str, options: &DownloadOptions) -> Vec<String> {
     if options.playlist_mode != PlaylistMode::SingleVideo
         && options.playlist_items.trim().is_empty()
         && !end.is_empty()
-        && has_list_param(&normalized_url)
+        && extract_url_query_param(&normalized_url, "list").is_some()
     {
         args.push("--playlist-end".to_string());
         args.push(end.to_string());
@@ -106,7 +106,7 @@ pub fn build_download_args(
     append_playlist_args(&mut args, options);
     if options.playlist_mode == PlaylistMode::Auto
         && has_list_param(&normalized_url)
-        && extract_url_query_param(&normalized_url, "v").is_some()
+        && extract_current_video_id(&normalized_url).is_some()
     {
         args.push("--no-playlist".to_string());
     }
@@ -757,5 +757,20 @@ mod tests {
             vimeo_err,
             &opts,
         ));
+    }
+
+    #[test]
+    fn dailymotion_video_with_playlist_is_not_truncated_on_probe_but_uses_no_playlist_on_download() {
+        let opts = DownloadOptions::default();
+        let dm_url = "https://www.dailymotion.com/video/x85nytw?playlist=x758o6";
+        let probe_args = build_probe_args(dm_url, &opts);
+        assert!(!probe_args.iter().any(|a| a == "--playlist-end"));
+
+        let dl_args = build_download_args(dm_url, &opts, None, true);
+        assert!(dl_args.iter().any(|a| a == "--no-playlist"));
+
+        let yt_url = "https://www.youtube.com/watch?v=abc&list=RDabc";
+        let yt_probe_args = build_probe_args(yt_url, &opts);
+        assert!(yt_probe_args.iter().any(|a| a == "--playlist-end"));
     }
 }
