@@ -3,7 +3,7 @@ pub mod downloader;
 pub mod prober;
 pub mod process_guard;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -398,6 +398,38 @@ impl EngineHandle {
         self.queue_notify.notify_one();
     }
 
+    /// Persist terminal/paused logs for a single task asynchronously.
+    pub fn save_task_logs(&self, task_id: Uuid, logs: VecDeque<String>) {
+        if logs.is_empty() {
+            return;
+        }
+        let this = self.clone();
+        self.runtime.spawn(async move {
+            let _guard = this.queue_write_lock.lock().await;
+            if let Some(store) = this.get_history().await
+                && let Err(e) = store.save_task_logs(task_id, &logs).await
+            {
+                tracing::warn!("failed to persist task logs for {task_id}: {e}");
+            }
+        });
+    }
+
+    /// Delete persisted logs for removed queue tasks asynchronously.
+    pub fn delete_task_logs(&self, task_ids: Vec<Uuid>) {
+        if task_ids.is_empty() {
+            return;
+        }
+        let this = self.clone();
+        self.runtime.spawn(async move {
+            let _guard = this.queue_write_lock.lock().await;
+            if let Some(store) = this.get_history().await
+                && let Err(e) = store.delete_task_logs(&task_ids).await
+            {
+                tracing::warn!("failed to delete persisted task logs: {e}");
+            }
+        });
+    }
+
     /// Synchronously flush the final queue snapshot on application shutdown.
     pub fn flush_queue_sync(&self, tasks: Vec<DownloadTask>) {
         self.queue_writer_stop.store(true, Ordering::SeqCst);
@@ -407,10 +439,13 @@ impl EngineHandle {
         self.queue_notify.notify_one();
         self.runtime.block_on(async {
             let _guard = self.queue_write_lock.lock().await;
-            if let Some(store) = self.get_history().await
-                && let Err(e) = store.replace_queue_tasks(&tasks).await
-            {
-                tracing::warn!("failed to flush persisted queue on shutdown: {e}");
+            if let Some(store) = self.get_history().await {
+                if let Err(e) = store.replace_queue_tasks(&tasks).await {
+                    tracing::warn!("failed to flush persisted queue on shutdown: {e}");
+                }
+                if let Err(e) = store.save_all_task_logs(&tasks).await {
+                    tracing::warn!("failed to flush persisted task logs on shutdown: {e}");
+                }
             }
         });
     }

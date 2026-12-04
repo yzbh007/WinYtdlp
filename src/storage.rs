@@ -104,6 +104,10 @@ impl HistoryStore {
             );
             CREATE INDEX IF NOT EXISTS idx_queue_sort_order
                 ON queue_tasks(sort_order ASC);
+            CREATE TABLE IF NOT EXISTS queue_task_logs (
+                task_id TEXT PRIMARY KEY NOT NULL,
+                logs_json TEXT NOT NULL
+            );
             "#,
         )
         .execute(&self.pool)
@@ -258,12 +262,14 @@ impl HistoryStore {
     pub async fn load_queue_tasks(&self) -> anyhow::Result<Vec<DownloadTask>> {
         let rows = sqlx::query(
             r#"
-            SELECT id, url, title, extractor, thumbnail,
-                   options_json, command_preview, engine_kind,
-                   status_json, progress_json, output_path,
-                   created_at, completed_at, is_live
-            FROM queue_tasks
-            ORDER BY sort_order ASC, created_at DESC
+            SELECT q.id, q.url, q.title, q.extractor, q.thumbnail,
+                   q.options_json, q.command_preview, q.engine_kind,
+                   q.status_json, q.progress_json, q.output_path,
+                   q.created_at, q.completed_at, q.is_live,
+                   l.logs_json
+            FROM queue_tasks q
+            LEFT JOIN queue_task_logs l ON q.id = l.task_id
+            ORDER BY q.sort_order ASC, q.created_at DESC
             "#,
         )
         .fetch_all(&self.pool)
@@ -305,6 +311,11 @@ impl HistoryStore {
             let completed_at =
                 completed_raw.and_then(|s| DateTime::parse_from_rfc3339(&s).ok().map(|dt| dt.with_timezone(&Utc)));
 
+            let logs_raw: Option<String> = row.try_get("logs_json").unwrap_or(None);
+            let logs = logs_raw
+                .and_then(|s| serde_json::from_str::<VecDeque<String>>(&s).ok())
+                .unwrap_or_else(|| VecDeque::with_capacity(128));
+
             tasks.push(DownloadTask {
                 id,
                 url: row.try_get("url")?,
@@ -316,7 +327,7 @@ impl HistoryStore {
                 status,
                 progress,
                 output_path: output_path.filter(|s| !s.trim().is_empty()).map(PathBuf::from),
-                logs: VecDeque::with_capacity(128),
+                logs,
                 created_at,
                 completed_at,
                 engine_kind,
@@ -325,6 +336,66 @@ impl HistoryStore {
             });
         }
         Ok(tasks)
+    }
+
+    /// Persist terminal/paused logs for a single queue task.
+    pub async fn save_task_logs(&self, task_id: Uuid, logs: &VecDeque<String>) -> anyhow::Result<()> {
+        if logs.is_empty() {
+            return Ok(());
+        }
+        let logs_json = serde_json::to_string(logs)?;
+        sqlx::query(
+            r#"
+            INSERT INTO queue_task_logs (task_id, logs_json)
+            VALUES (?1, ?2)
+            ON CONFLICT(task_id) DO UPDATE SET logs_json = excluded.logs_json
+            "#,
+        )
+        .bind(task_id.to_string())
+        .bind(logs_json)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Persist logs for all tasks that have non-empty logs (used on graceful shutdown).
+    pub async fn save_all_task_logs(&self, tasks: &[DownloadTask]) -> anyhow::Result<()> {
+        let mut tx = self.pool.begin().await?;
+        for task in tasks {
+            if task.logs.is_empty() {
+                continue;
+            }
+            let logs_json = serde_json::to_string(&task.logs)?;
+            sqlx::query(
+                r#"
+                INSERT INTO queue_task_logs (task_id, logs_json)
+                VALUES (?1, ?2)
+                ON CONFLICT(task_id) DO UPDATE SET logs_json = excluded.logs_json
+                "#,
+            )
+            .bind(task.id.to_string())
+            .bind(logs_json)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Delete persisted logs for tasks removed from the download queue.
+    pub async fn delete_task_logs(&self, task_ids: &[Uuid]) -> anyhow::Result<()> {
+        if task_ids.is_empty() {
+            return Ok(());
+        }
+        let mut tx = self.pool.begin().await?;
+        for id in task_ids {
+            sqlx::query("DELETE FROM queue_task_logs WHERE task_id = ?1")
+                .bind(id.to_string())
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await?;
+        Ok(())
     }
 }
 
@@ -504,6 +575,40 @@ mod tests {
         // Replacing with empty slice clears persisted queue.
         store.replace_queue_tasks(&[]).await.unwrap();
         assert!(store.load_queue_tasks().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn task_logs_persist_across_queue_reload_and_delete_cleanly() {
+        let store = HistoryStore::open_in_memory().await.unwrap();
+        let mut task = DownloadTask::new(
+            "https://youtu.be/logtest".to_string(),
+            "Log Test".to_string(),
+            None,
+            None,
+            DownloadOptions::default(),
+            "yt-dlp ...".to_string(),
+            EngineKind::YtDlp,
+        );
+        task.push_log("[info] line 1");
+        task.push_log("[info] line 2");
+        let id = task.id;
+
+        store.replace_queue_tasks(&[task.clone()]).await.unwrap();
+        store.save_task_logs(id, &task.logs).await.unwrap();
+
+        // Subsequent queue progress flush must not wipe saved logs.
+        store.replace_queue_tasks(&[task.clone()]).await.unwrap();
+        let loaded = store.load_queue_tasks().await.unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(
+            loaded[0].logs.iter().cloned().collect::<Vec<_>>(),
+            vec!["[info] line 1".to_string(), "[info] line 2".to_string()]
+        );
+
+        // Removing the task cleans up its logs too.
+        store.delete_task_logs(&[id]).await.unwrap();
+        let loaded_after_delete = store.load_queue_tasks().await.unwrap();
+        assert!(loaded_after_delete[0].logs.is_empty());
     }
 
     #[test]

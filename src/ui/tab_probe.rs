@@ -57,6 +57,20 @@ pub enum ProbeAction {
     OpenToolbox,
 }
 
+const BATCH_ENQUEUE_CONFIRM_THRESHOLD: usize = 10;
+
+pub enum PendingBatchConfirm {
+    Playlist {
+        selected_count: usize,
+        info: Box<VideoInfo>,
+        options: Box<DownloadOptions>,
+    },
+    BatchUrls {
+        urls: Vec<String>,
+        options: Box<DownloadOptions>,
+    },
+}
+
 pub struct ProbeTabState {
     pub url_input: String,
     pub batch_urls_input: String,
@@ -71,6 +85,7 @@ pub struct ProbeTabState {
     pub show_stream_selector: bool,
     pub selected_preset_name: Option<String>,
     pub preset_options: Option<DownloadOptions>,
+    pub pending_batch_confirm: Option<PendingBatchConfirm>,
 }
 
 impl Default for ProbeTabState {
@@ -89,6 +104,7 @@ impl Default for ProbeTabState {
             show_stream_selector: false,
             selected_preset_name: None,
             preset_options: None,
+            pending_batch_confirm: None,
         }
     }
 }
@@ -174,13 +190,7 @@ pub fn render_probe_tab(
             !trimmed.is_empty() && i.webpage_url == trimmed
         });
         let show_direct_enqueue = !has_matching_probe;
-        let reserved_btns_w = match (show_direct_enqueue, has_clear) {
-            (true, true) => 300.0,
-            (true, false) => 235.0,
-            (false, true) => 175.0,
-            (false, false) => 110.0,
-        };
-        let single_row = avail_w >= reserved_btns_w + 220.0;
+        let single_row = avail_w >= 520.0;
 
         let render_url_input = |ui: &mut egui::Ui, url_input: &mut String, width: f32| -> bool {
             let resp = ui.add_sized(
@@ -196,43 +206,11 @@ pub fn render_probe_tab(
         let render_url_buttons = |ui: &mut egui::Ui,
                                   state: &mut ProbeTabState,
                                   default_options: &DownloadOptions,
-                                  actions: &mut Vec<ProbeAction>,
-                                  enter_pressed: bool| {
+                                  actions: &mut Vec<ProbeAction>| {
             let options = state.preset_options.get_or_insert_with(|| default_options.clone());
-            let can_probe = !state.probing && !state.direct_enqueuing && !state.url_input.trim().is_empty();
-            if primary_button_enabled(ui, palette, "解析媒体", can_probe).clicked() || (enter_pressed && can_probe)
-            {
-                actions.push(ProbeAction::StartProbe(state.url_input.trim().to_string()));
-            }
 
-            if show_direct_enqueue {
-                let can_direct = !state.direct_enqueuing && !state.probing && !state.url_input.trim().is_empty();
-                let direct_label = if state.direct_enqueuing {
-                    "校验中..."
-                } else {
-                    "不解析直接下载"
-                };
-                if secondary_button_enabled(ui, palette, direct_label, can_direct).clicked() {
-                    let url = state.url_input.trim().to_string();
-                    if !is_valid_http_url(&url) {
-                        actions.push(ProbeAction::ShowToast(
-                            "请输入有效的 http:// 或 https:// 链接".to_string(),
-                        ));
-                    } else {
-                        state.direct_enqueuing = true;
-                        actions.push(ProbeAction::EnqueueSingle {
-                            title: url.clone(),
-                            url,
-                            extractor: None,
-                            thumbnail: None,
-                            is_live: false,
-                            options: Box::new(options.clone()),
-                        });
-                    }
-                }
-            }
-
-            if has_clear && secondary_button(ui, palette, "清空").clicked() {
+            let can_clear = has_clear && !state.probing && !state.direct_enqueuing;
+            if secondary_button_enabled(ui, palette, "清空", can_clear).clicked() {
                 state.url_input.clear();
                 state.probing = false;
                 state.direct_enqueuing = false;
@@ -242,25 +220,65 @@ pub fn render_probe_tab(
                 state.used_firefox_cookies = false;
                 state.stream_filter = StreamFilter::All;
                 state.show_stream_selector = false;
+                state.pending_batch_confirm = None;
                 options.selected_video_format_id = None;
                 options.selected_audio_format_id = None;
             }
+
+            let can_direct =
+                show_direct_enqueue && !state.direct_enqueuing && !state.probing && !state.url_input.trim().is_empty();
+            let direct_label = if state.direct_enqueuing {
+                "校验中..."
+            } else {
+                "不解析直接下载"
+            };
+            if secondary_button_enabled(ui, palette, direct_label, can_direct).clicked() {
+                let url = state.url_input.trim().to_string();
+                if !is_valid_http_url(&url) {
+                    actions.push(ProbeAction::ShowToast(
+                        "请输入有效的 http:// 或 https:// 链接".to_string(),
+                    ));
+                } else {
+                    state.direct_enqueuing = true;
+                    actions.push(ProbeAction::EnqueueSingle {
+                        title: url.clone(),
+                        url,
+                        extractor: None,
+                        thumbnail: None,
+                        is_live: false,
+                        options: Box::new(options.clone()),
+                    });
+                }
+            }
+
+            let can_probe = !state.probing && !state.direct_enqueuing && !state.url_input.trim().is_empty();
+            if primary_button_enabled(ui, palette, "解析媒体", can_probe).clicked() {
+                actions.push(ProbeAction::StartProbe(state.url_input.trim().to_string()));
+            }
         };
 
+        let mut enter_pressed = false;
         if single_row {
             ui.horizontal(|ui| {
                 ui.spacing_mut().interact_size.y = 32.0;
-                let input_w = (ui.available_width() - reserved_btns_w).max(200.0);
-                let enter_pressed = render_url_input(ui, &mut state.url_input, input_w);
-                render_url_buttons(ui, state, default_options, &mut actions, enter_pressed);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    render_url_buttons(ui, state, default_options, &mut actions);
+                    let input_w = ui.available_width().max(120.0);
+                    enter_pressed = render_url_input(ui, &mut state.url_input, input_w);
+                });
             });
         } else {
-            let enter_pressed = render_url_input(ui, &mut state.url_input, ui.available_width());
+            enter_pressed = render_url_input(ui, &mut state.url_input, ui.available_width());
             ui.add_space(6.0);
-            ui.horizontal_wrapped(|ui| {
+            ui.horizontal(|ui| {
                 ui.spacing_mut().interact_size.y = 32.0;
-                render_url_buttons(ui, state, default_options, &mut actions, enter_pressed);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    render_url_buttons(ui, state, default_options, &mut actions);
+                });
             });
+        }
+        if enter_pressed && !state.probing && !state.direct_enqueuing && !state.url_input.trim().is_empty() {
+            actions.push(ProbeAction::StartProbe(state.url_input.trim().to_string()));
         }
 
         let options = state.preset_options.get_or_insert_with(|| default_options.clone());
@@ -279,7 +297,9 @@ pub fn render_probe_tab(
                     .hint_text("https://www.youtube.com/watch?v=...\nhttps://www.bilibili.com/video/BV..."),
             );
             ui.horizontal(|ui| {
-                if primary_button(ui, palette, "全部加入下载队列").clicked() {
+                let can_batch_enqueue =
+                    !state.probing && !state.direct_enqueuing && !state.batch_urls_input.trim().is_empty();
+                if primary_button_enabled(ui, palette, "全部加入下载队列", can_batch_enqueue).clicked() {
                     let all_lines: Vec<String> = state
                         .batch_urls_input
                         .lines()
@@ -318,18 +338,25 @@ pub fn render_probe_tab(
                                 valid_lines.len()
                             )));
                         }
-                        for url in valid_lines {
-                            actions.push(ProbeAction::EnqueueSingle {
-                                title: url.clone(),
-                                url,
-                                extractor: None,
-                                thumbnail: None,
-                                is_live: false,
+                        if valid_lines.len() >= BATCH_ENQUEUE_CONFIRM_THRESHOLD {
+                            state.pending_batch_confirm = Some(PendingBatchConfirm::BatchUrls {
+                                urls: valid_lines,
                                 options: Box::new(options.clone()),
                             });
+                        } else {
+                            for url in valid_lines {
+                                actions.push(ProbeAction::EnqueueSingle {
+                                    title: url.clone(),
+                                    url,
+                                    extractor: None,
+                                    thumbnail: None,
+                                    is_live: false,
+                                    options: Box::new(options.clone()),
+                                });
+                            }
+                            state.batch_urls_input.clear();
+                            state.show_batch_box = false;
                         }
-                        state.batch_urls_input.clear();
-                        state.show_batch_box = false;
                     }
                 }
             });
@@ -502,6 +529,7 @@ pub fn render_probe_tab(
         }
         ui.add_space(10.0);
     } else if let Some(info) = &mut state.probed_info {
+        let can_reprobe = !state.probing && !state.direct_enqueuing;
         render_probed_info(
             ui,
             palette,
@@ -510,6 +538,8 @@ pub fn render_probe_tab(
                 url_input: &mut state.url_input,
                 stream_filter: &mut state.stream_filter,
                 show_stream_selector: &mut state.show_stream_selector,
+                pending_batch_confirm: &mut state.pending_batch_confirm,
+                can_reprobe,
             },
             options,
             &mut actions,
@@ -545,6 +575,125 @@ pub fn render_probe_tab(
         });
     }
 
+    if state.pending_batch_confirm.is_some() {
+        let count = match state.pending_batch_confirm.as_ref() {
+            Some(PendingBatchConfirm::Playlist { selected_count, .. }) => *selected_count,
+            Some(PendingBatchConfirm::BatchUrls { urls, .. }) => urls.len(),
+            None => 0,
+        };
+        let ctx = ui.ctx().clone();
+        let screen_rect = ctx.content_rect();
+
+        egui::Area::new(egui::Id::new("probe_batch_confirm_backdrop"))
+            .fixed_pos(screen_rect.min)
+            .order(egui::Order::Foreground)
+            .show(&ctx, |ui| {
+                let resp = ui.allocate_rect(screen_rect, egui::Sense::click());
+                ui.painter().rect_filled(
+                    screen_rect,
+                    CornerRadius::ZERO,
+                    egui::Color32::from_black_alpha(110),
+                );
+                if resp.clicked() || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                    state.pending_batch_confirm = None;
+                }
+            });
+
+        egui::Area::new(egui::Id::new("probe_batch_confirm_modal"))
+            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+            .order(egui::Order::Tooltip)
+            .show(&ctx, |ui| {
+                egui::Frame::NONE
+                    .fill(palette.bg_card)
+                    .stroke(Stroke::new(1.2_f32, palette.border))
+                    .corner_radius(CornerRadius::same(12))
+                    .inner_margin(egui::Margin::ZERO)
+                    .shadow(egui::Shadow {
+                        offset: [0, 8],
+                        blur: 24,
+                        spread: 0,
+                        color: egui::Color32::from_black_alpha(70),
+                    })
+                    .show(ui, |ui| {
+                        const MODAL_W: f32 = 440.0;
+                        ui.set_width(MODAL_W);
+                        ui.spacing_mut().item_spacing.y = 0.0;
+
+                        egui::Frame::NONE
+                            .inner_margin(egui::Margin::symmetric(20, 18))
+                            .show(ui, |ui| {
+                                ui.set_width(MODAL_W - 40.0);
+                                ui.label(
+                                    RichText::new("批量入队确认")
+                                        .size(16.5)
+                                        .strong()
+                                        .color(palette.text_primary),
+                                );
+                                ui.add_space(10.0);
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(format!(
+                                            "当前共选中 {count} 个任务，是否全部加入下载队列？"
+                                        ))
+                                        .size(14.0)
+                                        .color(palette.text_secondary),
+                                    )
+                                    .wrap(),
+                                );
+                            });
+
+                        let (sep_rect, _) = ui.allocate_exact_size(
+                            egui::vec2(MODAL_W, 1.0),
+                            egui::Sense::hover(),
+                        );
+                        ui.painter().hline(
+                            sep_rect.x_range(),
+                            sep_rect.center().y,
+                            Stroke::new(1.0_f32, palette.border),
+                        );
+
+                        egui::Frame::NONE
+                            .inner_margin(egui::Margin::symmetric(20, 12))
+                            .show(ui, |ui| {
+                                ui.set_width(MODAL_W - 40.0);
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    ui.spacing_mut().interact_size.y = 32.0;
+                                    if primary_button(ui, palette, &format!("确认加入 ({count} 项)")).clicked()
+                                        && let Some(pending) = state.pending_batch_confirm.take()
+                                    {
+                                        match pending {
+                                            PendingBatchConfirm::Playlist { info, options, .. } => {
+                                                actions.push(ProbeAction::EnqueuePlaylistSelected {
+                                                    info,
+                                                    options,
+                                                });
+                                            }
+                                            PendingBatchConfirm::BatchUrls { urls, options } => {
+                                                for url in urls {
+                                                    actions.push(ProbeAction::EnqueueSingle {
+                                                        title: url.clone(),
+                                                        url,
+                                                        extractor: None,
+                                                        thumbnail: None,
+                                                        is_live: false,
+                                                        options: options.clone(),
+                                                    });
+                                                }
+                                                state.batch_urls_input.clear();
+                                                state.show_batch_box = false;
+                                            }
+                                        }
+                                    }
+
+                                    if secondary_button(ui, palette, "取消").clicked() {
+                                        state.pending_batch_confirm = None;
+                                    }
+                                });
+                            });
+                    });
+            });
+    }
+
     actions
 }
 
@@ -552,6 +701,8 @@ struct ProbedViewControls<'a> {
     url_input: &'a mut String,
     stream_filter: &'a mut StreamFilter,
     show_stream_selector: &'a mut bool,
+    pending_batch_confirm: &'a mut Option<PendingBatchConfirm>,
+    can_reprobe: bool,
 }
 
 fn render_probed_info(
@@ -566,6 +717,8 @@ fn render_probed_info(
         url_input,
         stream_filter,
         show_stream_selector,
+        pending_batch_confirm,
+        can_reprobe,
     } = controls;
     let has_audio_streams = info.formats.iter().any(|f| f.is_audio_only());
     let video_only_without_audio: Option<String> = if options.quality_preset == QualityPreset::CustomFormat
@@ -689,7 +842,7 @@ fn render_probed_info(
                         );
                         if has_list_param(url_input)
                             && extract_current_video_id(url_input).is_some()
-                            && secondary_button(ui, palette, "仅解析当前视频").clicked()
+                            && secondary_button_enabled(ui, palette, "仅解析当前视频", can_reprobe).clicked()
                         {
                             let single_url = strip_playlist_params(url_input);
                             *url_input = single_url.clone();
@@ -768,18 +921,26 @@ fn render_probed_info(
                     } else {
                         let selected_count =
                             info.entries.iter().filter(|e| e.selected).count();
-                        if primary_button(
+                        if primary_button_enabled(
                             ui,
                             palette,
                             &format!("下载已选 {selected_count} 项 · {plan_summary}"),
+                            selected_count > 0,
                         )
                         .clicked()
-                            && selected_count > 0
                         {
-                            actions.push(ProbeAction::EnqueuePlaylistSelected {
-                                info: Box::new(info.clone()),
-                                options: Box::new(options.clone()),
-                            });
+                            if selected_count >= BATCH_ENQUEUE_CONFIRM_THRESHOLD {
+                                *pending_batch_confirm = Some(PendingBatchConfirm::Playlist {
+                                    selected_count,
+                                    info: Box::new(info.clone()),
+                                    options: Box::new(options.clone()),
+                                });
+                            } else {
+                                actions.push(ProbeAction::EnqueuePlaylistSelected {
+                                    info: Box::new(info.clone()),
+                                    options: Box::new(options.clone()),
+                                });
+                            }
                         }
                     }
                 });

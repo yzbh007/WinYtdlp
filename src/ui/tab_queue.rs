@@ -20,6 +20,7 @@ pub enum QueueAction {
     PauseAll,
     ResumeAllPaused,
     RetryAllFailed,
+    CancelAll,
     ClearCompleted,
     CopyUrl(String),
     CopyError(String),
@@ -180,6 +181,9 @@ pub fn render_queue_tab(
                 .any(|t| t.status.is_active() || matches!(t.status, TaskStatus::Queued));
             let can_resume_paused = tasks.iter().any(|t| matches!(t.status, TaskStatus::Paused));
             let can_retry_failed = tasks.iter().any(|t| matches!(t.status, TaskStatus::Failed(_)));
+            let can_cancel_all = tasks.iter().any(|t| {
+                t.status.is_active() || matches!(t.status, TaskStatus::Queued | TaskStatus::Paused)
+            });
             let can_clear_completed = tasks.iter().any(|t| t.status.is_terminal());
 
             if secondary_button_enabled(ui, palette, "全部暂停", can_pause_all).clicked() {
@@ -190,6 +194,9 @@ pub fn render_queue_tab(
             }
             if secondary_button_enabled(ui, palette, "全部重试失败", can_retry_failed).clicked() {
                 actions.push(QueueAction::RetryAllFailed);
+            }
+            if danger_button_enabled(ui, palette, "全部取消", can_cancel_all).clicked() {
+                actions.push(QueueAction::CancelAll);
             }
             if danger_button_enabled(ui, palette, "清理已完成/已取消", can_clear_completed).clicked() {
                 actions.push(QueueAction::ClearCompleted);
@@ -583,6 +590,7 @@ pub fn render_queue_tab(
                     .corner_radius(CornerRadius::same(8))
                     .inner_margin(egui::Margin::same(10))
                     .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
                         ui.add(
                             egui::Label::new(
                                 RichText::new(format!("$ {}", task.command_preview))
@@ -594,10 +602,12 @@ pub fn render_queue_tab(
                         );
                         ui.separator();
                         egui::ScrollArea::vertical()
+                            .auto_shrink([false, true])
                             .max_height(150.0)
                             .stick_to_bottom(true)
                             .id_salt(format!("log_{}", task.id))
                             .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
                                 if task.logs.is_empty() {
                                     ui.label(
                                         RichText::new("等待进程日志输出...")

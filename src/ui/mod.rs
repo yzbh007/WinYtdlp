@@ -365,6 +365,7 @@ impl WinYtdlpApp {
                 was_cancelled,
             } => {
                 let mut record_to_save: Option<HistoryRecord> = None;
+                let mut logs_to_save = None;
                 let mut found = false;
                 if let Some(task) = self.tasks.iter_mut().find(|t| t.id == task_id) {
                     found = true;
@@ -479,9 +480,13 @@ impl WinYtdlpApp {
                             completed_at: Some(Utc::now().to_rfc3339()),
                         });
                     }
+                    logs_to_save = Some(task.logs.clone());
                 }
                 if found {
                     self.persist_queue_now();
+                    if let Some(logs) = logs_to_save {
+                        self.engine.save_task_logs(task_id, logs);
+                    }
                 }
                 if let Some(rec) = record_to_save {
                     self.engine.upsert_history(rec);
@@ -893,6 +898,8 @@ impl WinYtdlpApp {
                             }
                             AppTab::Settings => unreachable!(),
                             AppTab::Toolbox => {
+                                let ytdlp_in_use = self.is_ytdlp_in_use();
+                                let ffmpeg_in_use = self.is_ffmpeg_in_use();
                                 let actions = render_toolbox_tab(
                                     ui,
                                     palette,
@@ -900,6 +907,8 @@ impl WinYtdlpApp {
                                     &self.binaries,
                                     &self.config,
                                     &self.history,
+                                    ytdlp_in_use,
+                                    ffmpeg_in_use,
                                 );
                                 self.handle_toolbox_actions(actions);
                             }
@@ -1024,6 +1033,7 @@ impl WinYtdlpApp {
                         self.engine.cancel_task(id);
                     }
                     self.tasks.retain(|t| t.id != id);
+                    self.engine.delete_task_logs(vec![id]);
                     self.persist_queue_now();
                 }
                 QueueAction::SaveTempAutoRename(id) => {
@@ -1112,6 +1122,23 @@ impl WinYtdlpApp {
                         }
                     }
                 }
+                QueueAction::CancelAll => {
+                    let mut cancelled_paused = false;
+                    for t in &mut self.tasks {
+                        if t.status.is_active() || matches!(t.status, TaskStatus::Queued) {
+                            self.engine.cancel_task(t.id);
+                            t.progress.stage_label = "正在取消并清理进程...".to_string();
+                        } else if matches!(t.status, TaskStatus::Paused) {
+                            t.status = TaskStatus::Cancelled;
+                            t.progress.speed_bytes_per_sec = None;
+                            t.progress.stage_label = "已取消".to_string();
+                            cancelled_paused = true;
+                        }
+                    }
+                    if cancelled_paused {
+                        self.persist_queue_now();
+                    }
+                }
                 QueueAction::ClearCompleted => {
                     let removed: Vec<_> = self
                         .tasks
@@ -1119,10 +1146,12 @@ impl WinYtdlpApp {
                         .filter(|t| t.status.is_terminal())
                         .map(|t| (t.id, t.options.save_dir.clone()))
                         .collect();
+                    let removed_ids: Vec<_> = removed.iter().map(|(id, _)| *id).collect();
                     for (id, save_dir) in removed {
                         self.engine.remove_task_and_cleanup(id, save_dir);
                     }
                     self.tasks.retain(|t| !t.status.is_terminal());
+                    self.engine.delete_task_logs(removed_ids);
                     self.persist_queue_now();
                 }
                 QueueAction::CopyUrl(url) => {
@@ -1305,6 +1334,19 @@ impl WinYtdlpApp {
         self.settings_state.busy = false;
     }
 
+    fn is_ytdlp_in_use(&self) -> bool {
+        self.probe_state.probing
+            || self.probe_state.direct_enqueuing
+            || self
+                .tasks
+                .iter()
+                .any(|t| t.status.is_active() && t.engine_kind == EngineKind::YtDlp)
+    }
+
+    fn is_ffmpeg_in_use(&self) -> bool {
+        self.tasks.iter().any(|t| t.status.is_active())
+    }
+
     fn handle_toolbox_actions(&mut self, actions: Vec<ToolboxAction>) {
         for act in actions {
             match act {
@@ -1316,6 +1358,10 @@ impl WinYtdlpApp {
                     self.show_toast_kind(ToastKind::Info, "正在重新扫描内核路径...");
                 }
                 ToolboxAction::InstallOrUpdateYtdlp => {
+                    if self.is_ytdlp_in_use() {
+                        self.show_toast_kind(ToastKind::Warn, "请先等待解析或下载任务完成后再更新 yt-dlp");
+                        continue;
+                    }
                     self.toolbox_state.installing_ytdlp = true;
                     self.toolbox_state.install_downloaded = 0;
                     self.toolbox_state.install_total = None;
@@ -1324,6 +1370,10 @@ impl WinYtdlpApp {
                     self.engine.install_or_update_ytdlp();
                 }
                 ToolboxAction::InstallOrUpdateFfmpeg => {
+                    if self.is_ffmpeg_in_use() {
+                        self.show_toast_kind(ToastKind::Warn, "请先等待下载或后处理任务完成后再更新 ffmpeg");
+                        continue;
+                    }
                     self.toolbox_state.installing_ffmpeg = true;
                     self.toolbox_state.ffmpeg_install_downloaded = 0;
                     self.toolbox_state.ffmpeg_install_total = None;

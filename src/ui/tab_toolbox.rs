@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use crate::config::AppConfig;
 use crate::models::{BinaryStatus, HistoryRecord, format_bytes, format_timestamp_local};
 use crate::ui::theme::{
-    Palette, badge, card_frame, custom_progress_bar, danger_button, elevated_card_frame, primary_button,
+    Palette, badge, card_frame, custom_progress_bar, danger_button, elevated_card_frame, primary_button_enabled,
     secondary_button, url_copy_icon_button,
 };
 
@@ -43,6 +43,8 @@ pub fn render_toolbox_tab(
     binaries: &BinaryStatus,
     config: &AppConfig,
     history: &[HistoryRecord],
+    ytdlp_in_use: bool,
+    ffmpeg_in_use: bool,
 ) -> Vec<ToolboxAction> {
     let mut actions = Vec::new();
 
@@ -152,7 +154,11 @@ pub fn render_toolbox_tab(
                             } else {
                                 "一键下载安装 yt-dlp"
                             };
-                            if primary_button(ui, palette, btn_text).clicked() {
+                            let can_update_ytdlp = !ytdlp_in_use;
+                            if primary_button_enabled(ui, palette, btn_text, can_update_ytdlp)
+                                .on_disabled_hover_text("解析或下载任务运行中，请等待完成后再更新")
+                                .clicked()
+                            {
                                 actions.push(ToolboxAction::InstallOrUpdateYtdlp);
                             }
                             if secondary_button(ui, palette, "手动指定路径...").clicked()
@@ -264,7 +270,11 @@ pub fn render_toolbox_tab(
                             } else {
                                 "一键下载安装 ffmpeg"
                             };
-                            if primary_button(ui, palette, btn_text).clicked() {
+                            let can_update_ffmpeg = !ffmpeg_in_use;
+                            if primary_button_enabled(ui, palette, btn_text, can_update_ffmpeg)
+                                .on_disabled_hover_text("下载或后处理任务运行中，请等待完成后再更新")
+                                .clicked()
+                            {
                                 actions.push(ToolboxAction::InstallOrUpdateFfmpeg);
                             }
                             if secondary_button(ui, palette, "手动指定路径...").clicked()
