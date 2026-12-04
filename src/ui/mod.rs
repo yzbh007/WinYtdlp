@@ -459,8 +459,26 @@ impl WinYtdlpApp {
                         task.progress.percent = 100.0;
                         task.progress.speed_bytes_per_sec = None;
                         task.progress.eta_seconds = Some(0);
-                        if !task.progress.stage_label.contains("已跳过") {
-                            task.progress.stage_label = "已完成".to_string();
+                        let is_skipped = task.progress.stage_label.contains("已跳过");
+                        let mut is_preserved_master = task.progress.stage_label.contains("已保留原始母版");
+                        if !is_skipped && !is_preserved_master {
+                            if let Some(expected_ext) = task.options.expected_video_container_ext()
+                                && let Some(actual_ext) = task
+                                    .output_path
+                                    .as_deref()
+                                    .and_then(|p| p.extension())
+                                    .and_then(|e| e.to_str())
+                                && !actual_ext.eq_ignore_ascii_case(expected_ext)
+                            {
+                                task.progress.stage_label = format!(
+                                    "未封装为 {}，已保留原始母版 (.{})",
+                                    expected_ext.to_ascii_uppercase(),
+                                    actual_ext.to_ascii_lowercase()
+                                );
+                                is_preserved_master = true;
+                            } else {
+                                task.progress.stage_label = "已完成".to_string();
+                            }
                         }
                         if let Some(sz) = file_size {
                             task.progress.downloaded_bytes = sz;
@@ -473,7 +491,11 @@ impl WinYtdlpApp {
                             format_summary: task.options.format_summary(),
                             output_path: task.output_path.as_ref().map(|p| p.to_string_lossy().to_string()),
                             file_size,
-                            status: "已完成".to_string(),
+                            status: if is_preserved_master {
+                                "已保留原片".to_string()
+                            } else {
+                                "已完成".to_string()
+                            },
                             error_message: None,
                             engine_kind: task.engine_kind.label().to_string(),
                             created_at: task.created_at.to_rfc3339(),

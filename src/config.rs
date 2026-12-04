@@ -364,6 +364,24 @@ impl DownloadOptions {
             self.quality_preset.label().to_string()
         }
     }
+
+    /// Expected video container extension (e.g. `"mp4"` or `"mkv"`) when a preset or
+    /// custom merge format expresses a target container.
+    pub fn expected_video_container_ext(&self) -> Option<&str> {
+        match self.quality_preset {
+            QualityPreset::BestMp4 | QualityPreset::Compat1080p => Some("mp4"),
+            QualityPreset::BestMkv4K => Some("mkv"),
+            QualityPreset::CustomFormat if !self.audio_extract => {
+                let mf = self.merge_output_format.trim();
+                if mf.is_empty() || mf.eq_ignore_ascii_case("auto") {
+                    None
+                } else {
+                    Some(mf)
+                }
+            }
+            _ => None,
+        }
+    }
 }
 
 /// User-defined named preset template.

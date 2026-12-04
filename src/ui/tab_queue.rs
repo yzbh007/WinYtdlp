@@ -288,13 +288,17 @@ pub fn render_queue_tab(
 
                         let is_skipped = matches!(task.status, TaskStatus::Completed)
                             && task.progress.stage_label.contains("已跳过");
-                        let (status_fg, status_bg) = if is_skipped {
+                        let is_preserved_master = matches!(task.status, TaskStatus::Completed)
+                            && task.progress.stage_label.contains("已保留原始母版");
+                        let (status_fg, status_bg) = if is_skipped || is_preserved_master {
                             (palette.warning, palette.warning.gamma_multiply(0.16))
                         } else {
                             status_colors(&task.status, palette)
                         };
                         let status_text = if is_skipped {
                             "已存在/跳过".to_string()
+                        } else if is_preserved_master {
+                            "已保留原片".to_string()
                         } else {
                             task.status.display_label()
                         };
@@ -341,8 +345,10 @@ pub fn render_queue_tab(
             // Progress bar
             let is_skipped = matches!(task.status, TaskStatus::Completed)
                 && task.progress.stage_label.contains("已跳过");
+            let is_preserved_master = matches!(task.status, TaskStatus::Completed)
+                && task.progress.stage_label.contains("已保留原始母版");
             let bar_color = match &task.status {
-                TaskStatus::Completed if is_skipped => palette.warning,
+                TaskStatus::Completed if is_skipped || is_preserved_master => palette.warning,
                 TaskStatus::Completed => palette.success,
                 TaskStatus::Failed(_) => palette.danger,
                 TaskStatus::FileLocked { .. } => palette.warning,
@@ -358,7 +364,10 @@ pub fn render_queue_tab(
             } else {
                 task.progress.percent
             };
-            let stage_txt = if matches!(task.status, TaskStatus::Completed) && !is_skipped {
+            let stage_txt = if matches!(task.status, TaskStatus::Completed)
+                && !is_skipped
+                && !is_preserved_master
+            {
                 "全部完成"
             } else {
                 &task.progress.stage_label

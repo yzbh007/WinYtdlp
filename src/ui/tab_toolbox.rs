@@ -370,6 +370,8 @@ pub fn render_toolbox_tab(
 
                     let st_color = if rec.status == "已完成" {
                         palette.success
+                    } else if rec.status == "已保留原片" {
+                        palette.warning
                     } else {
                         palette.danger
                     };

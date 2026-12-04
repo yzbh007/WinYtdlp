@@ -402,6 +402,9 @@ async fn run_ytdlp_once(
     let mut fallback_sidecar_path: Option<PathBuf> = None;
     let mut downloaded_sidecar_paths: Vec<PathBuf> = Vec::new();
     let mut tentative_output_path: Option<PathBuf> = None;
+    let mut last_media_dest_path: Option<PathBuf> = None;
+    let mut saw_video_remuxer = false;
+    let mut remux_dest_path: Option<PathBuf> = None;
     let mut was_cancelled = false;
     let mut was_paused = false;
     let saw_media_download = std::sync::atomic::AtomicBool::new(false);
@@ -415,6 +418,15 @@ async fn run_ytdlp_once(
     let mut handle_line = |is_err: bool, line: String| {
         if is_err && (line.contains("ERROR:") || line.to_ascii_lowercase().contains("error")) {
             last_error_line = Some(line.clone());
+        }
+        if line.starts_with("[VideoRemuxer]") {
+            saw_video_remuxer = true;
+            if let Some((_, dest)) = line.split_once("; Destination: ") {
+                remux_dest_path = Some(PathBuf::from(dest.trim().trim_matches('"')));
+            }
+        } else if let Some(merged) = line.strip_prefix("[Merger] Merging formats into ") {
+            let merged_path = PathBuf::from(merged.trim().trim_matches('"'));
+            last_media_dest_path = Some(merged_path);
         }
         match parse_ytdlp_line(&line) {
             ParsedLine::Progress(mut progress) => {
@@ -489,6 +501,9 @@ async fn run_ytdlp_once(
                 stream_max_percent = 0.0;
                 stream_max_downloaded.store(0, Ordering::Relaxed);
                 current_dest_is_sidecar = is_auxiliary_sidecar_path(&path);
+                if !current_dest_is_sidecar {
+                    last_media_dest_path = Some(path.clone());
+                }
                 let is_temp = using_temp_dir && path.starts_with(&temp_dir);
                 if current_dest_is_sidecar {
                     if is_temp {
@@ -517,6 +532,9 @@ async fn run_ytdlp_once(
             }
             ParsedLine::AlreadyDownloaded(path) => {
                 current_dest_is_sidecar = is_auxiliary_sidecar_path(&path);
+                if !current_dest_is_sidecar {
+                    last_media_dest_path = Some(path.clone());
+                }
                 let is_temp = using_temp_dir && path.starts_with(&temp_dir);
                 if !current_dest_is_sidecar {
                     was_already_downloaded = true;
@@ -758,6 +776,52 @@ async fn run_ytdlp_once(
                         return YtdlpRunOutcome::Finished;
                     }
                 }
+            }
+            if saw_video_remuxer
+                && last_error_line.as_deref().is_some_and(is_remux_conversion_error)
+                && let Some(src_path) = last_media_dest_path.as_deref()
+                && let Some(rescued) = rescue_remux_failed_source(
+                    src_path,
+                    remux_dest_path.as_deref(),
+                    using_temp_dir.then_some(temp_dir.as_path()),
+                    options,
+                )
+                .await
+            {
+                if using_temp_dir {
+                    cleanup_task_temp_dir(&options.save_dir, job.task_id);
+                }
+                let file_size = std::fs::metadata(&rescued).ok().map(|m| m.len());
+                let _ = tx.send(WorkerEvent::LogLine {
+                    task_id: job.task_id,
+                    line: format!(
+                        "[WinYtdlp] 转封装 MP4 失败（原片编码/轨道与 MP4 容器不兼容），已直接保留原始母版文件: {}",
+                        rescued.display()
+                    ),
+                });
+                let _ = tx.send(WorkerEvent::OutputFile {
+                    task_id: job.task_id,
+                    path: rescued.clone(),
+                });
+                let _ = tx.send(WorkerEvent::Progress {
+                    task_id: job.task_id,
+                    progress: TaskProgress {
+                        percent: 100.0,
+                        downloaded_bytes: file_size.unwrap_or(0),
+                        total_bytes: file_size,
+                        stage_label: "转封装 MP4 失败，已保留原始母版文件".to_string(),
+                        ..Default::default()
+                    },
+                });
+                let _ = tx.send(WorkerEvent::Finished {
+                    task_id: job.task_id,
+                    final_path: Some(rescued),
+                    file_size,
+                    error: None,
+                    was_paused: false,
+                    was_cancelled: false,
+                });
+                return YtdlpRunOutcome::Finished;
             }
             let err_msg = last_error_line
                 .map(|line| format_ytdlp_primary_error(&line, &line))
@@ -1366,6 +1430,65 @@ async fn finalize_live_output(params: LiveFinalizeParams<'_>) -> Option<PathBuf>
     final_seg_existing
 }
 
+fn is_remux_conversion_error(err_line: &str) -> bool {
+    let lower = err_line.to_ascii_lowercase();
+    lower.contains("postprocessing:") && lower.contains("conversion failed")
+}
+
+/// When `yt-dlp` downloads a valid source container (such as Vimeo `.mov` ProRes/PCM)
+/// and `--remux-video mp4` fails at `[VideoRemuxer]`, preserve the original master
+/// file in `save_dir` instead of leaving it stranded in `.winytdlp_tmp`.
+async fn rescue_remux_failed_source(
+    src_path: &Path,
+    remux_dest_path: Option<&Path>,
+    temp_dir: Option<&Path>,
+    options: &DownloadOptions,
+) -> Option<PathBuf> {
+    let meta = tokio::fs::metadata(src_path).await.ok()?;
+    if !meta.is_file() || meta.len() == 0 {
+        return None;
+    }
+
+    // Remove the empty 0-byte target created by ffmpeg before it exited.
+    if let Some(dest) = remux_dest_path
+        && dest != src_path
+        && let Ok(dest_meta) = tokio::fs::metadata(dest).await
+        && dest_meta.is_file()
+        && dest_meta.len() == 0
+    {
+        let _ = tokio::fs::remove_file(dest).await;
+    }
+
+    let in_temp = temp_dir.is_some_and(|dir| src_path.starts_with(dir));
+    if !in_temp {
+        return Some(src_path.to_path_buf());
+    }
+
+    let fname = src_path.file_name()?;
+    let mut target_out = options.save_dir.join(fname);
+    let _guard = if target_out.exists() {
+        if options.overwrite_mode == OverwriteMode::ForceOverwrite {
+            let _ = tokio::fs::remove_file(&target_out).await;
+            None
+        } else {
+            let guard = reserve_available_path(&target_out);
+            target_out = guard.0.clone();
+            Some(guard)
+        }
+    } else {
+        None
+    };
+
+    if tokio::fs::rename(src_path, &target_out).await.is_ok() {
+        return Some(target_out);
+    }
+    if tokio::fs::copy(src_path, &target_out).await.is_ok() {
+        let _ = tokio::fs::remove_file(src_path).await;
+        return Some(target_out);
+    }
+    None
+}
+
 async fn sum_temp_media_bytes(dir: &Path) -> Option<u64> {
     let mut rd = tokio::fs::read_dir(dir).await.ok()?;
     let mut total: u64 = 0;
@@ -1518,5 +1641,39 @@ mod tests {
         assert!(segs2[1].ends_with("__live_seg_002.ts"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn rescues_original_mov_when_remux_fails() {
+        let root = std::env::temp_dir().join(format!("winytdlp_remux_rescue_{}", Uuid::new_v4()));
+        let temp_dir = root.join(".winytdlp_tmp").join("task1");
+        std::fs::create_dir_all(&temp_dir).unwrap();
+
+        let src_mov = temp_dir.join("sample [1172290245].mov");
+        let empty_mp4 = temp_dir.join("sample [1172290245].mp4");
+        std::fs::write(&src_mov, b"prores-master-bytes").unwrap();
+        std::fs::write(&empty_mp4, b"").unwrap();
+
+        let mut opts = DownloadOptions::default();
+        opts.save_dir = root.clone();
+
+        assert!(is_remux_conversion_error("ERROR: Postprocessing: Conversion failed!"));
+        assert!(!is_remux_conversion_error("ERROR: Unable to download webpage"));
+
+        let rescued = rescue_remux_failed_source(
+            &src_mov,
+            Some(&empty_mp4),
+            Some(&temp_dir),
+            &opts,
+        )
+        .await
+        .expect("should rescue original mov");
+
+        assert_eq!(rescued, root.join("sample [1172290245].mov"));
+        assert!(rescued.exists());
+        assert!(!src_mov.exists());
+        assert!(!empty_mp4.exists());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

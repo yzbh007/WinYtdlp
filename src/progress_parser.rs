@@ -124,6 +124,9 @@ pub fn parse_ytdlp_line(raw_line: &str) -> ParsedLine {
     if line.starts_with("[Merger]") {
         return ParsedLine::PostProcessing("正在混流音视频 (ffmpeg)".to_string());
     }
+    if line.starts_with("[VideoRemuxer]") {
+        return ParsedLine::PostProcessing("正在转换视频容器 (ffmpeg)".to_string());
+    }
     if line.starts_with("[ExtractAudio]") {
         return ParsedLine::PostProcessing("正在提取并转码音频".to_string());
     }
