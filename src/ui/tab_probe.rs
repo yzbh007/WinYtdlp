@@ -1150,7 +1150,7 @@ fn render_probed_info(
                 .iter()
                 .filter(|f| match stream_filter {
                     StreamFilter::All => true,
-                    StreamFilter::Combined => f.is_combined(),
+                    StreamFilter::Combined => f.is_combined() || (f.has_video() && !f.has_confirmed_no_audio()),
                     StreamFilter::VideoOnly => f.is_video_only(),
                     StreamFilter::AudioOnly => f.is_audio_only(),
                 })

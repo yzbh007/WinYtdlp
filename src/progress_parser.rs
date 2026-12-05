@@ -100,10 +100,17 @@ pub fn parse_ytdlp_line(raw_line: &str) -> ParsedLine {
         });
     }
 
-    if let Some(rest) = line.strip_prefix("[MoveFiles] Moving file ")
-        && let Some((_, dest)) = rest.rsplit_once(" to ")
-    {
-        return ParsedLine::Destination(PathBuf::from(trim_quotes(dest)));
+    if let Some(rest) = line.strip_prefix("[MoveFiles] Moving file ") {
+        let dest = if let Some((_, rhs)) = rest.split_once(r#"" to ""#) {
+            trim_quotes(rhs)
+        } else if let Some((_, rhs)) = rest.rsplit_once(" to ") {
+            trim_quotes(rhs)
+        } else {
+            ""
+        };
+        if !dest.is_empty() {
+            return ParsedLine::Destination(PathBuf::from(dest));
+        }
     }
     if let Some(dest) = line.strip_prefix("[Merger] Merging formats into ") {
         let path = trim_quotes(dest);
@@ -354,6 +361,17 @@ mod tests {
         match parse_ytdlp_line(move_line) {
             ParsedLine::Destination(path) => {
                 assert_eq!(path, PathBuf::from(r"C:\Downloads\demo.mp4"));
+            }
+            other => panic!("unexpected parsed variant: {other:?}"),
+        }
+
+        let move_with_to_in_title = r#"[MoveFiles] Moving file "D:\cook video\ytdownloads\.winytdlp_tmp\123\it's going to be great [1].mp4" to "D:\cook video\ytdownloads\it's going to be great [1].mp4""#;
+        match parse_ytdlp_line(move_with_to_in_title) {
+            ParsedLine::Destination(path) => {
+                assert_eq!(
+                    path,
+                    PathBuf::from(r"D:\cook video\ytdownloads\it's going to be great [1].mp4")
+                );
             }
             other => panic!("unexpected parsed variant: {other:?}"),
         }

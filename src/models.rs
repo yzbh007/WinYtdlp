@@ -366,34 +366,49 @@ impl VideoInfo {
                     .and_then(|v| v.as_str())
                     .unwrap_or("unknown")
                     .to_string();
-                let vcodec = item.get("vcodec").and_then(|v| v.as_str()).map(|s| s.to_string());
+                let mut vcodec = item.get("vcodec").and_then(|v| v.as_str()).map(|s| s.to_string());
                 let mut acodec = item.get("acodec").and_then(|v| v.as_str()).map(|s| s.to_string());
                 let format_note = item.get("format_note").and_then(|v| v.as_str()).map(|s| s.to_string());
+                let video_ext = item.get("video_ext").and_then(|v| v.as_str());
                 let audio_ext = item.get("audio_ext").and_then(|v| v.as_str());
                 let resolution_str = item.get("resolution").and_then(|v| v.as_str());
-                let has_v = vcodec.as_deref().is_some_and(|v| !v.is_empty() && v != "none");
+                let width = item.get("width").and_then(|v| v.as_u64()).map(|n| n as u32);
+                let height = item.get("height").and_then(|v| v.as_u64()).map(|n| n as u32);
+                let is_storyboard = ext == "mhtml"
+                    || format_note
+                        .as_deref()
+                        .is_some_and(|n| n.eq_ignore_ascii_case("storyboard"));
+                let is_image_ext = matches!(
+                    ext.to_ascii_lowercase().as_str(),
+                    "jpg" | "jpeg" | "png" | "webp" | "gif"
+                );
+                let is_audio_only_res = resolution_str.is_some_and(|r| r.eq_ignore_ascii_case("audio only"));
+                let has_v = vcodec.as_deref().is_some_and(|v| !v.is_empty() && v != "none")
+                    || (!is_storyboard
+                        && !is_image_ext
+                        && !is_audio_only_res
+                        && vcodec.as_deref() != Some("none")
+                        && (video_ext.is_some_and(|e| !e.is_empty() && e != "none")
+                            || (width.unwrap_or(0) > 0 && height.unwrap_or(0) > 0)));
                 let has_a = acodec.as_deref().is_some_and(|a| !a.is_empty() && a != "none")
                     || (acodec.as_deref() != Some("none")
                         && vcodec.as_deref() == Some("none")
-                        && (audio_ext.is_some_and(|e| !e.is_empty() && e != "none")
-                            || resolution_str.is_some_and(|r| r.eq_ignore_ascii_case("audio only"))));
-                if has_a && acodec.is_none() {
+                        && (audio_ext.is_some_and(|e| !e.is_empty() && e != "none") || is_audio_only_res));
+                if has_v && vcodec.as_deref().is_none_or(|v| v.is_empty()) {
+                    vcodec = Some("unknown".to_string());
+                }
+                if has_a && acodec.as_deref().is_none_or(|a| a.is_empty()) {
                     acodec = Some("unknown".to_string());
                 }
-                if ext == "mhtml"
-                    || format_note
-                        .as_deref()
-                        .is_some_and(|n| n.eq_ignore_ascii_case("storyboard"))
-                    || (!has_v && !has_a)
-                {
+                if is_storyboard || (!has_v && !has_a) {
                     continue;
                 }
                 formats.push(FormatInfo {
                     format_id,
                     ext,
-                    resolution: item.get("resolution").and_then(|v| v.as_str()).map(|s| s.to_string()),
-                    width: item.get("width").and_then(|v| v.as_u64()).map(|n| n as u32),
-                    height: item.get("height").and_then(|v| v.as_u64()).map(|n| n as u32),
+                    resolution: resolution_str.map(|s| s.to_string()),
+                    width,
+                    height,
                     fps: item.get("fps").and_then(|v| v.as_f64()),
                     vcodec,
                     acodec,
@@ -982,6 +997,65 @@ mod tests {
         assert!(audio.is_audio_only());
         assert_eq!(audio.kind_label(), "纯音频流");
         assert!(video.is_video_only());
+    }
+
+    #[test]
+    fn parses_video_streams_with_null_vcodec_like_rumble() {
+        let json = serde_json::json!({
+            "id": "v7j6g6i",
+            "title": "How Med Beds Can Make You Dangerously Healthy",
+            "formats": [
+                {
+                    "format_id": "audio-192p",
+                    "ext": "aac",
+                    "vcodec": "none",
+                    "acodec": "aac",
+                    "video_ext": "none",
+                    "audio_ext": "aac",
+                    "width": 0,
+                    "height": 192,
+                    "resolution": "audio only"
+                },
+                {
+                    "format_id": "timeline-180p",
+                    "ext": "mp4",
+                    "vcodec": null,
+                    "acodec": "none",
+                    "video_ext": "mp4",
+                    "audio_ext": "none",
+                    "width": 320,
+                    "height": 180,
+                    "resolution": "320x180",
+                    "format_note": "Timeline"
+                },
+                {
+                    "format_id": "hls-6384-0",
+                    "ext": "mp4",
+                    "vcodec": null,
+                    "acodec": null,
+                    "video_ext": "mp4",
+                    "audio_ext": "none",
+                    "width": 2560,
+                    "height": 1440,
+                    "resolution": "2560x1440",
+                    "tbr": 6384.0
+                }
+            ]
+        });
+        let info = VideoInfo::from_ytdlp_json(&json, "https://rumble.com/v7j6g6i.html").unwrap();
+        assert_eq!(info.formats.len(), 3);
+
+        let hls = info.formats.iter().find(|f| f.format_id == "hls-6384-0").unwrap();
+        assert!(hls.has_video());
+        assert_eq!(hls.kind_label(), "视频流(未知音轨)");
+        assert_eq!(hls.height, Some(1440));
+
+        let timeline = info.formats.iter().find(|f| f.format_id == "timeline-180p").unwrap();
+        assert!(timeline.is_video_only());
+        assert_eq!(timeline.kind_label(), "纯视频流");
+
+        let audio = info.formats.iter().find(|f| f.format_id == "audio-192p").unwrap();
+        assert!(audio.is_audio_only());
     }
 
     #[test]
