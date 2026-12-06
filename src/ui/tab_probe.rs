@@ -424,7 +424,9 @@ pub fn render_probe_tab(
                         let selected = !disabled && options.quality_preset == preset;
                         let (rect, _) = ui.allocate_exact_size(Vec2::new(card_w, card_h), egui::Sense::empty());
                         let hovered = !disabled && ui.rect_contains_pointer(rect);
-                        let border = if selected {
+                        let border = if disabled {
+                            Stroke::new(1.0_f32, palette.border.gamma_multiply(0.45))
+                        } else if selected {
                             Stroke::new(1.5_f32, palette.accent)
                         } else if hovered {
                             Stroke::new(1.2_f32, palette.accent.gamma_multiply(0.6))
@@ -432,7 +434,7 @@ pub fn render_probe_tab(
                             Stroke::new(1.0_f32, palette.border)
                         };
                         let fill = if disabled {
-                            palette.bg_card_elevated.gamma_multiply(0.6)
+                            palette.bg_canvas
                         } else if selected {
                             palette.accent_soft
                         } else if hovered {
@@ -454,7 +456,7 @@ pub fn render_probe_tab(
                         child_ui.spacing_mut().item_spacing.y = 4.0;
                         child_ui.add(
                             egui::Label::new(RichText::new(preset.label()).strong().size(13.5).color(if disabled {
-                                palette.text_muted
+                                palette.text_muted.gamma_multiply(0.65)
                             } else if selected {
                                 palette.accent
                             } else {
@@ -462,19 +464,25 @@ pub fn render_probe_tab(
                             }))
                             .selectable(false),
                         );
-                        child_ui.add(
-                            egui::Label::new(
-                                RichText::new(if disabled {
-                                    "播放列表不支持单视频流选择，请在进阶配置填写 -f 表达式"
-                                } else {
-                                    preset.subtitle()
-                                })
-                                .size(11.0)
-                                .color(palette.text_muted),
-                            )
-                            .wrap()
-                            .selectable(false),
-                        );
+                        let subtitle_label = egui::Label::new(
+                            RichText::new(if disabled {
+                                "播放列表请在进阶配置填写 -f 表达式"
+                            } else {
+                                preset.subtitle()
+                            })
+                            .size(11.0)
+                            .color(if disabled {
+                                palette.text_muted.gamma_multiply(0.65)
+                            } else {
+                                palette.text_muted
+                            }),
+                        )
+                        .selectable(false);
+                        child_ui.add(if disabled {
+                            subtitle_label.truncate()
+                        } else {
+                            subtitle_label.wrap()
+                        });
 
                         let mut resp = ui.interact(
                             rect,
@@ -489,6 +497,7 @@ pub fn render_probe_tab(
                             resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
                         } else {
                             resp = resp
+                                .on_hover_cursor(egui::CursorIcon::NotAllowed)
                                 .on_hover_text("播放列表不支持单视频流选择器；如需自定义，请在进阶配置填写 -f 表达式");
                         }
 
