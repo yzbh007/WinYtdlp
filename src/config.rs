@@ -28,7 +28,7 @@ impl QualityPreset {
         match self {
             QualityPreset::BestMp4 => "最佳画质 MP4",
             QualityPreset::BestMkv4K => "原画 4K/8K MKV",
-            QualityPreset::Compat1080p => "1080p 高兼容 (H.264)",
+            QualityPreset::Compat1080p => "1080p 高兼容",
             QualityPreset::AudioFlac => "无损音频 FLAC",
             QualityPreset::AudioMp3 => "通用音频 MP3",
             QualityPreset::AudioM4a => "高音质 M4A",
@@ -38,9 +38,9 @@ impl QualityPreset {
 
     pub fn subtitle(self) -> &'static str {
         match self {
-            QualityPreset::BestMp4 => "优先 MP4+M4A 封装，兼容大多数播放器",
+            QualityPreset::BestMp4 => "不限分辨率与编码，优先 MP4+M4A",
             QualityPreset::BestMkv4K => "无损混流最高可用编码 (VP9/AV1/Opus)",
-            QualityPreset::Compat1080p => "限制 1080p 且强制 AVC+AAC，剪辑/手机友好",
+            QualityPreset::Compat1080p => "优先 1080p H.264+AAC, 剪辑/手机友好",
             QualityPreset::AudioFlac => "提取最佳音轨并转为 FLAC 无损",
             QualityPreset::AudioMp3 => "提取最佳音轨并转为 320k 级别 MP3",
             QualityPreset::AudioM4a => "提取最佳音轨为 M4A 并支持内嵌封面",

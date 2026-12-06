@@ -272,7 +272,7 @@ fn append_format_args(args: &mut Vec<String>, options: &DownloadOptions) {
         QualityPreset::Compat1080p => {
             args.push("-f".to_string());
             args.push(
-                "bv*[height<=1080][vcodec^=avc]+ba[acodec^=mp4a]/bv*[height<=1080][vcodec^=avc]+ba[acodec=aac]/bv*[height<=1080][vcodec^=avc]+ba[ext=m4a]/bv*[height<=1080][vcodec^=avc]+ba[ext=mp4]/b[height<=1080][vcodec^=avc][acodec^=mp4a]/b[height<=1080][vcodec^=avc][acodec=aac]/b[height<=1080][vcodec^=avc][ext=mp4]".to_string(),
+                "bv*[height=1080][vcodec~='^(avc|h264)']+ba[acodec^=mp4a]/bv*[height=1080][vcodec~='^(avc|h264)']+ba[acodec=aac]/bv*[height=1080][vcodec~='^(avc|h264)']+ba[ext=m4a]/bv*[height=1080][vcodec~='^(avc|h264)']+ba[ext=mp4]/b[height=1080][vcodec~='^(avc|h264)'][acodec^=mp4a]/b[height=1080][vcodec~='^(avc|h264)'][acodec=aac]/b[height=1080][vcodec~='^(avc|h264)'][ext=mp4]/bv*[height=1080][ext=mp4]+ba[ext=m4a]/bv*[height=1080]+ba/b[height=1080][ext=mp4]/b[height=1080]/bv*[height<=1080][vcodec~='^(avc|h264)']+ba[acodec^=mp4a]/bv*[height<=1080][vcodec~='^(avc|h264)']+ba[acodec=aac]/bv*[height<=1080][vcodec~='^(avc|h264)']+ba[ext=m4a]/bv*[height<=1080][vcodec~='^(avc|h264)']+ba[ext=mp4]/b[height<=1080][vcodec~='^(avc|h264)'][acodec^=mp4a]/b[height<=1080][vcodec~='^(avc|h264)'][acodec=aac]/b[height<=1080][vcodec~='^(avc|h264)'][ext=mp4]/bv*[height<=1080][ext=mp4]+ba[ext=m4a]/bv*[height<=1080]+ba/b[height<=1080][ext=mp4]/b[height<=1080]".to_string(),
             );
             args.push("--merge-output-format".to_string());
             args.push("mp4".to_string());
@@ -361,7 +361,6 @@ fn append_output_args(args: &mut Vec<String>, options: &DownloadOptions, url: &s
             } else {
                 match options.quality_preset {
                     QualityPreset::CustomFormat => "%(title)s [%(id)s] [%(format_id)s].%(ext)s",
-                    QualityPreset::Compat1080p => "%(title)s [%(id)s] [1080p].%(ext)s",
                     QualityPreset::BestMkv4K => "%(title)s [%(id)s] [4K].%(ext)s",
                     _ => tpl,
                 }
@@ -775,5 +774,20 @@ mod tests {
         let yt_url = "https://www.youtube.com/watch?v=abc&list=RDabc";
         let yt_probe_args = build_probe_args(yt_url, &opts);
         assert!(yt_probe_args.iter().any(|a| a == "--playlist-end"));
+    }
+
+    #[test]
+    fn compat_1080p_matches_avc_and_h264_with_1080p_fallback() {
+        let mut opts = DownloadOptions::default();
+        opts.apply_preset(QualityPreset::Compat1080p);
+        let args = build_download_args("https://www.tiktok.com/@user/video/123", &opts, None, true);
+        let pos = args.iter().position(|a| a == "-f").expect("missing -f flag");
+        let expr = &args[pos + 1];
+        assert!(expr.starts_with("bv*[height=1080][vcodec~='^(avc|h264)']"));
+        assert!(expr.contains("/b[height=1080][ext=mp4]/b[height=1080]/"));
+        assert!(expr.ends_with("/b[height<=1080][ext=mp4]/b[height<=1080]"));
+
+        let out_pos = args.iter().position(|a| a == "-o").expect("missing -o flag");
+        assert_eq!(args[out_pos + 1], "%(title)s [%(id)s].%(ext)s");
     }
 }

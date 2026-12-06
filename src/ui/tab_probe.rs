@@ -410,8 +410,7 @@ pub fn render_probe_tab(
         let cols =
             (((avail_w + spacing) / (min_card_w + spacing)).floor().max(1.0) as usize).min(QualityPreset::ALL.len());
         let card_w = ((avail_w - spacing * (cols as f32 - 1.0)) / cols as f32).max(120.0);
-        let card_h = 74.0_f32;
-        let card_pad = 12.0_f32;
+        let card_h = 62.0_f32;
 
         let is_playlist_without_expr =
             state.probed_info.as_ref().is_some_and(|i| i.is_playlist) && options.custom_format_expr.trim().is_empty();
@@ -447,7 +446,7 @@ pub fn render_probe_tab(
                         painter.rect_filled(rect, CornerRadius::same(10), fill);
                         painter.rect_stroke(rect, CornerRadius::same(10), border, egui::StrokeKind::Inside);
 
-                        let inner_rect = rect.shrink(card_pad);
+                        let inner_rect = rect.shrink2(Vec2::new(12.0, 9.0));
                         let mut child_ui = ui.new_child(
                             egui::UiBuilder::new()
                                 .max_rect(inner_rect)
