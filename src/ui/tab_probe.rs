@@ -221,8 +221,7 @@ pub fn render_probe_tab(
                 state.stream_filter = StreamFilter::All;
                 state.show_stream_selector = false;
                 state.pending_batch_confirm = None;
-                options.selected_video_format_id = None;
-                options.selected_audio_format_id = None;
+                options.clear_selected_streams();
             }
 
             let can_direct =
@@ -1110,8 +1109,7 @@ fn render_probed_info(
                     if (options.selected_video_format_id.is_some() || options.selected_audio_format_id.is_some())
                         && secondary_button(ui, palette, "清除自选流").clicked()
                     {
-                        options.selected_video_format_id = None;
-                        options.selected_audio_format_id = None;
+                        options.clear_selected_streams();
                     }
                 });
             });
@@ -1227,16 +1225,7 @@ fn render_probed_info(
                                             })
                                             .corner_radius(CornerRadius::same(6));
                                         if ui.add(btn).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                                            options.apply_preset(QualityPreset::CustomFormat);
-                                            options.custom_format_expr.clear();
-                                            if fmt.is_combined() || is_unknown_audio_video {
-                                                options.selected_video_format_id = Some(fmt.format_id.clone());
-                                                options.selected_audio_format_id = None;
-                                            } else if fmt.is_video_only() {
-                                                options.selected_video_format_id = Some(fmt.format_id.clone());
-                                            } else if fmt.is_audio_only() {
-                                                options.selected_audio_format_id = Some(fmt.format_id.clone());
-                                            }
+                                            apply_stream_selection(info, options, fmt);
                                         }
                                     });
 
@@ -1306,16 +1295,26 @@ fn render_probed_info(
 
 fn custom_download_plan_summary(info: &VideoInfo, options: &DownloadOptions) -> String {
     let custom_expr = options.custom_format_expr.trim();
-    let id_part = if !custom_expr.is_empty() {
-        custom_expr.to_string()
+    let (prefix, id_part) = if !custom_expr.is_empty() {
+        ("自定义流", custom_expr.to_string())
     } else {
         match (
             options.selected_video_format_id.as_deref(),
             options.selected_audio_format_id.as_deref(),
         ) {
-            (Some(v), Some(a)) => format!("{v}+{a}"),
-            (Some(v), None) => v.to_string(),
-            (None, Some(a)) => a.to_string(),
+            (Some(v), Some(a)) => ("自定义流", format!("{v}+{a}")),
+            (Some(v), None) => {
+                let is_combined = info
+                    .formats
+                    .iter()
+                    .find(|f| f.format_id == v)
+                    .map(|f| f.is_combined() || (f.has_video() && !f.has_audio() && !f.has_confirmed_no_audio()))
+                    .or(options.selected_video_is_combined)
+                    .unwrap_or(false);
+                let label = if is_combined { "音视频封装" } else { "视频流" };
+                (label, v.to_string())
+            }
+            (None, Some(a)) => ("音频流", a.to_string()),
             (None, None) => return options.format_summary(),
         }
     };
@@ -1364,8 +1363,34 @@ fn custom_download_plan_summary(info: &VideoInfo, options: &DownloadOptions) -> 
     };
 
     match out_ext {
-        Some(ext) => format!("自定义流 {id_part} {ext}"),
-        None => format!("自定义流 {id_part}"),
+        Some(ext) => format!("{prefix} {id_part} {ext}"),
+        None => format!("{prefix} {id_part}"),
+    }
+}
+
+fn apply_stream_selection(info: &VideoInfo, options: &mut DownloadOptions, fmt: &crate::models::FormatInfo) {
+    options.apply_preset(QualityPreset::CustomFormat);
+    options.custom_format_expr.clear();
+    let is_unknown_audio_video = fmt.has_video() && !fmt.has_audio() && !fmt.has_confirmed_no_audio();
+    if fmt.is_combined() || is_unknown_audio_video {
+        options.selected_video_format_id = Some(fmt.format_id.clone());
+        options.selected_video_is_combined = Some(true);
+        options.selected_audio_format_id = None;
+    } else if fmt.is_video_only() {
+        options.selected_video_format_id = Some(fmt.format_id.clone());
+        options.selected_video_is_combined = Some(false);
+    } else if fmt.is_audio_only() {
+        let keep_video = options.selected_video_format_id.as_deref().is_some_and(|vid| {
+            info.formats
+                .iter()
+                .find(|f| f.format_id == vid)
+                .is_some_and(|f| f.is_video_only())
+        });
+        if !keep_video {
+            options.selected_video_format_id = None;
+            options.selected_video_is_combined = None;
+        }
+        options.selected_audio_format_id = Some(fmt.format_id.clone());
     }
 }
 
@@ -1521,7 +1546,53 @@ mod tests {
         opts.selected_audio_format_id = None;
         assert_eq!(
             custom_download_plan_summary(&info, &opts),
-            "自定义流 ultra_high_res-0 flv"
+            "视频流 ultra_high_res-0 flv"
         );
+    }
+
+    #[test]
+    fn stream_selection_keeps_only_video_only_paired_with_audio_only() {
+        let info = VideoInfo::from_ytdlp_json(
+            &serde_json::json!({
+                "id": "v1",
+                "title": "Demo",
+                "formats": [
+                    {"format_id": "480p", "ext": "mp4", "vcodec": "h264", "acodec": "aac"},
+                    {"format_id": "137", "ext": "mp4", "vcodec": "avc1", "acodec": "none"},
+                    {"format_id": "audio", "ext": "mp3", "vcodec": "none", "acodec": "mp3"}
+                ]
+            }),
+            "https://example.com/v1",
+        )
+        .unwrap();
+        let combined = info.formats.iter().find(|f| f.format_id == "480p").unwrap();
+        let video_only = info.formats.iter().find(|f| f.format_id == "137").unwrap();
+        let audio_only = info.formats.iter().find(|f| f.format_id == "audio").unwrap();
+
+        let mut opts = DownloadOptions::default();
+        apply_stream_selection(&info, &mut opts, combined);
+        assert_eq!(opts.selected_video_format_id.as_deref(), Some("480p"));
+        assert_eq!(opts.selected_audio_format_id, None);
+        assert_eq!(opts.format_summary(), "音视频封装 480p");
+        assert_eq!(custom_download_plan_summary(&info, &opts), "音视频封装 480p mp4");
+
+        // Selecting audio-only after a combined stream clears the combined stream.
+        apply_stream_selection(&info, &mut opts, audio_only);
+        assert_eq!(opts.selected_video_format_id, None);
+        assert_eq!(opts.selected_audio_format_id.as_deref(), Some("audio"));
+        assert_eq!(opts.format_summary(), "音频流 audio");
+        assert_eq!(custom_download_plan_summary(&info, &opts), "音频流 audio mp3");
+
+        // Selecting video-only pairs with the selected audio-only stream.
+        apply_stream_selection(&info, &mut opts, video_only);
+        assert_eq!(opts.selected_video_format_id.as_deref(), Some("137"));
+        assert_eq!(opts.selected_audio_format_id.as_deref(), Some("audio"));
+        assert_eq!(opts.format_summary(), "自定义流 137+audio");
+
+        // Selecting combined again clears audio-only.
+        apply_stream_selection(&info, &mut opts, combined);
+        assert_eq!(opts.selected_video_format_id.as_deref(), Some("480p"));
+        assert_eq!(opts.selected_audio_format_id, None);
+        assert_eq!(opts.format_summary(), "音视频封装 480p");
     }
 }

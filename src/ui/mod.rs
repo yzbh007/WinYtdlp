@@ -553,8 +553,7 @@ impl WinYtdlpApp {
             .preset_options
             .get_or_insert_with(|| self.config.default_options.clone());
         if active_opts.selected_video_format_id.is_some() || active_opts.selected_audio_format_id.is_some() {
-            active_opts.selected_video_format_id = None;
-            active_opts.selected_audio_format_id = None;
+            active_opts.clear_selected_streams();
         }
         let probe_opts = active_opts.clone();
         self.engine.probe(
@@ -624,8 +623,7 @@ impl WinYtdlpApp {
             return;
         }
         if options.quality_preset != QualityPreset::CustomFormat || options.custom_format_expr.trim().is_empty() {
-            options.selected_video_format_id = None;
-            options.selected_audio_format_id = None;
+            options.clear_selected_streams();
         }
         for entry in selected {
             let mut entry_opts = options.clone();

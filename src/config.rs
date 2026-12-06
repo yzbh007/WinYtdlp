@@ -230,6 +230,8 @@ pub struct DownloadOptions {
     pub custom_format_expr: String,
     pub selected_video_format_id: Option<String>,
     pub selected_audio_format_id: Option<String>,
+    #[serde(default)]
+    pub selected_video_is_combined: Option<bool>,
     pub merge_output_format: String,
     pub audio_extract: bool,
     pub audio_format: String,
@@ -280,6 +282,7 @@ impl Default for DownloadOptions {
             custom_format_expr: String::new(),
             selected_video_format_id: None,
             selected_audio_format_id: None,
+            selected_video_is_combined: None,
             merge_output_format: String::new(),
             audio_extract: false,
             audio_format: "mp3".to_string(),
@@ -318,12 +321,18 @@ impl Default for DownloadOptions {
 }
 
 impl DownloadOptions {
+    /// Clear any manually selected video/audio stream IDs.
+    pub fn clear_selected_streams(&mut self) {
+        self.selected_video_format_id = None;
+        self.selected_audio_format_id = None;
+        self.selected_video_is_combined = None;
+    }
+
     /// Apply a `QualityPreset` cleanly onto format/audio fields.
     pub fn apply_preset(&mut self, preset: QualityPreset) {
         self.quality_preset = preset;
         if preset != QualityPreset::CustomFormat {
-            self.selected_video_format_id = None;
-            self.selected_audio_format_id = None;
+            self.clear_selected_streams();
         }
         match preset {
             QualityPreset::BestMp4 | QualityPreset::BestMkv4K | QualityPreset::Compat1080p => {
@@ -356,7 +365,13 @@ impl DownloadOptions {
             }
             match (&self.selected_video_format_id, &self.selected_audio_format_id) {
                 (Some(v), Some(a)) => format!("自定义流 {v}+{a}"),
-                (Some(v), None) => format!("视频流 {v}"),
+                (Some(v), None) => {
+                    if self.selected_video_is_combined == Some(true) {
+                        format!("音视频封装 {v}")
+                    } else {
+                        format!("视频流 {v}")
+                    }
+                }
                 (None, Some(a)) => format!("音频流 {a}"),
                 (None, None) => "自定义 (默认最佳)".to_string(),
             }
