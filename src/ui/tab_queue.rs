@@ -234,16 +234,16 @@ pub fn render_queue_tab(
             ui.set_width(card_w);
             ui.set_max_width(card_w);
 
-            // Header row (keep 128x72 thumbnail vertically centered with metadata)
+            // Header row: match thumbnail height to the right-side metadata block (title + badges + url)
+            let meta_h_id = ui.id().with(("queue_meta_h", task.id));
+            let prev_meta_h = ui.ctx().data(|d| d.get_temp::<f32>(meta_h_id));
+            let target_thumb_h = prev_meta_h.unwrap_or(66.0).clamp(60.0, 96.0);
+
             ui.horizontal(|ui| {
                 let mut right_w = card_w;
                 if let Some(thumb) = &task.thumbnail {
-                    let thumb_sz = adaptive_thumb_size(
-                        ui.ctx(),
-                        thumb,
-                        egui::Vec2::new(128.0, 72.0),
-                        42.0,
-                    );
+                    let max_thumb = egui::Vec2::new((target_thumb_h * 16.0 / 9.0).max(116.0), target_thumb_h);
+                    let thumb_sz = adaptive_thumb_size(ui.ctx(), thumb, max_thumb, 36.0);
                     right_w = (card_w - thumb_sz.x - ui.spacing().item_spacing.x - 4.0).max(120.0);
                     egui::Frame::NONE
                         .fill(palette.bg_card_elevated)
@@ -260,7 +260,7 @@ pub fn render_queue_tab(
                         });
                 }
 
-                ui.vertical(|ui| {
+                let meta_resp = ui.vertical(|ui| {
                     ui.set_width(right_w);
                     ui.set_max_width(right_w);
 
@@ -338,6 +338,11 @@ pub fn render_queue_tab(
                         ui.add(egui::Label::new(url_job).wrap());
                     });
                 });
+                let actual_h = meta_resp.response.rect.height();
+                if actual_h > 0.0 && prev_meta_h.is_none_or(|h| (h - actual_h).abs() > 1.0) {
+                    ui.ctx().data_mut(|d| d.insert_temp(meta_h_id, actual_h));
+                    ui.ctx().request_repaint();
+                }
             });
 
             ui.add_space(8.0);
