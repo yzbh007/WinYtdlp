@@ -452,8 +452,8 @@ pub fn render_queue_tab(
                 )
                 .fill(palette.bg_card_elevated)
                 .stroke(Stroke::new(1.0_f32, palette.border))
-                .corner_radius(CornerRadius::same(7))
-                .min_size(egui::Vec2::new(86.0, 26.0));
+                .corner_radius(CornerRadius::same(8))
+                .min_size(egui::Vec2::new(82.0, 32.0));
                 if ui
                     .add(log_btn)
                     .on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -525,28 +525,60 @@ pub fn render_queue_tab(
                 }
             };
 
-            egui::Sides::new().shrink_left().show(
-                ui,
-                |ui| {
-                    render_telemetry(ui);
-                },
-                |ui| {
-                    render_buttons(ui, task, &mut actions);
-                },
-            );
-
-            if matches!(
+            let output_path_display = if matches!(
                 task.status,
                 TaskStatus::Completed | TaskStatus::FileLocked { .. }
-            ) && let Some(path) = &task.output_path
-            {
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(format!("输出路径: {}", path.display()))
-                            .size(11.5)
-                            .color(palette.text_muted),
-                    )
-                    .wrap(),
+            ) {
+                task.output_path
+                    .as_ref()
+                    .map(|p| p.display().to_string())
+            } else {
+                None
+            };
+
+            let render_left_meta = |ui: &mut egui::Ui| {
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 3.0;
+                    render_telemetry(ui);
+                    if let Some(path_str) = &output_path_display {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(format!("输出路径: {path_str}"))
+                                    .size(11.5)
+                                    .color(palette.text_muted),
+                            )
+                            .wrap()
+                            .selectable(true),
+                        );
+                    }
+                });
+            };
+
+            let stack_threshold = if matches!(task.status, TaskStatus::FileLocked { .. }) {
+                840.0
+            } else {
+                760.0
+            };
+
+            if ui.available_width() >= stack_threshold {
+                egui::Sides::new().shrink_left().show(
+                    ui,
+                    |ui| {
+                        render_left_meta(ui);
+                    },
+                    |ui| {
+                        render_buttons(ui, task, &mut actions);
+                    },
+                );
+            } else {
+                render_left_meta(ui);
+                ui.add_space(6.0);
+                ui.allocate_ui_with_layout(
+                    egui::Vec2::new(ui.available_width(), 32.0),
+                    egui::Layout::right_to_left(egui::Align::Center),
+                    |ui| {
+                        render_buttons(ui, task, &mut actions);
+                    },
                 );
             }
 
