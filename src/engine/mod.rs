@@ -50,6 +50,10 @@ pub enum EngineEvent {
         reason: String,
     },
     ClipboardUrlDetected(String),
+    TaskThumbnailUpdated {
+        task_id: Uuid,
+        thumbnail: String,
+    },
     Worker(WorkerEvent),
     HistoryLoaded(Vec<HistoryRecord>),
     HistoryError(String),
@@ -201,6 +205,7 @@ pub struct EngineHandle {
     queue_writer_stop: Arc<AtomicBool>,
     clipboard_monitor: Arc<AtomicBool>,
     ignored_clipboard_text: Arc<Mutex<Option<String>>>,
+    thumbnail_semaphore: Arc<tokio::sync::Semaphore>,
 }
 
 impl EngineHandle {
@@ -266,6 +271,7 @@ impl EngineHandle {
                 queue_writer_stop,
                 clipboard_monitor: Arc::new(AtomicBool::new(false)),
                 ignored_clipboard_text: Arc::new(Mutex::new(None)),
+                thumbnail_semaphore: Arc::new(tokio::sync::Semaphore::new(4)),
             },
             event_rx,
         ))
@@ -273,6 +279,35 @@ impl EngineHandle {
 
     pub fn set_clipboard_monitor(&self, enabled: bool) {
         self.clipboard_monitor.store(enabled, Ordering::SeqCst);
+    }
+
+    /// Resolve a single-entry thumbnail in the background for playlist items whose
+    /// `--flat-playlist` probe omitted per-entry artwork.
+    pub fn resolve_task_thumbnail(
+        &self,
+        task_id: Uuid,
+        url: String,
+        options: DownloadOptions,
+        ytdlp_path: Option<PathBuf>,
+    ) {
+        let Some(exe) = ytdlp_path else {
+            return;
+        };
+        let this = self.clone();
+        let semaphore = self.thumbnail_semaphore.clone();
+        self.runtime.spawn(async move {
+            let Ok(_permit) = semaphore.acquire_owned().await else {
+                return;
+            };
+            if let Some(thumb) = prober::fetch_single_video_thumbnail_via_ytdlp(&url, &exe, &options).await
+                && !thumb.trim().is_empty()
+            {
+                this.emit(EngineEvent::TaskThumbnailUpdated {
+                    task_id,
+                    thumbnail: thumb,
+                });
+            }
+        });
     }
 
     pub fn ignore_clipboard_text(&self, text: String) {
@@ -821,6 +856,15 @@ pub fn is_supported_clipboard_media_url(url: &str) -> bool {
         return true;
     }
 
+    if (is_pinterest_host(host)
+        && req_path
+            .strip_prefix("pin/")
+            .is_some_and(|rest| !rest.trim_matches('/').is_empty()))
+        || ((host == "pin.it" || host.ends_with(".pin.it")) && !req_path.trim_matches('/').is_empty())
+    {
+        return true;
+    }
+
     const VIDEO_DOMAINS: &[&str] = &[
         "youtube.com",
         "youtu.be",
@@ -866,6 +910,14 @@ pub fn is_supported_clipboard_media_url(url: &str) -> bool {
     VIDEO_DOMAINS
         .iter()
         .any(|d| host == *d || host.ends_with(&format!(".{d}")))
+}
+
+fn is_pinterest_host(host: &str) -> bool {
+    let mut rev = host.split('.').rev();
+    let _tld = rev.next();
+    let second = rev.next();
+    let third = rev.next();
+    second == Some("pinterest") || third == Some("pinterest")
 }
 
 #[cfg(test)]
@@ -914,6 +966,24 @@ mod tests {
         ));
         assert!(!is_supported_clipboard_media_url(
             "https://ideas.ted.com/how-to-build-a-better-habit/"
+        ));
+        assert!(is_supported_clipboard_media_url(
+            "https://www.pinterest.com/pin/1084663891475263837/"
+        ));
+        assert!(is_supported_clipboard_media_url(
+            "https://pinterest.com/pin/1084663891475263837/"
+        ));
+        assert!(is_supported_clipboard_media_url(
+            "https://www.pinterest.co.uk/pin/1084663891475263837/"
+        ));
+        assert!(is_supported_clipboard_media_url("https://pin.it/1abc23"));
+        assert!(!is_supported_clipboard_media_url("https://www.pinterest.com/pin/"));
+        assert!(!is_supported_clipboard_media_url(
+            "https://www.pinterest.com/ideas/home-decor/935249274030/"
+        ));
+        assert!(!is_supported_clipboard_media_url("https://pin.it/"));
+        assert!(!is_supported_clipboard_media_url(
+            "https://notpinterest.com/pin/123"
         ));
     }
 

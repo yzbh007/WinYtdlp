@@ -237,6 +237,8 @@ pub struct PlaylistEntry {
     pub uploader: Option<String>,
     pub thumbnail: Option<String>,
     pub selected: bool,
+    #[serde(default)]
+    pub is_playlist: bool,
 }
 
 /// Complete probed media metadata for a URL (single video, playlist, or direct HTTP link).
@@ -341,6 +343,8 @@ impl VideoInfo {
                     true
                 };
 
+                let is_nested_playlist = is_nested_playlist_entry(item, &entry_url, entry_duration);
+
                 entries.push(PlaylistEntry {
                     index: entries.len() + 1,
                     id: entry_id,
@@ -350,6 +354,7 @@ impl VideoInfo {
                     uploader: entry_uploader,
                     thumbnail: entry_thumb,
                     selected,
+                    is_playlist: is_nested_playlist,
                 });
             }
         }
@@ -913,10 +918,85 @@ pub fn next_available_path(target: &std::path::Path) -> PathBuf {
     parent.join(format!("{stem} (copy){ext}"))
 }
 
+fn is_nested_playlist_entry(item: &Value, entry_url: &str, duration: Option<f64>) -> bool {
+    if matches!(
+        item.get("_type").and_then(|v| v.as_str()),
+        Some("playlist" | "multi_video")
+    ) {
+        return true;
+    }
+
+    if let Some(ie_key) = item.get("ie_key").and_then(|v| v.as_str()) {
+        let lower = ie_key.to_ascii_lowercase();
+        const PLAYLIST_IE_SUFFIXES: &[&str] = &[
+            "playlist",
+            "set",
+            "album",
+            "channel",
+            "user",
+            "tab",
+            "collection",
+            "season",
+            "showcase",
+            "series",
+        ];
+        if lower.contains("playlist") || PLAYLIST_IE_SUFFIXES.iter().any(|s| lower.ends_with(s)) {
+            return true;
+        }
+    }
+
+    if duration.is_none() {
+        let lower_url = entry_url.to_ascii_lowercase();
+        if lower_url.contains("/sets/")
+            || lower_url.contains("/playlists/")
+            || lower_url.contains("/playlist?")
+        {
+            return true;
+        }
+    }
+
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn detects_nested_playlist_entries_across_sites() {
+        let json = json!({
+            "_type": "playlist",
+            "id": "u1",
+            "title": "User All",
+            "entries": [
+                {
+                    "id": "set1",
+                    "title": "Demo EP",
+                    "url": "https://soundcloud.com/band/sets/demo-ep",
+                    "ie_key": "SoundcloudSet"
+                },
+                {
+                    "id": "pl1",
+                    "title": "Channel Uploads",
+                    "url": "https://www.youtube.com/playlist?list=PL123",
+                    "_type": "playlist",
+                    "ie_key": "YoutubePlaylist"
+                },
+                {
+                    "id": "v1",
+                    "title": "Single Track",
+                    "url": "https://soundcloud.com/band/single-track",
+                    "ie_key": "Soundcloud",
+                    "duration": 221.0
+                }
+            ]
+        });
+        let info = VideoInfo::from_ytdlp_json(&json, "https://soundcloud.com/band").unwrap();
+        assert!(info.entries[0].is_playlist);
+        assert!(info.entries[1].is_playlist);
+        assert!(!info.entries[2].is_playlist);
+    }
 
     #[test]
     fn parses_single_video_json() {

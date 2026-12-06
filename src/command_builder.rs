@@ -26,17 +26,27 @@ pub fn normalize_url_for_ytdlp(raw: &str) -> String {
         return trimmed.to_string();
     };
 
-    if let Some(host) = parsed.host_str().map(|h| h.to_ascii_lowercase())
-        && host_matches_domain(&host, "bilibili.com")
-    {
-        let path = parsed.path().to_string();
-        if let Some(without_leading) = path.strip_prefix('/')
-            && let Some((first_seg, rest)) = without_leading.split_once('/')
-            && is_bcp47_lang_segment(first_seg)
-            && (rest.starts_with("video/") || rest.starts_with("bangumi/"))
-        {
-            parsed.set_path(&format!("/{rest}"));
-            return parsed.to_string();
+    if let Some(host) = parsed.host_str().map(|h| h.to_ascii_lowercase()) {
+        if host_matches_domain(&host, "bilibili.com") {
+            let path = parsed.path().to_string();
+            if let Some(without_leading) = path.strip_prefix('/')
+                && let Some((first_seg, rest)) = without_leading.split_once('/')
+                && is_bcp47_lang_segment(first_seg)
+                && (rest.starts_with("video/") || rest.starts_with("bangumi/"))
+            {
+                parsed.set_path(&format!("/{rest}"));
+                return parsed.to_string();
+            }
+        } else if host_matches_domain(&host, "soundcloud.com") {
+            let trimmed_path = parsed.path().trim_matches('/').to_string();
+            let mut segs = trimmed_path.split('/');
+            if let (Some(user), Some(tab), None) = (segs.next(), segs.next(), segs.next())
+                && !user.is_empty()
+                && tab.eq_ignore_ascii_case("popular-tracks")
+            {
+                parsed.set_path(&format!("/{user}/tracks"));
+                return parsed.to_string();
+            }
         }
     }
 
@@ -723,6 +733,22 @@ mod tests {
             Some("https://www.bilibili.com/video/BV1HUyGzPEVU/?t=10")
         );
         assert!(args.windows(2).any(|w| w == ["--add-headers", "Range:bytes=0-"]));
+    }
+
+    #[test]
+    fn normalizes_soundcloud_popular_tracks_to_tracks() {
+        assert_eq!(
+            normalize_url_for_ytdlp("https://soundcloud.com/footloose-80s-band/popular-tracks"),
+            "https://soundcloud.com/footloose-80s-band/tracks"
+        );
+        assert_eq!(
+            normalize_url_for_ytdlp("https://m.soundcloud.com/footloose-80s-band/popular-tracks/"),
+            "https://m.soundcloud.com/footloose-80s-band/tracks"
+        );
+        assert_eq!(
+            normalize_url_for_ytdlp("https://soundcloud.com/footloose-80s-band/sets/popular-tracks"),
+            "https://soundcloud.com/footloose-80s-band/sets/popular-tracks"
+        );
     }
 
     #[test]

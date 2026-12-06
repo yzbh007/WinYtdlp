@@ -40,6 +40,8 @@ impl StreamFilter {
 
 pub enum ProbeAction {
     StartProbe(String),
+    DrillDown(String),
+    GoBack,
     EnqueueSingle {
         url: String,
         title: String,
@@ -86,6 +88,7 @@ pub struct ProbeTabState {
     pub selected_preset_name: Option<String>,
     pub preset_options: Option<DownloadOptions>,
     pub pending_batch_confirm: Option<PendingBatchConfirm>,
+    pub probe_history: Vec<(String, VideoInfo)>,
 }
 
 impl Default for ProbeTabState {
@@ -105,6 +108,7 @@ impl Default for ProbeTabState {
             selected_preset_name: None,
             preset_options: None,
             pending_batch_confirm: None,
+            probe_history: Vec::new(),
         }
     }
 }
@@ -221,6 +225,7 @@ pub fn render_probe_tab(
                 state.stream_filter = StreamFilter::All;
                 state.show_stream_selector = false;
                 state.pending_batch_confirm = None;
+                state.probe_history.clear();
                 options.clear_selected_streams();
             }
 
@@ -534,9 +539,16 @@ pub fn render_probe_tab(
         if render_error_banner(ui, palette, "解析失败", err, "probe_err") {
             actions.push(ProbeAction::CopyError(err.clone()));
         }
+        if !state.probe_history.is_empty() {
+            ui.add_space(6.0);
+            if secondary_button(ui, palette, "← 返回上一级").clicked() {
+                actions.push(ProbeAction::GoBack);
+            }
+        }
         ui.add_space(10.0);
     } else if let Some(info) = &mut state.probed_info {
         let can_reprobe = !state.probing && !state.direct_enqueuing;
+        let can_go_back = !state.probe_history.is_empty();
         render_probed_info(
             ui,
             palette,
@@ -547,6 +559,7 @@ pub fn render_probe_tab(
                 show_stream_selector: &mut state.show_stream_selector,
                 pending_batch_confirm: &mut state.pending_batch_confirm,
                 can_reprobe,
+                can_go_back,
             },
             options,
             &mut actions,
@@ -699,6 +712,7 @@ struct ProbedViewControls<'a> {
     show_stream_selector: &'a mut bool,
     pending_batch_confirm: &'a mut Option<PendingBatchConfirm>,
     can_reprobe: bool,
+    can_go_back: bool,
 }
 
 fn render_probed_info(
@@ -715,6 +729,7 @@ fn render_probed_info(
         show_stream_selector,
         pending_batch_confirm,
         can_reprobe,
+        can_go_back,
     } = controls;
     let has_audio_streams = info.formats.iter().any(|f| f.is_audio_only());
     let video_only_without_audio: Option<String> = if options.quality_preset == QualityPreset::CustomFormat
@@ -1025,6 +1040,9 @@ fn render_probed_info(
                             e.selected = true;
                         }
                     }
+                    if can_go_back && secondary_button(ui, palette, "← 返回上一级").clicked() {
+                        actions.push(ProbeAction::GoBack);
+                    }
                 });
             });
             ui.add_space(6.0);
@@ -1037,27 +1055,56 @@ fn render_probed_info(
                 .id_salt("playlist_scroll")
                 .show_rows(ui, row_h, info.entries.len(), |ui, row_range| {
                     for entry in &mut info.entries[row_range] {
+                        let can_expand = entry.is_playlist
+                            && (entry.url.starts_with("http://") || entry.url.starts_with("https://"));
                         let row_resp = ui.horizontal(|ui| {
                             ui.set_height(row_h);
                             let cb_resp = square_checkbox(ui, &mut entry.selected, "");
                             badge(ui, &format!("#{:02}", entry.index), palette.accent, palette.accent_soft);
+                            if entry.is_playlist {
+                                let warn_bg = egui::Color32::from_rgba_unmultiplied(
+                                    palette.warning.r(),
+                                    palette.warning.g(),
+                                    palette.warning.b(),
+                                    32,
+                                );
+                                badge(ui, "合集", palette.warning, warn_bg);
+                            }
                             ui.add(
                                 egui::Label::new(RichText::new(&entry.title).size(13.0).color(palette.text_primary))
                                     .selectable(false),
                             );
+                            let mut expand_rect: Option<egui::Rect> = None;
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if can_expand {
+                                    let btn = egui::Button::new(
+                                        RichText::new("展开").size(11.5).color(palette.accent),
+                                    )
+                                    .fill(palette.accent_soft)
+                                    .stroke(egui::Stroke::new(1.0_f32, palette.accent.gamma_multiply(0.35)))
+                                    .corner_radius(egui::CornerRadius::same(6))
+                                    .min_size(egui::vec2(44.0, 20.0));
+                                    let resp = ui.add(btn).on_hover_cursor(egui::CursorIcon::PointingHand);
+                                    expand_rect = Some(resp.rect);
+                                    if resp.clicked() {
+                                        actions.push(ProbeAction::DrillDown(entry.url.clone()));
+                                    }
+                                }
                                 if let Some(d) = entry.duration {
                                     ui.label(RichText::new(format_duration(d)).size(12.0).color(palette.text_muted));
                                 }
                             });
-                            cb_resp.rect
+                            (cb_resp.rect, expand_rect)
                         });
-                        let cb_rect = row_resp.inner;
+                        let (cb_rect, expand_rect) = row_resp.inner;
                         let row_rect = row_resp.response.rect;
-                        if row_rect.right() > cb_rect.right() {
+                        let max_x = expand_rect
+                            .map(|r| r.left() - 4.0)
+                            .unwrap_or(row_rect.right());
+                        if max_x > cb_rect.right() {
                             let rest_rect = egui::Rect::from_min_max(
                                 egui::pos2(cb_rect.right(), row_rect.top()),
-                                row_rect.right_bottom(),
+                                egui::pos2(max_x, row_rect.bottom()),
                             );
                             let click_resp = ui
                                 .interact(rest_rect, ui.id().with(("pl_row", entry.index)), egui::Sense::click())

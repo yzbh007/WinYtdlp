@@ -316,6 +316,12 @@ impl WinYtdlpApp {
                         }
                     }
                 }
+                EngineEvent::TaskThumbnailUpdated { task_id, thumbnail } => {
+                    if let Some(task) = self.tasks.iter_mut().find(|t| t.id == task_id) {
+                        task.thumbnail = Some(thumbnail);
+                        self.persist_queue_now();
+                    }
+                }
                 EngineEvent::Worker(wev) => {
                     self.handle_worker_event(wev);
                 }
@@ -538,6 +544,11 @@ impl WinYtdlpApp {
     }
 
     fn start_probe(&mut self, url: String) {
+        self.probe_state.probe_history.clear();
+        self.start_probe_inner(url);
+    }
+
+    fn start_probe_inner(&mut self, url: String) {
         let is_new_url = self
             .probe_state
             .probed_info
@@ -575,7 +586,7 @@ impl WinYtdlpApp {
         thumbnail: Option<String>,
         is_live: bool,
         options: DownloadOptions,
-    ) {
+    ) -> Option<uuid::Uuid> {
         let engine_kind = if self.binaries.ytdlp_path.is_some() {
             EngineKind::YtDlp
         } else if looks_like_direct_media_url(&url) {
@@ -583,7 +594,7 @@ impl WinYtdlpApp {
         } else {
             self.show_toast_kind(ToastKind::Warn, "未检测到 yt-dlp.exe，请前往「内核与历史」一键安装");
             self.tab = AppTab::Toolbox;
-            return;
+            return None;
         };
 
         let exe_name = self
@@ -618,6 +629,7 @@ impl WinYtdlpApp {
             self.binaries.ffmpeg_path.clone(),
             is_live,
         );
+        Some(task_id)
     }
 
     fn enqueue_playlist_selected(&mut self, info: VideoInfo, mut options: DownloadOptions) {
@@ -631,21 +643,31 @@ impl WinYtdlpApp {
         for entry in selected {
             let mut entry_opts = options.clone();
             entry_opts.output_template = expand_playlist_template(&entry_opts.output_template, &info, entry.index);
-            let entry_url = if entry.url.starts_with("http://") || entry.url.starts_with("https://") {
+            let has_direct_entry_url = entry.url.starts_with("http://") || entry.url.starts_with("https://");
+            let entry_url = if has_direct_entry_url {
                 entry_opts.playlist_mode = crate::config::PlaylistMode::SingleVideo;
                 entry_opts.playlist_items.clear();
                 entry.url.clone()
             } else {
                 info.webpage_url.clone()
             };
-            self.enqueue_task(
-                entry_url,
+            let needs_entry_thumb = entry.thumbnail.is_none() && has_direct_entry_url;
+            let task_id = self.enqueue_task(
+                entry_url.clone(),
                 format!("#{:02} {}", entry.index, entry.title),
                 info.extractor_key.clone().or(info.extractor.clone()),
                 entry.thumbnail.clone().or_else(|| info.thumbnail.clone()),
                 false,
-                entry_opts,
+                entry_opts.clone(),
             );
+            if needs_entry_thumb && let Some(task_id) = task_id {
+                self.engine.resolve_task_thumbnail(
+                    task_id,
+                    entry_url,
+                    entry_opts,
+                    self.binaries.ytdlp_path.clone(),
+                );
+            }
         }
         self.tab = AppTab::Queue;
         self.show_toast_kind(ToastKind::Success, "已将选中的播放列表条目加入队列");
@@ -949,7 +971,26 @@ impl WinYtdlpApp {
         for act in actions {
             match act {
                 ProbeAction::StartProbe(url) => {
+                    self.probe_state.url_input = url.clone();
                     self.start_probe(url);
+                }
+                ProbeAction::DrillDown(url) => {
+                    if let Some(prev) = self.probe_state.probed_info.clone() {
+                        self.probe_state
+                            .probe_history
+                            .push((self.probe_state.url_input.clone(), prev));
+                    }
+                    self.probe_state.url_input = url.clone();
+                    self.start_probe_inner(url);
+                }
+                ProbeAction::GoBack => {
+                    if let Some((prev_url, prev_info)) = self.probe_state.probe_history.pop() {
+                        self.probe_state.probing = false;
+                        self.probe_state.probe_seq = self.probe_state.probe_seq.wrapping_add(1);
+                        self.probe_state.probe_error = None;
+                        self.probe_state.url_input = prev_url;
+                        self.probe_state.probed_info = Some(prev_info);
+                    }
                 }
                 ProbeAction::EnqueueSingle {
                     url,
