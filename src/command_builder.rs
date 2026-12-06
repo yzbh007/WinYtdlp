@@ -198,6 +198,15 @@ pub fn is_vimeo_url(url: &str) -> bool {
     host_matches_domain(&host, "vimeo.com")
 }
 
+/// Return `true` when `url` points to an Instagram domain.
+pub fn is_instagram_url(url: &str) -> bool {
+    let Some(host) = extract_url_host(url) else {
+        return false;
+    };
+    const INSTAGRAM_DOMAINS: &[&str] = &["instagram.com", "instagr.am"];
+    INSTAGRAM_DOMAINS.iter().any(|d| host_matches_domain(&host, d))
+}
+
 /// Return `true` when `yt-dlp` failed due to YouTube's bot-check login prompt.
 pub fn is_youtube_bot_check_error(err: &str) -> bool {
     let lower = err.to_ascii_lowercase();
@@ -210,6 +219,19 @@ pub fn is_vimeo_login_required_error(err: &str) -> bool {
     lower.contains("only works when logged-in") || (lower.contains("[vimeo]") && lower.contains("logged-in"))
 }
 
+/// Return `true` when `yt-dlp` failed because Instagram requires a logged-in session.
+pub fn is_instagram_login_required_error(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("can't be seen by certain audiences")
+        || (lower.contains("[instagram]")
+            && (lower.contains("login required")
+                || lower.contains("need to log in")
+                || lower.contains("logged in")
+                || lower.contains("use --cookies")
+                || lower.contains("http error 401")
+                || lower.contains("401: unauthorized")))
+}
+
 /// Return `true` when a failed operation without cookies should auto-retry with Firefox cookies.
 pub fn can_auto_retry_with_firefox_cookies(url: &str, err: &str, options: &DownloadOptions) -> bool {
     if options.cookie_browser != CookieBrowser::None || !options.cookies_file.trim().is_empty() {
@@ -217,6 +239,7 @@ pub fn can_auto_retry_with_firefox_cookies(url: &str, err: &str, options: &Downl
     }
     (is_youtube_url(url) && is_youtube_bot_check_error(err))
         || (is_vimeo_url(url) && is_vimeo_login_required_error(err))
+        || (is_instagram_url(url) && is_instagram_login_required_error(err))
 }
 
 /// Append `--js-runtimes <runtime>` for YouTube URLs so `yt-dlp` can solve JS `n`/`sig` challenges
@@ -757,6 +780,42 @@ mod tests {
         assert!(!can_auto_retry_with_firefox_cookies(
             "https://vimeo.com/76979871",
             vimeo_err,
+            &opts,
+        ));
+    }
+
+    #[test]
+    fn detects_instagram_login_required_and_firefox_retry_eligibility() {
+        let ig_err = "ERROR: [Instagram] DXEqBtoDwZ7: This content isn't available to everyone: It can't be seen by certain audiences.";
+        assert!(is_instagram_login_required_error(ig_err));
+        assert!(is_instagram_login_required_error(
+            "ERROR: [Instagram] abc: Requested content is not available, rate-limit reached or login required."
+        ));
+        assert!(is_instagram_login_required_error(
+            "ERROR: [Instagram] DXEqBtoDwZ7: Video info extraction failed: HTTP Error 401: Unauthorized (caused by <HTTPError 401: Unauthorized>)"
+        ));
+        assert!(!is_instagram_login_required_error("HTTP Error 404: Not Found"));
+
+        assert!(is_instagram_url("https://www.instagram.com/reel/DXEqBtoDwZ7/"));
+        assert!(is_instagram_url("https://instagr.am/p/abc/"));
+        assert!(!is_instagram_url("https://notinstagram.com/reel/abc/"));
+
+        let mut opts = DownloadOptions::default();
+        assert!(can_auto_retry_with_firefox_cookies(
+            "https://www.instagram.com/reel/DXEqBtoDwZ7/",
+            ig_err,
+            &opts,
+        ));
+        assert!(!can_auto_retry_with_firefox_cookies(
+            "https://www.youtube.com/watch?v=4jmeBMNdhlw",
+            ig_err,
+            &opts,
+        ));
+
+        opts.cookie_browser = CookieBrowser::Firefox;
+        assert!(!can_auto_retry_with_firefox_cookies(
+            "https://www.instagram.com/reel/DXEqBtoDwZ7/",
+            ig_err,
             &opts,
         ));
     }

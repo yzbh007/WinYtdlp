@@ -6,8 +6,8 @@ use std::sync::OnceLock;
 use tokio::process::Command;
 
 use crate::command_builder::{
-    append_youtube_js_runtime_args, build_probe_args, is_vimeo_login_required_error, is_vimeo_url,
-    is_youtube_bot_check_error, normalize_url_for_ytdlp,
+    append_youtube_js_runtime_args, build_probe_args, is_instagram_login_required_error,
+    is_vimeo_login_required_error, is_vimeo_url, is_youtube_bot_check_error, normalize_url_for_ytdlp,
 };
 use crate::config::DownloadOptions;
 use crate::engine::binary_mgr::{configure_subprocess, managed_bin_dir};
@@ -145,6 +145,7 @@ const DRM_PROTECTED_PREFIX: &str =
     "受数字版权加密保护，无法直接下载（若该视频有其他未加密清晰度，可尝试更换格式后再试）";
 const YOUTUBE_BOT_LOGIN_PREFIX: &str = "请先用 Firefox 登录 www.youtube.com 后再试";
 const VIMEO_LOGIN_PREFIX: &str = "请先用 Firefox 登录 vimeo.com 后再试";
+const INSTAGRAM_LOGIN_PREFIX: &str = "请先用 Firefox 登录 www.instagram.com 后再试";
 const VIDEO_UNAVAILABLE_PREFIX: &str = "该视频已失效、被删除或设为私密，无法获取";
 
 fn with_chinese_prefix(primary_err: &str, prefix: &str) -> String {
@@ -167,6 +168,10 @@ pub fn format_ytdlp_primary_error(primary_err: &str, context: &str) -> String {
 
     if is_vimeo_login_required_error(context) {
         return with_chinese_prefix(primary_err, VIMEO_LOGIN_PREFIX);
+    }
+
+    if is_instagram_login_required_error(context) {
+        return with_chinese_prefix(primary_err, INSTAGRAM_LOGIN_PREFIX);
     }
 
     if lower.contains("drm protected") {
@@ -1699,6 +1704,18 @@ You might want to use a VPN or a proxy server (with --proxy) to workaround.\n";
         assert!(crate::command_builder::can_auto_retry_with_firefox_cookies(
             "https://www.youtube.com/watch?v=abc",
             &formatted_yt,
+            &DownloadOptions::default(),
+        ));
+
+        let ig_err = "ERROR: [Instagram] DXEqBtoDwZ7: This content isn't available to everyone: It can't be seen by certain audiences.";
+        let formatted_ig = format_ytdlp_stderr_error(ig_err, Some(1));
+        assert_eq!(
+            formatted_ig,
+            format!("请先用 Firefox 登录 www.instagram.com 后再试\n{ig_err}")
+        );
+        assert!(crate::command_builder::can_auto_retry_with_firefox_cookies(
+            "https://www.instagram.com/reel/DXEqBtoDwZ7/",
+            &formatted_ig,
             &DownloadOptions::default(),
         ));
     }

@@ -14,7 +14,8 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
 use crate::command_builder::{
-    build_download_args, can_auto_retry_with_firefox_cookies, format_command_preview, is_vimeo_url,
+    build_download_args, can_auto_retry_with_firefox_cookies, format_command_preview, is_instagram_url,
+    is_vimeo_url,
 };
 use crate::config::{AppConfig, CookieBrowser, DownloadOptions, QualityPreset, SavedPreset};
 use crate::engine::downloader::{WorkerEvent, cleanup_task_temp_dir};
@@ -408,6 +409,8 @@ impl WinYtdlpApp {
                             task.progress.stage_label = "使用 Firefox Cookie 重试中...".to_string();
                             let retry_reason = if is_vimeo_url(&task.url) {
                                 "检测到 Vimeo 需要登录态，自动追加 --cookies-from-browser firefox 重试"
+                            } else if is_instagram_url(&task.url) {
+                                "检测到 Instagram 需要登录态，自动追加 --cookies-from-browser firefox 重试"
                             } else {
                                 "检测到 YouTube 人机验证，自动追加 --cookies-from-browser firefox 重试"
                             };
