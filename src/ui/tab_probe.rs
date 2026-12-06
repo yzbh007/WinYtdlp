@@ -587,11 +587,8 @@ pub fn render_probe_tab(
             .order(egui::Order::Foreground)
             .show(&ctx, |ui| {
                 let resp = ui.allocate_rect(screen_rect, egui::Sense::click());
-                ui.painter().rect_filled(
-                    screen_rect,
-                    CornerRadius::ZERO,
-                    egui::Color32::from_black_alpha(110),
-                );
+                ui.painter()
+                    .rect_filled(screen_rect, CornerRadius::ZERO, egui::Color32::from_black_alpha(110));
                 if resp.clicked() || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
                     state.pending_batch_confirm = None;
                 }
@@ -630,20 +627,15 @@ pub fn render_probe_tab(
                                 ui.add_space(10.0);
                                 ui.add(
                                     egui::Label::new(
-                                        RichText::new(format!(
-                                            "当前共选中 {count} 个任务，是否全部加入下载队列？"
-                                        ))
-                                        .size(14.0)
-                                        .color(palette.text_secondary),
+                                        RichText::new(format!("当前共选中 {count} 个任务，是否全部加入下载队列？"))
+                                            .size(14.0)
+                                            .color(palette.text_secondary),
                                     )
                                     .wrap(),
                                 );
                             });
 
-                        let (sep_rect, _) = ui.allocate_exact_size(
-                            egui::vec2(MODAL_W, 1.0),
-                            egui::Sense::hover(),
-                        );
+                        let (sep_rect, _) = ui.allocate_exact_size(egui::vec2(MODAL_W, 1.0), egui::Sense::hover());
                         ui.painter().hline(
                             sep_rect.x_range(),
                             sep_rect.center().y,
@@ -661,10 +653,7 @@ pub fn render_probe_tab(
                                     {
                                         match pending {
                                             PendingBatchConfirm::Playlist { info, options, .. } => {
-                                                actions.push(ProbeAction::EnqueuePlaylistSelected {
-                                                    info,
-                                                    options,
-                                                });
+                                                actions.push(ProbeAction::EnqueuePlaylistSelected { info, options });
                                             }
                                             PendingBatchConfirm::BatchUrls { urls, options } => {
                                                 for url in urls {
@@ -752,42 +741,57 @@ fn render_probed_info(
                     .as_deref()
                     .map(|thumb| adaptive_thumb_size(ui.ctx(), thumb, max_thumb_size, 88.0))
                     .unwrap_or(max_thumb_size);
-                egui::Frame::NONE
-                    .fill(palette.bg_card_elevated)
-                    .stroke(Stroke::new(1.0_f32, palette.border))
-                    .corner_radius(CornerRadius::same(10))
-                    .show(ui, |ui| {
-                        ui.set_min_size(thumb_size);
-                        ui.set_max_size(thumb_size);
-                        if let Some(thumb) = &info.thumbnail {
-                            ui.add(
-                                egui::Image::from_uri(thumb)
-                                    .fit_to_exact_size(thumb_size)
-                                    .corner_radius(CornerRadius::same(9)),
-                            );
-                        } else {
-                            ui.centered_and_justified(|ui| {
-                                ui.label(
-                                    RichText::new(
-                                        info.extractor_key
-                                            .as_deref()
-                                            .unwrap_or("MEDIA"),
-                                    )
-                                    .size(16.0)
-                                    .strong()
-                                    .color(palette.text_muted),
+                let right_h_id = egui::Id::new(("probe_card_right_h", &info.webpage_url));
+                let prev_right_h = ui
+                    .ctx()
+                    .data_mut(|d| d.get_temp::<f32>(right_h_id))
+                    .unwrap_or(thumb_size.y);
+                let thumb_top_pad = ((prev_right_h - thumb_size.y) * 0.5).max(0.0);
+                let thumb_resp = ui.vertical(|ui| {
+                    ui.set_width(thumb_size.x);
+                    if thumb_top_pad > 0.0 {
+                        ui.add_space(thumb_top_pad);
+                    }
+                    egui::Frame::NONE
+                        .fill(palette.bg_card_elevated)
+                        .stroke(Stroke::new(1.0_f32, palette.border))
+                        .corner_radius(CornerRadius::same(10))
+                        .show(ui, |ui| {
+                            ui.set_min_size(thumb_size);
+                            ui.set_max_size(thumb_size);
+                            if let Some(thumb) = &info.thumbnail {
+                                ui.add(
+                                    egui::Image::from_uri(thumb)
+                                        .fit_to_exact_size(thumb_size)
+                                        .corner_radius(CornerRadius::same(9)),
                                 );
-                            });
-                        }
-                    });
+                            } else {
+                                ui.centered_and_justified(|ui| {
+                                    ui.label(
+                                        RichText::new(
+                                            info.extractor_key
+                                                .as_deref()
+                                                .unwrap_or("MEDIA"),
+                                        )
+                                        .size(16.0)
+                                        .strong()
+                                        .color(palette.text_muted),
+                                    );
+                                });
+                            }
+                        })
+                });
+                let thumb_bottom = thumb_resp.inner.response.rect.bottom();
 
                 ui.add_space(12.0);
 
                 let right_w =
                     (inner_w - thumb_size.x - 12.0 - ui.spacing().item_spacing.x * 2.0).max(160.0);
-                ui.vertical(|ui| {
+                let right_resp = ui.vertical(|ui| {
                     ui.set_width(right_w);
                     ui.set_max_width(right_w);
+                    ui.set_min_height(thumb_size.y);
+                    ui.spacing_mut().item_spacing.y = 6.0;
                     ui.add(
                         egui::Label::new(
                             RichText::new(&info.title)
@@ -797,7 +801,6 @@ fn render_probed_info(
                         )
                         .wrap(),
                     );
-                ui.add_space(2.0);
 
                 ui.horizontal_wrapped(|ui| {
                     if let Some(ext) = info.extractor_key.as_deref().or(info.extractor.as_deref()) {
@@ -857,35 +860,47 @@ fn render_probed_info(
                     }
                 });
 
-                ui.add_space(4.0);
+                let has_meta_line = info.uploader.as_deref().or(info.channel.as_deref()).is_some()
+                    || info.view_count.is_some()
+                    || !info.subtitle_languages().is_empty();
+                if has_meta_line {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().interact_size.y = 18.0;
+                        if let Some(up) = info.uploader.as_deref().or(info.channel.as_deref()) {
+                            ui.label(
+                                RichText::new(format!("作者: {up}"))
+                                    .size(12.5)
+                                    .color(palette.text_secondary),
+                            );
+                        }
+                        if let Some(views) = info.view_count {
+                            ui.label(
+                                RichText::new(format!("• 播放量: {}", format_view_count(views)))
+                                    .size(12.5)
+                                    .color(palette.text_muted),
+                            );
+                        }
+                        let sub_langs = info.subtitle_languages();
+                        if !sub_langs.is_empty() {
+                            let summary = format_subtitle_summary(&sub_langs);
+                            ui.label(
+                                RichText::new(format!("• 可用字幕: {summary}"))
+                                    .size(12.5)
+                                    .color(palette.text_muted),
+                            );
+                        }
+                    });
+                }
 
-                ui.horizontal_wrapped(|ui| {
-                    if let Some(up) = info.uploader.as_deref().or(info.channel.as_deref()) {
-                        ui.label(
-                            RichText::new(format!("作者: {up}"))
-                                .size(12.5)
-                                .color(palette.text_secondary),
-                        );
-                    }
-                    if let Some(views) = info.view_count {
-                        ui.label(
-                            RichText::new(format!("• 播放量: {}", format_view_count(views)))
-                                .size(12.5)
-                                .color(palette.text_muted),
-                        );
-                    }
-                    let sub_langs = info.subtitle_languages();
-                    if !sub_langs.is_empty() {
-                        let summary = format_subtitle_summary(&sub_langs);
-                        ui.label(
-                            RichText::new(format!("• 可用字幕: {summary}"))
-                                .size(12.5)
-                                .color(palette.text_muted),
-                        );
-                    }
-                });
-
-                ui.add_space(6.0);
+                let bottom_block_h = if video_only_without_audio.is_some() {
+                    82.0
+                } else {
+                    32.0
+                };
+                let bottom_gap = (thumb_bottom - ui.cursor().top() - bottom_block_h).max(0.0);
+                if bottom_gap > 0.0 {
+                    ui.add_space(bottom_gap);
+                }
 
                 ui.horizontal_wrapped(|ui| {
                     let plan_summary = if options.quality_preset == QualityPreset::CustomFormat {
@@ -964,6 +979,11 @@ fn render_probed_info(
                         });
                 }
             });
+                let actual_right_h = right_resp.response.rect.height();
+                if (actual_right_h - prev_right_h).abs() > 0.5 {
+                    ui.ctx().data_mut(|d| d.insert_temp(right_h_id, actual_right_h));
+                    ui.ctx().request_repaint();
+                }
         });
     });
     });
