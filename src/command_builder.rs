@@ -208,6 +208,14 @@ pub fn is_vimeo_url(url: &str) -> bool {
     host_matches_domain(&host, "vimeo.com")
 }
 
+/// Return `true` when `url` points to a Bandcamp domain (including `<user>.bandcamp.com`).
+pub fn is_bandcamp_url(url: &str) -> bool {
+    let Some(host) = extract_url_host(url) else {
+        return false;
+    };
+    host_matches_domain(&host, "bandcamp.com")
+}
+
 /// Return `true` when `url` points to an Instagram domain.
 pub fn is_instagram_url(url: &str) -> bool {
     let Some(host) = extract_url_host(url) else {
@@ -304,9 +312,7 @@ fn append_format_args(args: &mut Vec<String>, options: &DownloadOptions) {
         }
         QualityPreset::Compat1080p => {
             args.push("-f".to_string());
-            args.push(
-                "bv*[height=1080][vcodec~='^(avc|h264)']+ba[acodec^=mp4a]/bv*[height=1080][vcodec~='^(avc|h264)']+ba[acodec=aac]/bv*[height=1080][vcodec~='^(avc|h264)']+ba[ext=m4a]/bv*[height=1080][vcodec~='^(avc|h264)']+ba[ext=mp4]/b[height=1080][vcodec~='^(avc|h264)'][acodec^=mp4a]/b[height=1080][vcodec~='^(avc|h264)'][acodec=aac]/b[height=1080][vcodec~='^(avc|h264)'][ext=mp4]/bv*[height=1080][ext=mp4]+ba[ext=m4a]/bv*[height=1080]+ba/b[height=1080][ext=mp4]/b[height=1080]/bv*[height<=1080][vcodec~='^(avc|h264)']+ba[acodec^=mp4a]/bv*[height<=1080][vcodec~='^(avc|h264)']+ba[acodec=aac]/bv*[height<=1080][vcodec~='^(avc|h264)']+ba[ext=m4a]/bv*[height<=1080][vcodec~='^(avc|h264)']+ba[ext=mp4]/b[height<=1080][vcodec~='^(avc|h264)'][acodec^=mp4a]/b[height<=1080][vcodec~='^(avc|h264)'][acodec=aac]/b[height<=1080][vcodec~='^(avc|h264)'][ext=mp4]/bv*[height<=1080][ext=mp4]+ba[ext=m4a]/bv*[height<=1080]+ba/b[height<=1080][ext=mp4]/b[height<=1080]".to_string(),
-            );
+            args.push(compat_1080p_format_expr());
             args.push("--merge-output-format".to_string());
             args.push("mp4".to_string());
             args.push("--remux-video".to_string());
@@ -377,6 +383,34 @@ fn append_format_args(args: &mut Vec<String>, options: &DownloadOptions) {
             }
         }
     }
+}
+
+/// Build a `-f` format selector for 1080p MP4 compatibility across both
+/// landscape (`height<=1080`) and vertical (`width<=1080`) videos, with an
+/// unconstrained H.264/MP4 fallback when no stream matches the cap.
+fn compat_1080p_format_expr() -> String {
+    let filters = [
+        "[height=1080]",
+        "[width=1080][height>1080]",
+        "[height<=1080]",
+        "[width<=1080]",
+        "",
+    ];
+    let mut branches = Vec::with_capacity(filters.len() * 11);
+    for f in filters {
+        branches.push(format!("bv*{f}[vcodec~='^(avc|h264)']+ba[acodec^=mp4a]"));
+        branches.push(format!("bv*{f}[vcodec~='^(avc|h264)']+ba[acodec=aac]"));
+        branches.push(format!("bv*{f}[vcodec~='^(avc|h264)']+ba[ext=m4a]"));
+        branches.push(format!("bv*{f}[vcodec~='^(avc|h264)']+ba[ext=mp4]"));
+        branches.push(format!("b{f}[vcodec~='^(avc|h264)'][acodec^=mp4a]"));
+        branches.push(format!("b{f}[vcodec~='^(avc|h264)'][acodec=aac]"));
+        branches.push(format!("b{f}[vcodec~='^(avc|h264)'][ext=mp4]"));
+        branches.push(format!("bv*{f}[ext=mp4]+ba[ext=m4a]"));
+        branches.push(format!("bv*{f}+ba"));
+        branches.push(format!("b{f}[ext=mp4]"));
+        branches.push(format!("b{f}"));
+    }
+    branches.join("/")
 }
 
 fn append_output_args(args: &mut Vec<String>, options: &DownloadOptions, url: &str) {
@@ -870,7 +904,10 @@ mod tests {
         let expr = &args[pos + 1];
         assert!(expr.starts_with("bv*[height=1080][vcodec~='^(avc|h264)']"));
         assert!(expr.contains("/b[height=1080][ext=mp4]/b[height=1080]/"));
-        assert!(expr.ends_with("/b[height<=1080][ext=mp4]/b[height<=1080]"));
+        assert!(expr.contains("/bv*[width=1080][height>1080][vcodec~='^(avc|h264)']"));
+        assert!(expr.contains("/b[height<=1080][ext=mp4]/b[height<=1080]/"));
+        assert!(expr.contains("/b[width<=1080][ext=mp4]/b[width<=1080]/"));
+        assert!(expr.ends_with("/b[ext=mp4]/b"));
 
         let out_pos = args.iter().position(|a| a == "-o").expect("missing -o flag");
         assert_eq!(args[out_pos + 1], "%(title)s [%(id)s].%(ext)s");
