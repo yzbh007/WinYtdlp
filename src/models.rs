@@ -37,7 +37,6 @@ pub enum TaskStatus {
         temp_path: Option<PathBuf>,
     },
     Failed(String),
-    Cancelled,
 }
 
 impl TaskStatus {
@@ -45,13 +44,6 @@ impl TaskStatus {
         matches!(
             self,
             TaskStatus::Probing | TaskStatus::Downloading | TaskStatus::PostProcessing(_)
-        )
-    }
-
-    pub fn is_terminal(&self) -> bool {
-        matches!(
-            self,
-            TaskStatus::Completed | TaskStatus::FileLocked { .. } | TaskStatus::Failed(_) | TaskStatus::Cancelled
         )
     }
 
@@ -65,7 +57,6 @@ impl TaskStatus {
             TaskStatus::Completed => "已完成".to_string(),
             TaskStatus::FileLocked { .. } => "文件被占用".to_string(),
             TaskStatus::Failed(_) => "下载失败".to_string(),
-            TaskStatus::Cancelled => "已取消".to_string(),
         }
     }
 }
@@ -714,6 +705,7 @@ impl DownloadTask {
 }
 
 /// Persisted download history entry in SQLite.
+#[cfg(test)]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HistoryRecord {
     pub id: String,
@@ -853,6 +845,7 @@ pub fn format_subtitle_summary(langs: &[String]) -> String {
     format!("{preview} (共 {} 种)", langs.len())
 }
 
+#[allow(dead_code)]
 pub fn format_timestamp_local(raw: &str) -> String {
     if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(raw) {
         return dt.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M:%S").to_string();

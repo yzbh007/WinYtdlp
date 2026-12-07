@@ -20,8 +20,8 @@ pub enum QueueAction {
     PauseAll,
     ResumeAllPaused,
     RetryAllFailed,
-    CancelAll,
-    ClearCompleted,
+    RefreshCompleted,
+    ClearAllCompleted,
     CopyUrl(String),
     CopyError(String),
     CopyCommand(String),
@@ -31,9 +31,24 @@ pub enum QueueAction {
     ConcurrencyChanged(usize),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum QueueSubTab {
+    #[default]
+    Downloading,
+    Completed,
+}
+
+#[derive(Default)]
+pub struct QueueTabState {
+    pub sub_tab: QueueSubTab,
+    pub downloading_search: String,
+    pub completed_search: String,
+}
+
 pub fn render_queue_tab(
     ui: &mut egui::Ui,
     palette: Palette,
+    state: &mut QueueTabState,
     tasks: &mut [DownloadTask],
     max_concurrent: &mut usize,
     speed_history: &VecDeque<f64>,
@@ -51,32 +66,22 @@ pub fn render_queue_tab(
         .iter()
         .filter(|t| matches!(t.status, TaskStatus::Completed))
         .count();
-    let cancelled_count = tasks
-        .iter()
-        .filter(|t| matches!(t.status, TaskStatus::Cancelled))
-        .count();
+    let downloading_tab_count = tasks.len().saturating_sub(done_count);
     let total_speed: f64 = tasks
         .iter()
         .filter(|t| t.status.is_active())
         .filter_map(|t| t.progress.speed_bytes_per_sec)
         .sum();
 
-    // 1. Compact Telemetry + Bandwidth Chart Card
+    // 1. Fixed Top Telemetry + Bandwidth Chart Card (stays pinned while scrolling)
     card_frame(palette).show(ui, |ui| {
-        let mut chip_items: Vec<(&str, String, Color32)> = vec![
+        let chip_items: [(&str, String, Color32); 5] = [
             ("进行中", active_count.to_string(), palette.accent),
             ("排队中", queued_count.to_string(), palette.warning),
+            ("已暂停", paused_count.to_string(), palette.warning),
+            ("失败", failed_count.to_string(), palette.danger),
             ("已完成", done_count.to_string(), palette.success),
         ];
-        if paused_count > 0 {
-            chip_items.push(("已暂停", paused_count.to_string(), palette.warning));
-        }
-        if failed_count > 0 {
-            chip_items.push(("失败", failed_count.to_string(), palette.danger));
-        }
-        if cancelled_count > 0 {
-            chip_items.push(("已取消", cancelled_count.to_string(), palette.text_muted));
-        }
 
         let row_w = ui.available_width();
         let chip_spacing = 6.0;
@@ -173,62 +178,197 @@ pub fn render_queue_tab(
 
             speed_sparkline(ui, palette, speed_history);
         });
-
-        ui.add_space(8.0);
-        ui.horizontal_wrapped(|ui| {
-            let can_pause_all = tasks
-                .iter()
-                .any(|t| t.status.is_active() || matches!(t.status, TaskStatus::Queued));
-            let can_resume_paused = tasks.iter().any(|t| matches!(t.status, TaskStatus::Paused));
-            let can_retry_failed = tasks.iter().any(|t| matches!(t.status, TaskStatus::Failed(_)));
-            let can_cancel_all = tasks.iter().any(|t| {
-                t.status.is_active() || matches!(t.status, TaskStatus::Queued | TaskStatus::Paused)
-            });
-            let can_clear_completed = tasks.iter().any(|t| t.status.is_terminal());
-
-            if secondary_button_enabled(ui, palette, "全部暂停", can_pause_all).clicked() {
-                actions.push(QueueAction::PauseAll);
-            }
-            if secondary_button_enabled(ui, palette, "全部继续", can_resume_paused).clicked() {
-                actions.push(QueueAction::ResumeAllPaused);
-            }
-            if secondary_button_enabled(ui, palette, "全部重试失败", can_retry_failed).clicked() {
-                actions.push(QueueAction::RetryAllFailed);
-            }
-            if danger_button_enabled(ui, palette, "全部取消", can_cancel_all).clicked() {
-                actions.push(QueueAction::CancelAll);
-            }
-            if danger_button_enabled(ui, palette, "清理已完成/已取消", can_clear_completed).clicked() {
-                actions.push(QueueAction::ClearCompleted);
-            }
-        });
     });
 
     ui.add_space(10.0);
 
-    // 2. Tasks List
-    if tasks.is_empty() {
-        elevated_card_frame(palette).show(ui, |ui| {
-            ui.vertical_centered(|ui| {
-                ui.add_space(24.0);
-                ui.label(
-                    RichText::new("当前下载队列为空")
-                        .size(15.0)
-                        .strong()
-                        .color(palette.text_secondary),
-                );
-                ui.label(
-                    RichText::new("请在「新建与解析」页粘贴视频链接并加入下载队列")
-                        .size(12.5)
-                        .color(palette.text_muted),
-                );
-                ui.add_space(24.0);
-            });
+    // 2. Fixed Sub-Tab Bar ("下载中" / "已完成") + Per-Tab Search & Action Toolbar
+    card_frame(palette).show(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            if sub_tab_button(
+                ui,
+                palette,
+                &format!("下载中 ({downloading_tab_count})"),
+                state.sub_tab == QueueSubTab::Downloading,
+            ) {
+                state.sub_tab = QueueSubTab::Downloading;
+            }
+            if sub_tab_button(
+                ui,
+                palette,
+                &format!("已完成 ({done_count})"),
+                state.sub_tab == QueueSubTab::Completed,
+            ) {
+                state.sub_tab = QueueSubTab::Completed;
+            }
         });
-        return actions;
+
+        ui.add_space(8.0);
+        ui.separator();
+        ui.add_space(8.0);
+
+        let avail_w = ui.available_width();
+        let search_w = 240.0_f32.min((avail_w * 0.45).max(160.0));
+        match state.sub_tab {
+            QueueSubTab::Downloading => {
+                let can_pause_all = tasks
+                    .iter()
+                    .any(|t| t.status.is_active() || matches!(t.status, TaskStatus::Queued));
+                let can_resume_paused = tasks.iter().any(|t| matches!(t.status, TaskStatus::Paused));
+                let can_retry_failed = tasks.iter().any(|t| matches!(t.status, TaskStatus::Failed(_)));
+
+                let render_search = |ui: &mut egui::Ui, search: &mut String, width: f32| {
+                    ui.add_sized(
+                        [width, 32.0],
+                        egui::TextEdit::singleline(search)
+                            .vertical_align(egui::Align::Center)
+                            .margin(egui::Margin::symmetric(10, 6))
+                            .hint_text("按标题或 URL 搜索..."),
+                    );
+                };
+                let render_actions_rtl = |ui: &mut egui::Ui, actions: &mut Vec<QueueAction>| {
+                    if secondary_button_enabled(ui, palette, "全部重试", can_retry_failed).clicked() {
+                        actions.push(QueueAction::RetryAllFailed);
+                    }
+                    if secondary_button_enabled(ui, palette, "全部继续", can_resume_paused).clicked() {
+                        actions.push(QueueAction::ResumeAllPaused);
+                    }
+                    if secondary_button_enabled(ui, palette, "全部暂停", can_pause_all).clicked() {
+                        actions.push(QueueAction::PauseAll);
+                    }
+                };
+
+                if avail_w >= 540.0 {
+                    ui.horizontal(|ui| {
+                        render_search(ui, &mut state.downloading_search, search_w);
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            render_actions_rtl(ui, &mut actions);
+                        });
+                    });
+                } else {
+                    render_search(ui, &mut state.downloading_search, avail_w);
+                    ui.add_space(6.0);
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(avail_w, 32.0),
+                        egui::Layout::right_to_left(egui::Align::Center),
+                        |ui| {
+                            render_actions_rtl(ui, &mut actions);
+                        },
+                    );
+                }
+            }
+            QueueSubTab::Completed => {
+                let has_completed = done_count > 0;
+                let render_search = |ui: &mut egui::Ui, search: &mut String, width: f32| {
+                    ui.add_sized(
+                        [width, 32.0],
+                        egui::TextEdit::singleline(search)
+                            .vertical_align(egui::Align::Center)
+                            .margin(egui::Margin::symmetric(10, 6))
+                            .hint_text("按标题或 URL 搜索..."),
+                    );
+                };
+                let render_actions_rtl = |ui: &mut egui::Ui, actions: &mut Vec<QueueAction>| {
+                    if danger_button_enabled(ui, palette, "清空全部", has_completed).clicked() {
+                        actions.push(QueueAction::ClearAllCompleted);
+                    }
+                    if secondary_button(ui, palette, "刷新").clicked() {
+                        actions.push(QueueAction::RefreshCompleted);
+                    }
+                };
+
+                if avail_w >= 440.0 {
+                    ui.horizontal(|ui| {
+                        render_search(ui, &mut state.completed_search, search_w);
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            render_actions_rtl(ui, &mut actions);
+                        });
+                    });
+                } else {
+                    render_search(ui, &mut state.completed_search, avail_w);
+                    ui.add_space(6.0);
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(avail_w, 32.0),
+                        egui::Layout::right_to_left(egui::Align::Center),
+                        |ui| {
+                            render_actions_rtl(ui, &mut actions);
+                        },
+                    );
+                }
+            }
+        }
+    });
+
+    ui.add_space(10.0);
+
+    // 3. Scrollable Tasks List for the active sub-tab
+    let active_query = match state.sub_tab {
+        QueueSubTab::Downloading => state.downloading_search.trim().to_ascii_lowercase(),
+        QueueSubTab::Completed => state.completed_search.trim().to_ascii_lowercase(),
+    };
+
+    let mut visible_indices: Vec<usize> = tasks
+        .iter()
+        .enumerate()
+        .filter(|(_, task)| {
+            let in_tab = match state.sub_tab {
+                QueueSubTab::Downloading => !matches!(task.status, TaskStatus::Completed),
+                QueueSubTab::Completed => matches!(task.status, TaskStatus::Completed),
+            };
+            if !in_tab {
+                return false;
+            }
+            active_query.is_empty()
+                || task.title.to_ascii_lowercase().contains(&active_query)
+                || task.url.to_ascii_lowercase().contains(&active_query)
+        })
+        .map(|(idx, _)| idx)
+        .collect();
+
+    if state.sub_tab == QueueSubTab::Completed {
+        // Most recently completed at top, earliest completed at bottom.
+        visible_indices.sort_by(|&a, &b| {
+            let ta = tasks[a].completed_at.unwrap_or(tasks[a].created_at);
+            let tb = tasks[b].completed_at.unwrap_or(tasks[b].created_at);
+            tb.cmp(&ta)
+        });
     }
 
-    for task in tasks.iter_mut() {
+    egui::ScrollArea::vertical()
+        .auto_shrink([false, false])
+        .id_salt(("queue_tasks_scroll", state.sub_tab))
+        .show(ui, |ui| {
+            if visible_indices.is_empty() {
+                elevated_card_frame(palette).show(ui, |ui| {
+                    ui.vertical_centered(|ui| {
+                        ui.add_space(24.0);
+                        let (title, subtitle) = if !active_query.is_empty() {
+                            ("暂无匹配的下载记录", "请尝试修改或清空上方检索关键字")
+                        } else if state.sub_tab == QueueSubTab::Downloading {
+                            ("当前没有下载中的任务", "请在「新建与解析」页粘贴视频链接并加入下载队列")
+                        } else {
+                            ("暂无已完成的下载记录", "任务下载完成后会自动移动到此处")
+                        };
+                        ui.label(
+                            RichText::new(title)
+                                .size(15.0)
+                                .strong()
+                                .color(palette.text_secondary),
+                        );
+                        ui.label(
+                            RichText::new(subtitle)
+                                .size(12.5)
+                                .color(palette.text_muted),
+                        );
+                        ui.add_space(24.0);
+                    });
+                });
+                return;
+            }
+
+            for idx in visible_indices {
+                let task = &mut tasks[idx];
         card_frame(palette).show(ui, |ui| {
             let card_w = ui.available_width();
             ui.set_width(card_w);
@@ -357,7 +497,7 @@ pub fn render_queue_tab(
                 TaskStatus::Completed => palette.success,
                 TaskStatus::Failed(_) => palette.danger,
                 TaskStatus::FileLocked { .. } => palette.warning,
-                TaskStatus::Paused | TaskStatus::Cancelled => palette.warning,
+                TaskStatus::Paused => palette.warning,
                 TaskStatus::PostProcessing(_) => palette.indigo,
                 _ => palette.accent,
             };
@@ -474,7 +614,7 @@ pub fn render_queue_tab(
                             actions.push(QueueAction::Pause(task.id));
                         }
                     }
-                    TaskStatus::Paused | TaskStatus::Failed(_) | TaskStatus::Cancelled => {
+                    TaskStatus::Paused | TaskStatus::Failed(_) => {
                         if danger_button(ui, palette, "移除").clicked() {
                             actions.push(QueueAction::Remove(task.id));
                         }
@@ -694,9 +834,32 @@ pub fn render_queue_tab(
             }
         });
         ui.add_space(8.0);
-    }
+            }
+        });
 
     actions
+}
+
+fn sub_tab_button(ui: &mut egui::Ui, palette: Palette, label: &str, selected: bool) -> bool {
+    let fill = if selected {
+        palette.accent_soft
+    } else {
+        palette.bg_card_elevated
+    };
+    let stroke = if selected {
+        Stroke::new(1.2_f32, palette.accent)
+    } else {
+        Stroke::new(1.0_f32, palette.border)
+    };
+    let text_col = if selected { palette.accent } else { palette.text_primary };
+    let btn = egui::Button::new(RichText::new(label).size(13.5).strong().color(text_col))
+        .fill(fill)
+        .stroke(stroke)
+        .corner_radius(CornerRadius::same(8))
+        .min_size(egui::Vec2::new(112.0, 32.0));
+    ui.add(btn)
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .clicked()
 }
 
 fn kpi_chip(ui: &mut egui::Ui, palette: Palette, label: &str, value: &str, accent: Color32) {
@@ -723,6 +886,5 @@ fn status_colors(status: &TaskStatus, palette: Palette) -> (Color32, Color32) {
         TaskStatus::Completed => (palette.success, palette.success.gamma_multiply(0.16)),
         TaskStatus::FileLocked { .. } => (palette.warning, palette.warning.gamma_multiply(0.16)),
         TaskStatus::Failed(_) => (palette.danger, palette.danger.gamma_multiply(0.16)),
-        TaskStatus::Cancelled => (palette.text_muted, palette.bg_card_elevated),
     }
 }

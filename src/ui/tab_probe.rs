@@ -380,7 +380,7 @@ pub fn render_probe_tab(
                         .size(12.5)
                         .color(palette.text_secondary),
                 );
-                if secondary_button(ui, palette, "前往内核与历史安装").clicked() {
+                if secondary_button(ui, palette, "前往内核与环境安装").clicked() {
                     actions.push(ProbeAction::OpenToolbox);
                 }
             });

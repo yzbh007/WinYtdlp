@@ -89,7 +89,7 @@ pub async fn run_download_job(job: DownloadJob, tx: mpsc::UnboundedSender<Worker
                     task_id: job.task_id,
                     final_path: None,
                     file_size: None,
-                    error: Some("未找到 yt-dlp.exe，请先在【内核与历史】一键安装内核".to_string()),
+                    error: Some("未找到 yt-dlp.exe，请先在【内核与环境】一键安装内核".to_string()),
                     was_paused: false,
                     was_cancelled: false,
                 });
@@ -238,12 +238,28 @@ pub fn task_temp_dir(save_dir: &Path, task_id: Uuid) -> PathBuf {
 pub fn cleanup_task_temp_dir(save_dir: &Path, task_id: Uuid) {
     let dir = task_temp_dir(save_dir, task_id);
     if dir.exists() {
-        let _ = std::fs::remove_dir_all(&dir);
+        for attempt in 0..4 {
+            match std::fs::remove_dir_all(&dir) {
+                Ok(()) => break,
+                Err(_) if attempt < 3 => std::thread::sleep(Duration::from_millis(50)),
+                Err(_) => break,
+            }
+        }
     }
     let root = save_dir.join(TEMP_ROOT_NAME);
     if root.exists() {
         // Only removes the hidden temp root once no active/paused task folders remain.
         let _ = std::fs::remove_dir(&root);
+    }
+}
+
+fn cleanup_partial_output_files(path: &Path) {
+    let raw = path.to_string_lossy();
+    for suffix in [".part", ".ytdl"] {
+        let candidate = PathBuf::from(format!("{raw}{suffix}"));
+        if candidate.exists() {
+            let _ = std::fs::remove_file(&candidate);
+        }
     }
 }
 
@@ -643,9 +659,20 @@ async fn run_ytdlp_once(
                 });
             }
         }
+        if was_cancelled {
+            for sidecar in &downloaded_sidecar_paths {
+                let _ = std::fs::remove_file(sidecar);
+            }
+            if let Some(ref p) = detected_output_path {
+                cleanup_partial_output_files(p);
+            }
+            if let Some(ref p) = tentative_output_path {
+                cleanup_partial_output_files(p);
+            }
+        }
         let _ = tx.send(WorkerEvent::Finished {
             task_id: job.task_id,
-            final_path: detected_output_path,
+            final_path: if was_cancelled { None } else { detected_output_path },
             file_size: None,
             error: None,
             was_paused,
@@ -1059,10 +1086,16 @@ async fn run_native_http(job: &DownloadJob, tx: &mpsc::UnboundedSender<WorkerEve
         tokio::select! {
             _ = job.cancel_token.cancelled() => {
                 let was_paused = job.pause_flag.load(Ordering::SeqCst);
-                let _ = file.flush().await;
+                if was_paused {
+                    let _ = file.flush().await;
+                }
+                drop(file);
+                if !was_paused {
+                    let _ = tokio::fs::remove_file(&part_path).await;
+                }
                 let _ = tx.send(WorkerEvent::Finished {
                     task_id: job.task_id,
-                    final_path: Some(part_path),
+                    final_path: if was_paused { Some(part_path) } else { None },
                     file_size: None,
                     error: None,
                     was_paused,

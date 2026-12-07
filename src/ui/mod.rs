@@ -19,18 +19,17 @@ use crate::command_builder::{
 };
 use crate::config::{AppConfig, CookieBrowser, DownloadOptions, QualityPreset, SavedPreset};
 use crate::engine::downloader::{WorkerEvent, cleanup_task_temp_dir};
-use crate::engine::prober::looks_like_direct_media_url;
+use crate::engine::prober::{infer_filename_from_url, looks_like_direct_media_url};
 use crate::engine::{EngineEvent, EngineHandle};
 use crate::models::{
-    BinaryStatus, DownloadTask, EngineKind, HistoryRecord, TaskStatus, VideoInfo, next_available_path,
-    parse_file_lock_error,
+    BinaryStatus, DownloadTask, EngineKind, TaskStatus, VideoInfo, next_available_path, parse_file_lock_error,
 };
 use crate::storage::normalize_restored_task;
 use crate::ui::tab_probe::{ProbeAction, ProbeTabState, render_probe_tab};
-use crate::ui::tab_queue::{QueueAction, render_queue_tab};
+use crate::ui::tab_queue::{QueueAction, QueueSubTab, QueueTabState, render_queue_tab};
 use crate::ui::tab_settings::{SettingsAction, SettingsTabState, render_settings_tab};
 use crate::ui::tab_toolbox::{ToolboxAction, ToolboxTabState, render_toolbox_tab};
-use crate::ui::theme::{Palette, apply_theme, badge, secondary_button};
+use crate::ui::theme::{Palette, apply_theme, secondary_button};
 use crate::ui::toast::{ToastHost, ToastKind, ToastTheme};
 
 
@@ -53,11 +52,11 @@ pub struct WinYtdlpApp {
     event_rx: mpsc::UnboundedReceiver<EngineEvent>,
 
     probe_state: ProbeTabState,
+    queue_state: QueueTabState,
     settings_state: SettingsTabState,
     toolbox_state: ToolboxTabState,
 
     tasks: Vec<DownloadTask>,
-    history: Vec<HistoryRecord>,
     speed_history: VecDeque<f64>,
     last_speed_sample: Instant,
     queue_progress_dirty: bool,
@@ -81,7 +80,6 @@ impl WinYtdlpApp {
         let (engine, event_rx) = EngineHandle::new(config.max_concurrent_downloads).expect("init tokio engine");
         engine.bind_egui_context(ctx.clone());
         engine.detect_binaries(config.custom_ytdlp_path.clone(), config.custom_ffmpeg_path.clone());
-        engine.load_history();
 
         let mut tasks = engine.load_queue_sync();
         let mut normalized_any = false;
@@ -118,10 +116,10 @@ impl WinYtdlpApp {
             engine,
             event_rx,
             probe_state: ProbeTabState::default(),
+            queue_state: QueueTabState::default(),
             settings_state: SettingsTabState::default(),
             toolbox_state: ToolboxTabState::default(),
             tasks,
-            history: Vec::new(),
             speed_history,
             last_speed_sample: Instant::now(),
             queue_progress_dirty: false,
@@ -145,7 +143,7 @@ impl WinYtdlpApp {
                 return false;
             }
             if self.binaries.ytdlp_path.is_none() {
-                self.show_toast_kind(ToastKind::Warn, "未检测到 yt-dlp.exe，请前往「内核与历史」一键安装");
+                self.show_toast_kind(ToastKind::Warn, "未检测到 yt-dlp.exe，请前往「内核与环境」一键安装");
                 self.tab = AppTab::Toolbox;
                 return false;
             }
@@ -325,12 +323,6 @@ impl WinYtdlpApp {
                 EngineEvent::Worker(wev) => {
                     self.handle_worker_event(wev);
                 }
-                EngineEvent::HistoryLoaded(items) => {
-                    self.history = items;
-                }
-                EngineEvent::HistoryError(err) => {
-                    self.show_toast_kind(ToastKind::Error, format!("历史库错误: {err}"));
-                }
             }
         }
     }
@@ -372,7 +364,15 @@ impl WinYtdlpApp {
                 was_paused,
                 was_cancelled,
             } => {
-                let mut record_to_save: Option<HistoryRecord> = None;
+                if was_cancelled {
+                    let before = self.tasks.len();
+                    self.tasks.retain(|t| t.id != task_id);
+                    if self.tasks.len() != before {
+                        self.engine.delete_task_logs(vec![task_id]);
+                        self.persist_queue_now();
+                    }
+                    return;
+                }
                 let mut logs_to_save = None;
                 let mut found = false;
                 if let Some(task) = self.tasks.iter_mut().find(|t| t.id == task_id) {
@@ -386,11 +386,6 @@ impl WinYtdlpApp {
                         task.progress.speed_bytes_per_sec = None;
                         task.progress.eta_seconds = None;
                         task.progress.stage_label = "已暂停（支持断点续传）".to_string();
-                    } else if was_cancelled {
-                        task.status = TaskStatus::Cancelled;
-                        task.progress.speed_bytes_per_sec = None;
-                        task.progress.eta_seconds = None;
-                        task.progress.stage_label = "已取消".to_string();
                     } else if let Some(err) = error {
                         task.progress.speed_bytes_per_sec = None;
                         task.progress.eta_seconds = None;
@@ -447,21 +442,8 @@ impl WinYtdlpApp {
                             if task.output_path.as_ref().is_some_and(|p| !p.exists()) {
                                 task.output_path = None;
                             }
-                            task.status = TaskStatus::Failed(err.clone());
+                            task.status = TaskStatus::Failed(err);
                             task.progress.stage_label = "下载出错".to_string();
-                            record_to_save = Some(HistoryRecord {
-                                id: task.id.to_string(),
-                                url: task.url.clone(),
-                                title: task.title.clone(),
-                                format_summary: task.options.format_summary(),
-                                output_path: task.output_path.as_ref().map(|p| p.to_string_lossy().to_string()),
-                                file_size,
-                                status: "失败".to_string(),
-                                error_message: Some(err),
-                                engine_kind: task.engine_kind.label().to_string(),
-                                created_at: task.created_at.to_rfc3339(),
-                                completed_at: Some(Utc::now().to_rfc3339()),
-                            });
                         }
                     } else {
                         task.status = TaskStatus::Completed;
@@ -470,7 +452,7 @@ impl WinYtdlpApp {
                         task.progress.speed_bytes_per_sec = None;
                         task.progress.eta_seconds = Some(0);
                         let is_skipped = task.progress.stage_label.contains("已跳过");
-                        let mut is_preserved_master = task.progress.stage_label.contains("已保留原始母版");
+                        let is_preserved_master = task.progress.stage_label.contains("已保留原始母版");
                         if !is_skipped && !is_preserved_master {
                             if let Some(expected_ext) = task.options.expected_video_container_ext()
                                 && let Some(actual_ext) = task
@@ -485,7 +467,6 @@ impl WinYtdlpApp {
                                     expected_ext.to_ascii_uppercase(),
                                     actual_ext.to_ascii_lowercase()
                                 );
-                                is_preserved_master = true;
                             } else {
                                 task.progress.stage_label = "已完成".to_string();
                             }
@@ -494,23 +475,6 @@ impl WinYtdlpApp {
                             task.progress.downloaded_bytes = sz;
                             task.progress.total_bytes = Some(sz);
                         }
-                        record_to_save = Some(HistoryRecord {
-                            id: task.id.to_string(),
-                            url: task.url.clone(),
-                            title: task.title.clone(),
-                            format_summary: task.options.format_summary(),
-                            output_path: task.output_path.as_ref().map(|p| p.to_string_lossy().to_string()),
-                            file_size,
-                            status: if is_preserved_master {
-                                "已保留原片".to_string()
-                            } else {
-                                "已完成".to_string()
-                            },
-                            error_message: None,
-                            engine_kind: task.engine_kind.label().to_string(),
-                            created_at: task.created_at.to_rfc3339(),
-                            completed_at: Some(Utc::now().to_rfc3339()),
-                        });
                     }
                     logs_to_save = Some(task.logs.clone());
                 }
@@ -519,9 +483,6 @@ impl WinYtdlpApp {
                     if let Some(logs) = logs_to_save {
                         self.engine.save_task_logs(task_id, logs);
                     }
-                }
-                if let Some(rec) = record_to_save {
-                    self.engine.upsert_history(rec);
                 }
             }
         }
@@ -592,7 +553,7 @@ impl WinYtdlpApp {
         } else if looks_like_direct_media_url(&url) {
             EngineKind::NativeHttp
         } else {
-            self.show_toast_kind(ToastKind::Warn, "未检测到 yt-dlp.exe，请前往「内核与历史」一键安装");
+            self.show_toast_kind(ToastKind::Warn, "未检测到 yt-dlp.exe，请前往「内核与环境」一键安装");
             self.tab = AppTab::Toolbox;
             return None;
         };
@@ -617,7 +578,8 @@ impl WinYtdlpApp {
         )
         .with_live(is_live);
         let task_id = task.id;
-        self.tasks.insert(0, task);
+        self.tasks.push(task);
+        self.queue_state.sub_tab = QueueSubTab::Downloading;
         self.persist_queue_now();
 
         self.engine.enqueue_download(
@@ -752,25 +714,14 @@ impl WinYtdlpApp {
                 });
                 ui.add_space(14.0);
 
-                let active_tasks = self.tasks.iter().filter(|t| t.status.is_active()).count();
                 let nav_items = [
-                    (AppTab::Probe, "新建与解析".to_string(), None),
-                    (
-                        AppTab::Queue,
-                        "下载队列".to_string(),
-                        if self.tasks.is_empty() {
-                            None
-                        } else if active_tasks > 0 {
-                            Some(format!("{active_tasks}/{}", self.tasks.len()))
-                        } else {
-                            Some(self.tasks.len().to_string())
-                        },
-                    ),
-                    (AppTab::Settings, "进阶配置".to_string(), None),
-                    (AppTab::Toolbox, "内核与历史".to_string(), None),
+                    (AppTab::Probe, "新建与解析"),
+                    (AppTab::Queue, "下载队列"),
+                    (AppTab::Settings, "进阶配置"),
+                    (AppTab::Toolbox, "内核与环境"),
                 ];
 
-                for (target, label, count_badge) in nav_items {
+                for (target, label) in nav_items {
                     let selected = self.tab == target;
                     let item_id = ui.id().with(("nav_item", format!("{target:?}")));
                     let hovered = !selected && ui.ctx().read_response(item_id).is_some_and(|r| r.hovered());
@@ -802,11 +753,6 @@ impl WinYtdlpApp {
                                     egui::Label::new(RichText::new(label).size(14.0).strong().color(text_col))
                                         .selectable(false),
                                 );
-                                if let Some(cnt) = count_badge {
-                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                        badge(ui, &cnt, palette.accent, palette.accent_soft);
-                                    });
-                                }
                             });
                         });
                     let resp = ui
@@ -877,7 +823,7 @@ impl WinYtdlpApp {
                         if ui
                             .interact(status_frame_resp.response.rect, status_card_id, egui::Sense::click())
                             .on_hover_cursor(egui::CursorIcon::PointingHand)
-                            .on_hover_text("点击前往「内核与历史」")
+                            .on_hover_text("点击前往「内核与环境」")
                             .clicked()
                         {
                             self.tab = AppTab::Toolbox;
@@ -916,6 +862,16 @@ impl WinYtdlpApp {
                     let actions =
                         render_settings_tab(ui, palette, &mut self.settings_state, &mut self.config, is_dirty);
                     self.handle_settings_actions(actions);
+                } else if self.tab == AppTab::Queue {
+                    let actions = render_queue_tab(
+                        ui,
+                        palette,
+                        &mut self.queue_state,
+                        &mut self.tasks,
+                        &mut self.config.max_concurrent_downloads,
+                        &self.speed_history,
+                    );
+                    self.handle_queue_actions(actions);
                 } else {
                     egui::ScrollArea::vertical()
                         .auto_shrink([false, false])
@@ -932,17 +888,7 @@ impl WinYtdlpApp {
                                 );
                                 self.handle_probe_actions(actions);
                             }
-                            AppTab::Queue => {
-                                let actions = render_queue_tab(
-                                    ui,
-                                    palette,
-                                    &mut self.tasks,
-                                    &mut self.config.max_concurrent_downloads,
-                                    &self.speed_history,
-                                );
-                                self.handle_queue_actions(actions);
-                            }
-                            AppTab::Settings => unreachable!(),
+                            AppTab::Queue | AppTab::Settings => unreachable!(),
                             AppTab::Toolbox => {
                                 let ytdlp_in_use = self.is_ytdlp_in_use();
                                 let ffmpeg_in_use = self.is_ffmpeg_in_use();
@@ -952,7 +898,6 @@ impl WinYtdlpApp {
                                     &mut self.toolbox_state,
                                     &self.binaries,
                                     &self.config,
-                                    &self.history,
                                     ytdlp_in_use,
                                     ffmpeg_in_use,
                                 );
@@ -1003,7 +948,7 @@ impl WinYtdlpApp {
                     if title == url {
                         if self.binaries.ytdlp_path.is_none() && !looks_like_direct_media_url(&url) {
                             self.probe_state.direct_enqueuing = false;
-                            self.show_toast_kind(ToastKind::Warn, "未检测到 yt-dlp.exe，请前往「内核与历史」一键安装");
+                            self.show_toast_kind(ToastKind::Warn, "未检测到 yt-dlp.exe，请前往「内核与环境」一键安装");
                             self.tab = AppTab::Toolbox;
                         } else {
                             self.engine
@@ -1080,20 +1025,14 @@ impl WinYtdlpApp {
                         );
                     }
                 }
-                QueueAction::Cancel(id) => {
-                    self.engine.cancel_task(id);
-                    if let Some(t) = self.tasks.iter_mut().find(|t| t.id == id) {
-                        t.progress.stage_label = "正在取消并清理进程...".to_string();
-                    }
-                }
-                QueueAction::Remove(id) => {
-                    if let Some(save_dir) = self
+                QueueAction::Cancel(id) | QueueAction::Remove(id) => {
+                    if let Some((save_dir, extra_temps)) = self
                         .tasks
                         .iter()
                         .find(|t| t.id == id)
-                        .map(|t| t.options.save_dir.clone())
+                        .map(|t| (t.options.save_dir.clone(), collect_extra_temp_paths(t)))
                     {
-                        self.engine.remove_task_and_cleanup(id, save_dir);
+                        self.engine.remove_task_and_cleanup(id, save_dir, extra_temps);
                     } else {
                         self.engine.cancel_task(id);
                     }
@@ -1187,37 +1126,44 @@ impl WinYtdlpApp {
                         }
                     }
                 }
-                QueueAction::CancelAll => {
-                    let mut cancelled_paused = false;
-                    for t in &mut self.tasks {
-                        if t.status.is_active() || matches!(t.status, TaskStatus::Queued) {
-                            self.engine.cancel_task(t.id);
-                            t.progress.stage_label = "正在取消并清理进程...".to_string();
-                        } else if matches!(t.status, TaskStatus::Paused) {
-                            t.status = TaskStatus::Cancelled;
-                            t.progress.speed_bytes_per_sec = None;
-                            t.progress.stage_label = "已取消".to_string();
-                            cancelled_paused = true;
+                QueueAction::RefreshCompleted => {
+                    let mut updated = false;
+                    for task in self
+                        .tasks
+                        .iter_mut()
+                        .filter(|t| matches!(t.status, TaskStatus::Completed))
+                    {
+                        if let Some(path) = task.output_path.as_deref()
+                            && let Ok(meta) = std::fs::metadata(path)
+                        {
+                            let sz = meta.len();
+                            if task.progress.total_bytes != Some(sz) || task.progress.downloaded_bytes != sz {
+                                task.progress.downloaded_bytes = sz;
+                                task.progress.total_bytes = Some(sz);
+                                updated = true;
+                            }
                         }
                     }
-                    if cancelled_paused {
+                    if updated {
                         self.persist_queue_now();
                     }
+                    self.show_toast_kind(ToastKind::Info, "已刷新已完成列表");
                 }
-                QueueAction::ClearCompleted => {
+                QueueAction::ClearAllCompleted => {
                     let removed: Vec<_> = self
                         .tasks
                         .iter()
-                        .filter(|t| t.status.is_terminal())
+                        .filter(|t| matches!(t.status, TaskStatus::Completed))
                         .map(|t| (t.id, t.options.save_dir.clone()))
                         .collect();
                     let removed_ids: Vec<_> = removed.iter().map(|(id, _)| *id).collect();
                     for (id, save_dir) in removed {
-                        self.engine.remove_task_and_cleanup(id, save_dir);
+                        self.engine.remove_task_and_cleanup(id, save_dir, Vec::new());
                     }
-                    self.tasks.retain(|t| !t.status.is_terminal());
+                    self.tasks.retain(|t| !matches!(t.status, TaskStatus::Completed));
                     self.engine.delete_task_logs(removed_ids);
                     self.persist_queue_now();
+                    self.show_toast_kind(ToastKind::Info, "已清空已完成记录");
                 }
                 QueueAction::CopyUrl(url) => {
                     self.copy_to_clipboard_raw(&url, false);
@@ -1287,7 +1233,6 @@ impl WinYtdlpApp {
 
         match move_temp_file(&temp_path, &dest) {
             Ok(file_size) => {
-                let mut rec_opt = None;
                 let mut updated = false;
                 if let Some(task) = self.tasks.iter_mut().find(|t| t.id == id) {
                     updated = true;
@@ -1298,25 +1243,9 @@ impl WinYtdlpApp {
                     task.progress.downloaded_bytes = file_size;
                     task.progress.total_bytes = Some(file_size);
                     task.progress.stage_label = "已另存为新文件".to_string();
-                    rec_opt = Some(HistoryRecord {
-                        id: task.id.to_string(),
-                        url: task.url.clone(),
-                        title: task.title.clone(),
-                        format_summary: task.options.format_summary(),
-                        output_path: Some(dest.to_string_lossy().to_string()),
-                        file_size: Some(file_size),
-                        status: "已完成".to_string(),
-                        error_message: None,
-                        engine_kind: task.engine_kind.label().to_string(),
-                        created_at: task.created_at.to_rfc3339(),
-                        completed_at: Some(Utc::now().to_rfc3339()),
-                    });
                 }
                 if updated {
                     self.persist_queue_now();
-                }
-                if let Some(rec) = rec_opt {
-                    self.engine.upsert_history(rec);
                 }
                 let name = dest
                     .file_name()
@@ -1463,37 +1392,36 @@ impl WinYtdlpApp {
                         self.config.custom_ffmpeg_path.clone(),
                     );
                 }
-                ToolboxAction::RefreshHistory => {
-                    self.engine.load_history();
-                }
-                ToolboxAction::CopyUrl(url) => {
-                    self.copy_to_clipboard_raw(&url, false);
-                }
-                ToolboxAction::RequeueFromHistory(rec) => {
-                    self.enqueue_task(
-                        rec.url,
-                        rec.title,
-                        None,
-                        None,
-                        false,
-                        self.config.default_options.clone(),
-                    );
-                    self.tab = AppTab::Queue;
-                    self.show_toast_kind(ToastKind::Success, "已从历史记录重新加入下载队列");
-                }
-                ToolboxAction::RevealHistoryFile(path) => {
-                    reveal_in_explorer(&path);
-                }
-                ToolboxAction::DeleteHistoryItem(id) => {
-                    self.engine.delete_history(id);
-                }
-                ToolboxAction::ClearHistory => {
-                    self.engine.clear_history();
-                    self.show_toast_kind(ToastKind::Info, "已清空历史记录");
-                }
             }
         }
     }
+}
+
+fn collect_extra_temp_paths(task: &DownloadTask) -> Vec<std::path::PathBuf> {
+    let mut extras = Vec::new();
+    if matches!(task.status, TaskStatus::Completed) {
+        return extras;
+    }
+    if task.engine_kind == EngineKind::NativeHttp {
+        if let Some(out) = task.output_path.as_deref() {
+            if out.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("part")) {
+                extras.push(out.to_path_buf());
+            } else {
+                extras.push(std::path::PathBuf::from(format!("{}.part", out.to_string_lossy())));
+            }
+        } else {
+            let filename = infer_filename_from_url(&task.url);
+            extras.push(task.options.save_dir.join(format!("{filename}.part")));
+        }
+    }
+    if let TaskStatus::FileLocked {
+        temp_path: Some(ref tmp),
+        ..
+    } = task.status
+    {
+        extras.push(tmp.clone());
+    }
+    extras
 }
 
 fn update_title_from_output_path(task: &mut DownloadTask, path: &Path) {

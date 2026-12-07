@@ -640,7 +640,7 @@ mod tests {
         );
         assert_eq!(ToastKind::infer("模板名称不能为空"), ToastKind::Error);
         assert_eq!(
-            ToastKind::infer("未检测到 yt-dlp.exe，请前往「内核与历史」一键安装"),
+            ToastKind::infer("未检测到 yt-dlp.exe，请前往「内核与环境」一键安装"),
             ToastKind::Warn
         );
         assert_eq!(ToastKind::infer("已捕获剪贴板链接并开始解析"), ToastKind::Info);

@@ -8,7 +8,9 @@ use std::str::FromStr;
 use uuid::Uuid;
 
 use crate::config::{AppConfig, DownloadOptions};
-use crate::models::{DownloadTask, EngineKind, HistoryRecord, TaskProgress, TaskStatus};
+#[cfg(test)]
+use crate::models::HistoryRecord;
+use crate::models::{DownloadTask, EngineKind, TaskProgress, TaskStatus};
 
 /// SQLite-backed download archive, history, and persistent queue store.
 #[derive(Clone)]
@@ -128,6 +130,7 @@ impl HistoryStore {
         Ok(())
     }
 
+    #[cfg(test)]
     pub async fn upsert(&self, rec: &HistoryRecord) -> anyhow::Result<()> {
         sqlx::query(
             r#"
@@ -163,6 +166,7 @@ impl HistoryStore {
         Ok(())
     }
 
+    #[cfg(test)]
     pub async fn list_recent(&self, limit: i64) -> anyhow::Result<Vec<HistoryRecord>> {
         let rows = sqlx::query(
             r#"
@@ -197,6 +201,7 @@ impl HistoryStore {
         Ok(records)
     }
 
+    #[cfg(test)]
     pub async fn delete_one(&self, id: &str) -> anyhow::Result<()> {
         sqlx::query("DELETE FROM download_history WHERE id = ?1")
             .bind(id)
@@ -205,6 +210,8 @@ impl HistoryStore {
         Ok(())
     }
 
+    #[cfg(test)]
+    #[allow(dead_code)]
     pub async fn clear_all(&self) -> anyhow::Result<()> {
         sqlx::query("DELETE FROM download_history").execute(&self.pool).await?;
         Ok(())
@@ -269,13 +276,14 @@ impl HistoryStore {
                    l.logs_json
             FROM queue_tasks q
             LEFT JOIN queue_task_logs l ON q.id = l.task_id
-            ORDER BY q.sort_order ASC, q.created_at DESC
+            ORDER BY q.sort_order ASC, q.created_at ASC
             "#,
         )
         .fetch_all(&self.pool)
         .await?;
 
         let mut tasks = Vec::with_capacity(rows.len());
+        let mut skipped_ids = Vec::new();
         for row in rows {
             let id_str: String = row.try_get("id")?;
             let Ok(id) = Uuid::parse_str(&id_str) else {
@@ -285,6 +293,7 @@ impl HistoryStore {
             let options_json: String = row.try_get("options_json")?;
             let Ok(options) = serde_json::from_str::<DownloadOptions>(&options_json) else {
                 tracing::warn!("skipping persisted queue task {id_str}: invalid options_json");
+                skipped_ids.push(id);
                 continue;
             };
             let engine_raw: String = row.try_get("engine_kind")?;
@@ -297,7 +306,8 @@ impl HistoryStore {
             });
             let status_json: String = row.try_get("status_json")?;
             let Ok(status) = serde_json::from_str::<TaskStatus>(&status_json) else {
-                tracing::warn!("skipping persisted queue task {id_str}: invalid status_json");
+                tracing::info!("dropping legacy/invalid persisted queue task {id_str} with status {status_json}");
+                skipped_ids.push(id);
                 continue;
             };
             let progress_json: String = row.try_get("progress_json")?;
@@ -334,6 +344,10 @@ impl HistoryStore {
                 is_live: row.try_get::<i64, _>("is_live").unwrap_or(0) != 0,
                 show_logs: false,
             });
+        }
+        if !skipped_ids.is_empty() {
+            let _ = self.delete_task_logs(&skipped_ids).await;
+            let _ = self.replace_queue_tasks(&tasks).await;
         }
         Ok(tasks)
     }
@@ -445,16 +459,6 @@ pub fn normalize_restored_task(task: &mut DownloadTask) -> (bool, bool) {
             }
             if task.progress.stage_label.trim().is_empty() || task.progress.stage_label.contains("正在暂停") {
                 task.progress.stage_label = "已暂停（支持断点续传）".to_string();
-                changed = true;
-            }
-        }
-        TaskStatus::Cancelled => {
-            if task.progress.eta_seconds.is_some() {
-                task.progress.eta_seconds = None;
-                changed = true;
-            }
-            if task.progress.stage_label.trim().is_empty() || task.progress.stage_label.contains("正在取消") {
-                task.progress.stage_label = "已取消".to_string();
                 changed = true;
             }
         }
@@ -685,5 +689,65 @@ mod tests {
         let (_, cleanup) = normalize_restored_task(&mut failed);
         assert!(!cleanup);
         assert_eq!(failed.status, TaskStatus::Failed("HTTP 403".to_string()));
+    }
+
+    #[tokio::test]
+    async fn load_queue_tasks_drops_legacy_cancelled_rows_and_keeps_fifo_order() {
+        let store = HistoryStore::open_in_memory().await.unwrap();
+        let mut t1 = DownloadTask::new(
+            "https://youtu.be/1".to_string(),
+            "#01 First".to_string(),
+            None,
+            None,
+            DownloadOptions::default(),
+            "yt-dlp 1".to_string(),
+            EngineKind::YtDlp,
+        );
+        t1.status = TaskStatus::Paused;
+        let mut t2 = DownloadTask::new(
+            "https://youtu.be/2".to_string(),
+            "#02 Second".to_string(),
+            None,
+            None,
+            DownloadOptions::default(),
+            "yt-dlp 2".to_string(),
+            EngineKind::YtDlp,
+        );
+        t2.status = TaskStatus::Queued;
+        let id1 = t1.id;
+        let id2 = t2.id;
+        store.replace_queue_tasks(&[t1, t2]).await.unwrap();
+
+        // Inject a legacy "Cancelled" row + log entry directly into SQLite.
+        let legacy_id = Uuid::new_v4();
+        let opts_json = serde_json::to_string(&DownloadOptions::default()).unwrap();
+        let engine_json = serde_json::to_string(&EngineKind::YtDlp).unwrap();
+        let progress_json = serde_json::to_string(&TaskProgress::default()).unwrap();
+        sqlx::query(
+            r#"
+            INSERT INTO queue_tasks (
+                id, sort_order, url, title, extractor, thumbnail,
+                options_json, command_preview, engine_kind,
+                status_json, progress_json, output_path,
+                created_at, completed_at, is_live
+            )
+            VALUES (?1, 1, 'https://youtu.be/old', 'Old Cancelled', NULL, NULL, ?2, '', ?3, '"Cancelled"', ?4, NULL, '2026-01-01T00:00:00Z', NULL, 0)
+            "#,
+        )
+        .bind(legacy_id.to_string())
+        .bind(opts_json)
+        .bind(engine_json)
+        .bind(progress_json)
+        .execute(&store.pool)
+        .await
+        .unwrap();
+        let mut logs = VecDeque::new();
+        logs.push_back("legacy log".to_string());
+        store.save_task_logs(legacy_id, &logs).await.unwrap();
+
+        let loaded = store.load_queue_tasks().await.unwrap();
+        assert_eq!(loaded.len(), 2);
+        assert_eq!(loaded[0].id, id1);
+        assert_eq!(loaded[1].id, id2);
     }
 }

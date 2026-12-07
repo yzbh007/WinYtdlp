@@ -5,7 +5,7 @@ pub mod process_guard;
 
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::runtime::Runtime;
 use tokio::sync::{Notify, mpsc};
@@ -15,7 +15,7 @@ use uuid::Uuid;
 use crate::command_builder::can_auto_retry_with_firefox_cookies;
 use crate::config::{CookieBrowser, DownloadOptions};
 use crate::engine::downloader::{DownloadJob, WorkerEvent, run_download_job};
-use crate::models::{BinaryStatus, DownloadTask, EngineKind, HistoryRecord, VideoInfo};
+use crate::models::{BinaryStatus, DownloadTask, EngineKind, VideoInfo};
 use crate::storage::HistoryStore;
 
 /// Events delivered from the background Tokio engine to the GUI thread.
@@ -55,8 +55,6 @@ pub enum EngineEvent {
         thumbnail: String,
     },
     Worker(WorkerEvent),
-    HistoryLoaded(Vec<HistoryRecord>),
-    HistoryError(String),
 }
 
 struct ActiveControl {
@@ -65,51 +63,104 @@ struct ActiveControl {
     pause_flag: Arc<AtomicBool>,
 }
 
+struct GateState {
+    active: usize,
+    limit: usize,
+    waiters: VecDeque<(u64, Arc<Notify>)>,
+}
+
+/// Strict FIFO concurrency limiter: tasks acquire download slots in exact ticket order.
 struct ConcurrencyGate {
-    active: AtomicUsize,
-    limit: AtomicUsize,
-    notify: Notify,
+    state: Mutex<GateState>,
 }
 
 impl ConcurrencyGate {
     fn new(limit: usize) -> Self {
         Self {
-            active: AtomicUsize::new(0),
-            limit: AtomicUsize::new(limit.max(1)),
-            notify: Notify::new(),
+            state: Mutex::new(GateState {
+                active: 0,
+                limit: limit.max(1),
+                waiters: VecDeque::new(),
+            }),
+        }
+    }
+
+    /// Synchronously reserve a FIFO position before spawning the async worker so multi-threaded
+    /// runtime scheduling can never reorder queued downloads.
+    fn register(&self, ticket: u64) -> Arc<Notify> {
+        let notify = Arc::new(Notify::new());
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let pos = guard
+            .waiters
+            .iter()
+            .position(|(t, _)| *t > ticket)
+            .unwrap_or(guard.waiters.len());
+        guard.waiters.insert(pos, (ticket, notify.clone()));
+        if guard.active < guard.limit
+            && let Some((_, front)) = guard.waiters.front()
+        {
+            front.notify_one();
+        }
+        notify
+    }
+
+    fn cancel_ticket(&self, ticket: u64) {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.waiters.retain(|(t, _)| *t != ticket);
+        if guard.active < guard.limit
+            && let Some((_, front)) = guard.waiters.front()
+        {
+            front.notify_one();
         }
     }
 
     fn set_limit(&self, new_limit: usize) {
-        self.limit.store(new_limit.max(1), Ordering::SeqCst);
-        self.notify.notify_waiters();
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.limit = new_limit.max(1);
+        if guard.active < guard.limit
+            && let Some((_, front)) = guard.waiters.front()
+        {
+            front.notify_one();
+        }
     }
 
-    async fn acquire(&self, cancel: &CancellationToken) -> bool {
+    async fn acquire(&self, ticket: u64, notify: &Notify, cancel: &CancellationToken) -> bool {
         loop {
             if cancel.is_cancelled() {
+                self.cancel_ticket(ticket);
                 return false;
             }
-            let current = self.active.load(Ordering::SeqCst);
-            let limit = self.limit.load(Ordering::SeqCst);
-            if current < limit
-                && self
-                    .active
-                    .compare_exchange(current, current + 1, Ordering::SeqCst, Ordering::SeqCst)
-                    .is_ok()
             {
-                return true;
+                let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                if guard.active < guard.limit && guard.waiters.front().is_some_and(|(t, _)| *t == ticket) {
+                    guard.waiters.pop_front();
+                    guard.active += 1;
+                    if guard.active < guard.limit
+                        && let Some((_, next)) = guard.waiters.front()
+                    {
+                        next.notify_one();
+                    }
+                    return true;
+                }
             }
             tokio::select! {
-                _ = self.notify.notified() => {}
-                _ = cancel.cancelled() => return false,
+                _ = notify.notified() => {}
+                _ = cancel.cancelled() => {
+                    self.cancel_ticket(ticket);
+                    return false;
+                }
             }
         }
     }
 
     fn release(&self) {
-        self.active.fetch_sub(1, Ordering::SeqCst);
-        self.notify.notify_waiters();
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.active = guard.active.saturating_sub(1);
+        if guard.active < guard.limit
+            && let Some((_, front)) = guard.waiters.front()
+        {
+            front.notify_one();
+        }
     }
 }
 
@@ -615,6 +666,8 @@ impl EngineHandle {
             })
             .unwrap_or_else(|_| Arc::new(tokio::sync::Mutex::new(())));
 
+        let gate_notify = self.gate.register(run_id);
+
         let this = self.clone();
         self.runtime.spawn(async move {
             // Serialize runs for the same task_id so a Resume can never overlap with a
@@ -622,6 +675,7 @@ impl EngineHandle {
             let _task_guard = tokio::select! {
                 guard = task_lock.lock_owned() => guard,
                 _ = cancel_token.cancelled() => {
+                    this.gate.cancel_ticket(run_id);
                     let was_paused = pause_flag.load(Ordering::SeqCst);
                     this.emit(EngineEvent::Worker(WorkerEvent::Finished {
                         task_id,
@@ -640,7 +694,7 @@ impl EngineHandle {
                 }
             };
 
-            let acquired = this.gate.acquire(&cancel_token).await;
+            let acquired = this.gate.acquire(run_id, &gate_notify, &cancel_token).await;
             if !acquired {
                 let was_paused = pause_flag.load(Ordering::SeqCst);
                 this.emit(EngineEvent::Worker(WorkerEvent::Finished {
@@ -711,7 +765,7 @@ impl EngineHandle {
         }
     }
 
-    pub fn remove_task_and_cleanup(&self, task_id: Uuid, save_dir: PathBuf) {
+    pub fn remove_task_and_cleanup(&self, task_id: Uuid, save_dir: PathBuf, extra_temp_paths: Vec<PathBuf>) {
         self.cancel_task(task_id);
         let task_lock = self.task_locks.lock().ok().and_then(|mut map| map.remove(&task_id));
         self.runtime.spawn(async move {
@@ -719,6 +773,11 @@ impl EngineHandle {
                 let _guard = lock.lock_owned().await;
             }
             downloader::cleanup_task_temp_dir(&save_dir, task_id);
+            for path in extra_temp_paths {
+                if path.exists() {
+                    let _ = std::fs::remove_file(&path);
+                }
+            }
         });
     }
 
@@ -747,52 +806,6 @@ impl EngineHandle {
                     break;
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-            }
-        });
-    }
-
-    pub fn load_history(&self) {
-        let this = self.clone();
-        self.runtime.spawn(async move {
-            if let Some(store) = this.get_history().await {
-                match store.list_recent(200).await {
-                    Ok(items) => this.emit(EngineEvent::HistoryLoaded(items)),
-                    Err(e) => this.emit(EngineEvent::HistoryError(e.to_string())),
-                }
-            }
-        });
-    }
-
-    pub fn upsert_history(&self, record: HistoryRecord) {
-        let this = self.clone();
-        self.runtime.spawn(async move {
-            if let Some(store) = this.get_history().await {
-                let _ = store.upsert(&record).await;
-                if let Ok(items) = store.list_recent(200).await {
-                    this.emit(EngineEvent::HistoryLoaded(items));
-                }
-            }
-        });
-    }
-
-    pub fn delete_history(&self, id: String) {
-        let this = self.clone();
-        self.runtime.spawn(async move {
-            if let Some(store) = this.get_history().await {
-                let _ = store.delete_one(&id).await;
-                if let Ok(items) = store.list_recent(200).await {
-                    this.emit(EngineEvent::HistoryLoaded(items));
-                }
-            }
-        });
-    }
-
-    pub fn clear_history(&self) {
-        let this = self.clone();
-        self.runtime.spawn(async move {
-            if let Some(store) = this.get_history().await {
-                let _ = store.clear_all().await;
-                this.emit(EngineEvent::HistoryLoaded(Vec::new()));
             }
         });
     }
@@ -1013,5 +1026,30 @@ mod tests {
             state.on_tick(true, None),
             ClipboardPollAction::Process { dedup_by_text: true }
         );
+    }
+
+    #[tokio::test]
+    async fn concurrency_gate_acquires_strictly_in_fifo_ticket_order() {
+        let gate = Arc::new(ConcurrencyGate::new(1));
+        let order = Arc::new(Mutex::new(Vec::<u64>::new()));
+        let mut handles = Vec::new();
+
+        for ticket in 1..=10u64 {
+            let notify = gate.register(ticket);
+            let gate_c = gate.clone();
+            let order_c = order.clone();
+            handles.push(tokio::spawn(async move {
+                let cancel = CancellationToken::new();
+                assert!(gate_c.acquire(ticket, &notify, &cancel).await);
+                order_c.lock().unwrap().push(ticket);
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                gate_c.release();
+            }));
+        }
+
+        for h in handles {
+            h.await.unwrap();
+        }
+        assert_eq!(*order.lock().unwrap(), (1..=10).collect::<Vec<u64>>());
     }
 }
