@@ -63,13 +63,20 @@ struct ActiveControl {
     pause_flag: Arc<AtomicBool>,
 }
 
+struct GateWaiter {
+    task_id: Uuid,
+    ticket: u64,
+    notify: Arc<Notify>,
+}
+
 struct GateState {
     active: usize,
     limit: usize,
-    waiters: VecDeque<(u64, Arc<Notify>)>,
+    waiters: VecDeque<GateWaiter>,
 }
 
-/// Strict FIFO concurrency limiter: tasks acquire download slots in exact ticket order.
+/// Strict FIFO concurrency limiter: tasks acquire download slots in queue order,
+/// with support for moving a waiting task to the front without interrupting active runs.
 struct ConcurrencyGate {
     state: Mutex<GateState>,
 }
@@ -85,32 +92,54 @@ impl ConcurrencyGate {
         }
     }
 
-    /// Synchronously reserve a FIFO position before spawning the async worker so multi-threaded
+    /// Synchronously reserve a queue position before spawning the async worker so multi-threaded
     /// runtime scheduling can never reorder queued downloads.
-    fn register(&self, ticket: u64) -> Arc<Notify> {
+    fn register(&self, task_id: Uuid, ticket: u64, front: bool) -> Arc<Notify> {
         let notify = Arc::new(Notify::new());
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let pos = guard
-            .waiters
-            .iter()
-            .position(|(t, _)| *t > ticket)
-            .unwrap_or(guard.waiters.len());
-        guard.waiters.insert(pos, (ticket, notify.clone()));
+        let waiter = GateWaiter {
+            task_id,
+            ticket,
+            notify: notify.clone(),
+        };
+        if front {
+            guard.waiters.push_front(waiter);
+        } else {
+            guard.waiters.push_back(waiter);
+        }
         if guard.active < guard.limit
-            && let Some((_, front)) = guard.waiters.front()
+            && let Some(front_w) = guard.waiters.front()
         {
-            front.notify_one();
+            front_w.notify.notify_one();
         }
         notify
     }
 
+    fn move_to_front(&self, task_id: Uuid) -> bool {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(pos) = guard.waiters.iter().position(|w| w.task_id == task_id) else {
+            return false;
+        };
+        if pos > 0
+            && let Some(waiter) = guard.waiters.remove(pos)
+        {
+            guard.waiters.push_front(waiter);
+        }
+        if guard.active < guard.limit
+            && let Some(front_w) = guard.waiters.front()
+        {
+            front_w.notify.notify_one();
+        }
+        true
+    }
+
     fn cancel_ticket(&self, ticket: u64) {
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        guard.waiters.retain(|(t, _)| *t != ticket);
+        guard.waiters.retain(|w| w.ticket != ticket);
         if guard.active < guard.limit
-            && let Some((_, front)) = guard.waiters.front()
+            && let Some(front_w) = guard.waiters.front()
         {
-            front.notify_one();
+            front_w.notify.notify_one();
         }
     }
 
@@ -118,9 +147,9 @@ impl ConcurrencyGate {
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         guard.limit = new_limit.max(1);
         if guard.active < guard.limit
-            && let Some((_, front)) = guard.waiters.front()
+            && let Some(front_w) = guard.waiters.front()
         {
-            front.notify_one();
+            front_w.notify.notify_one();
         }
     }
 
@@ -132,13 +161,13 @@ impl ConcurrencyGate {
             }
             {
                 let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                if guard.active < guard.limit && guard.waiters.front().is_some_and(|(t, _)| *t == ticket) {
+                if guard.active < guard.limit && guard.waiters.front().is_some_and(|w| w.ticket == ticket) {
                     guard.waiters.pop_front();
                     guard.active += 1;
                     if guard.active < guard.limit
-                        && let Some((_, next)) = guard.waiters.front()
+                        && let Some(next_w) = guard.waiters.front()
                     {
-                        next.notify_one();
+                        next_w.notify.notify_one();
                     }
                     return true;
                 }
@@ -157,9 +186,9 @@ impl ConcurrencyGate {
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         guard.active = guard.active.saturating_sub(1);
         if guard.active < guard.limit
-            && let Some((_, front)) = guard.waiters.front()
+            && let Some(front_w) = guard.waiters.front()
         {
-            front.notify_one();
+            front_w.notify.notify_one();
         }
     }
 }
@@ -639,6 +668,57 @@ impl EngineHandle {
         ffmpeg_path: Option<PathBuf>,
         is_live: bool,
     ) {
+        self.enqueue_download_inner(
+            task_id,
+            url,
+            options,
+            engine_kind,
+            ytdlp_path,
+            ffmpeg_path,
+            is_live,
+            false,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn enqueue_download_priority(
+        &self,
+        task_id: Uuid,
+        url: String,
+        options: DownloadOptions,
+        engine_kind: EngineKind,
+        ytdlp_path: Option<PathBuf>,
+        ffmpeg_path: Option<PathBuf>,
+        is_live: bool,
+    ) {
+        self.enqueue_download_inner(
+            task_id,
+            url,
+            options,
+            engine_kind,
+            ytdlp_path,
+            ffmpeg_path,
+            is_live,
+            true,
+        );
+    }
+
+    pub fn prioritize_queued_task(&self, task_id: Uuid) -> bool {
+        self.gate.move_to_front(task_id)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn enqueue_download_inner(
+        &self,
+        task_id: Uuid,
+        url: String,
+        options: DownloadOptions,
+        engine_kind: EngineKind,
+        ytdlp_path: Option<PathBuf>,
+        ffmpeg_path: Option<PathBuf>,
+        is_live: bool,
+        front: bool,
+    ) {
         let run_id = self.run_seq.fetch_add(1, Ordering::SeqCst);
         let cancel_token = CancellationToken::new();
         let pause_flag = Arc::new(AtomicBool::new(false));
@@ -666,7 +746,7 @@ impl EngineHandle {
             })
             .unwrap_or_else(|_| Arc::new(tokio::sync::Mutex::new(())));
 
-        let gate_notify = self.gate.register(run_id);
+        let gate_notify = self.gate.register(task_id, run_id, front);
 
         let this = self.clone();
         self.runtime.spawn(async move {
@@ -1035,7 +1115,7 @@ mod tests {
         let mut handles = Vec::new();
 
         for ticket in 1..=10u64 {
-            let notify = gate.register(ticket);
+            let notify = gate.register(Uuid::new_v4(), ticket, false);
             let gate_c = gate.clone();
             let order_c = order.clone();
             handles.push(tokio::spawn(async move {
@@ -1051,5 +1131,49 @@ mod tests {
             h.await.unwrap();
         }
         assert_eq!(*order.lock().unwrap(), (1..=10).collect::<Vec<u64>>());
+    }
+
+    #[tokio::test]
+    async fn concurrency_gate_prioritize_moves_waiter_to_front_without_interrupting_active() {
+        let gate = Arc::new(ConcurrencyGate::new(1));
+        let order = Arc::new(Mutex::new(Vec::<u64>::new()));
+
+        let id1 = Uuid::new_v4();
+        let id2 = Uuid::new_v4();
+        let id3 = Uuid::new_v4();
+        let id4 = Uuid::new_v4();
+        let n1 = gate.register(id1, 1, false);
+        let n2 = gate.register(id2, 2, false);
+        let n3 = gate.register(id3, 3, false);
+        let n4 = gate.register(id4, 4, false);
+
+        // Task 1 acquires the only active slot.
+        let cancel = CancellationToken::new();
+        assert!(gate.acquire(1, &n1, &cancel).await);
+        order.lock().unwrap().push(1);
+
+        // Prioritize task 4 while task 1 is still running -> order should become 1, 4, 2, 3.
+        assert!(gate.move_to_front(id4));
+
+        let mut handles = Vec::new();
+        for (ticket, notify) in [(2, n2), (3, n3), (4, n4)] {
+            let gate_c = gate.clone();
+            let order_c = order.clone();
+            handles.push(tokio::spawn(async move {
+                let c = CancellationToken::new();
+                assert!(gate_c.acquire(ticket, &notify, &c).await);
+                order_c.lock().unwrap().push(ticket);
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                gate_c.release();
+            }));
+        }
+
+        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        gate.release();
+
+        for h in handles {
+            h.await.unwrap();
+        }
+        assert_eq!(*order.lock().unwrap(), vec![1, 4, 2, 3]);
     }
 }

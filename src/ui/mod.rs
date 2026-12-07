@@ -1025,6 +1025,56 @@ impl WinYtdlpApp {
                         );
                     }
                 }
+                QueueAction::Prioritize(id) => {
+                    let Some(idx) = self.tasks.iter().position(|t| t.id == id) else {
+                        continue;
+                    };
+                    let status = self.tasks[idx].status.clone();
+                    let kind = self.tasks[idx].engine_kind;
+                    match status {
+                        TaskStatus::Queued => {
+                            let task = self.tasks.remove(idx);
+                            let target_idx = self
+                                .tasks
+                                .iter()
+                                .rposition(|t| t.status.is_active())
+                                .map(|i| i + 1)
+                                .unwrap_or(0);
+                            self.tasks.insert(target_idx, task);
+                            self.engine.prioritize_queued_task(id);
+                            self.persist_queue_now();
+                        }
+                        TaskStatus::Paused | TaskStatus::Failed(_) => {
+                            if !self.can_resume_engine(kind) {
+                                continue;
+                            }
+                            let mut task = self.tasks.remove(idx);
+                            task.status = TaskStatus::Queued;
+                            task.progress.stage_label = "优先排队中".to_string();
+                            let url = task.url.clone();
+                            let opts = task.options.clone();
+                            let is_live = task.is_live;
+                            let target_idx = self
+                                .tasks
+                                .iter()
+                                .rposition(|t| t.status.is_active())
+                                .map(|i| i + 1)
+                                .unwrap_or(0);
+                            self.tasks.insert(target_idx, task);
+                            self.persist_queue_now();
+                            self.engine.enqueue_download_priority(
+                                id,
+                                url,
+                                opts,
+                                kind,
+                                self.binaries.ytdlp_path.clone(),
+                                self.binaries.ffmpeg_path.clone(),
+                                is_live,
+                            );
+                        }
+                        _ => {}
+                    }
+                }
                 QueueAction::Cancel(id) | QueueAction::Remove(id) => {
                     if let Some((save_dir, extra_temps)) = self
                         .tasks

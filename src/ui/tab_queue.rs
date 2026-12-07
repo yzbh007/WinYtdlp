@@ -13,6 +13,7 @@ use crate::ui::theme::{
 pub enum QueueAction {
     Pause(Uuid),
     ResumeOrRetry(Uuid),
+    Prioritize(Uuid),
     Cancel(Uuid),
     Remove(Uuid),
     SaveTempAutoRename(Uuid),
@@ -43,6 +44,7 @@ pub struct QueueTabState {
     pub sub_tab: QueueSubTab,
     pub downloading_search: String,
     pub completed_search: String,
+    pub pending_clear_completed_confirm: bool,
 }
 
 pub fn render_queue_tab(
@@ -269,20 +271,21 @@ pub fn render_queue_tab(
                             .hint_text("按标题或 URL 搜索..."),
                     );
                 };
-                let render_actions_rtl = |ui: &mut egui::Ui, actions: &mut Vec<QueueAction>| {
-                    if danger_button_enabled(ui, palette, "清空全部", has_completed).clicked() {
-                        actions.push(QueueAction::ClearAllCompleted);
-                    }
-                    if secondary_button(ui, palette, "刷新").clicked() {
-                        actions.push(QueueAction::RefreshCompleted);
-                    }
-                };
+                let render_actions_rtl =
+                    |ui: &mut egui::Ui, actions: &mut Vec<QueueAction>, pending_confirm: &mut bool| {
+                        if danger_button_enabled(ui, palette, "清空全部", has_completed).clicked() {
+                            *pending_confirm = true;
+                        }
+                        if secondary_button(ui, palette, "刷新").clicked() {
+                            actions.push(QueueAction::RefreshCompleted);
+                        }
+                    };
 
                 if avail_w >= 440.0 {
                     ui.horizontal(|ui| {
                         render_search(ui, &mut state.completed_search, search_w);
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            render_actions_rtl(ui, &mut actions);
+                            render_actions_rtl(ui, &mut actions, &mut state.pending_clear_completed_confirm);
                         });
                     });
                 } else {
@@ -292,7 +295,7 @@ pub fn render_queue_tab(
                         egui::vec2(avail_w, 32.0),
                         egui::Layout::right_to_left(egui::Align::Center),
                         |ui| {
-                            render_actions_rtl(ui, &mut actions);
+                            render_actions_rtl(ui, &mut actions, &mut state.pending_clear_completed_confirm);
                         },
                     );
                 }
@@ -603,10 +606,21 @@ pub fn render_queue_tab(
                 }
 
                 match &task.status {
-                    TaskStatus::Queued
-                    | TaskStatus::Probing
-                    | TaskStatus::Downloading
-                    | TaskStatus::PostProcessing(_) => {
+                    TaskStatus::Queued => {
+                        if danger_button(ui, palette, "取消").clicked() {
+                            actions.push(QueueAction::Cancel(task.id));
+                        }
+                        if secondary_button(ui, palette, "暂停").clicked() {
+                            actions.push(QueueAction::Pause(task.id));
+                        }
+                        if secondary_button(ui, palette, "优先下载")
+                            .on_hover_text("移至排队最前方，不中断正在下载的任务")
+                            .clicked()
+                        {
+                            actions.push(QueueAction::Prioritize(task.id));
+                        }
+                    }
+                    TaskStatus::Probing | TaskStatus::Downloading | TaskStatus::PostProcessing(_) => {
                         if danger_button(ui, palette, "取消").clicked() {
                             actions.push(QueueAction::Cancel(task.id));
                         }
@@ -625,6 +639,12 @@ pub fn render_queue_tab(
                         };
                         if primary_button(ui, palette, resume_label).clicked() {
                             actions.push(QueueAction::ResumeOrRetry(task.id));
+                        }
+                        if secondary_button(ui, palette, "优先下载")
+                            .on_hover_text("优先恢复并移至排队最前方，不中断正在下载的任务")
+                            .clicked()
+                        {
+                            actions.push(QueueAction::Prioritize(task.id));
                         }
                     }
                     TaskStatus::FileLocked { temp_path, .. } => {
@@ -694,7 +714,10 @@ pub fn render_queue_tab(
                 });
             };
 
-            let stack_threshold = if matches!(task.status, TaskStatus::FileLocked { .. }) {
+            let stack_threshold = if matches!(
+                task.status,
+                TaskStatus::FileLocked { .. } | TaskStatus::Queued | TaskStatus::Paused | TaskStatus::Failed(_)
+            ) {
                 840.0
             } else {
                 760.0
@@ -836,6 +859,109 @@ pub fn render_queue_tab(
         ui.add_space(8.0);
             }
         });
+
+    if state.pending_clear_completed_confirm {
+        if done_count == 0 {
+            state.pending_clear_completed_confirm = false;
+        } else {
+            let ctx = ui.ctx().clone();
+            let screen_rect = ctx.input(|i| i.viewport_rect());
+
+            egui::Area::new(egui::Id::new("queue_clear_completed_backdrop"))
+                .fixed_pos(screen_rect.min)
+                .order(egui::Order::Foreground)
+                .show(&ctx, |ui| {
+                    let resp = ui.allocate_rect(screen_rect, egui::Sense::click());
+                    ui.painter()
+                        .rect_filled(screen_rect, CornerRadius::ZERO, Color32::from_black_alpha(110));
+                    if resp.clicked() || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                        state.pending_clear_completed_confirm = false;
+                    }
+                });
+
+            egui::Area::new(egui::Id::new("queue_clear_completed_modal"))
+                .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+                .order(egui::Order::Tooltip)
+                .show(&ctx, |ui| {
+                    egui::Frame::NONE
+                        .fill(palette.bg_card)
+                        .stroke(Stroke::new(1.2_f32, palette.border))
+                        .corner_radius(CornerRadius::same(12))
+                        .inner_margin(egui::Margin::ZERO)
+                        .shadow(egui::Shadow {
+                            offset: [0, 8],
+                            blur: 24,
+                            spread: 0,
+                            color: Color32::from_black_alpha(70),
+                        })
+                        .show(ui, |ui| {
+                            const MODAL_W: f32 = 440.0;
+                            ui.set_width(MODAL_W);
+                            ui.spacing_mut().item_spacing.y = 0.0;
+
+                            egui::Frame::NONE
+                                .inner_margin(egui::Margin::symmetric(20, 18))
+                                .show(ui, |ui| {
+                                    ui.set_width(MODAL_W - 40.0);
+                                    ui.label(
+                                        RichText::new("清空已完成确认")
+                                            .size(16.5)
+                                            .strong()
+                                            .color(palette.text_primary),
+                                    );
+                                    ui.add_space(10.0);
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(format!(
+                                                "当前共有 {done_count} 条已完成记录，确认全部清空吗？（仅移除列表记录，不会删除本地已下载文件）"
+                                            ))
+                                            .size(14.0)
+                                            .color(palette.text_secondary),
+                                        )
+                                        .wrap(),
+                                    );
+                                });
+
+                            let (sep_rect, _) = ui.allocate_exact_size(egui::vec2(MODAL_W, 1.0), egui::Sense::hover());
+                            ui.painter().hline(
+                                sep_rect.x_range(),
+                                sep_rect.center().y,
+                                Stroke::new(1.0_f32, palette.border),
+                            );
+
+                            egui::Frame::NONE
+                                .inner_margin(egui::Margin::symmetric(20, 12))
+                                .show(ui, |ui| {
+                                    ui.set_width(MODAL_W - 40.0);
+                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                        ui.spacing_mut().interact_size.y = 32.0;
+                                        let confirm_btn = egui::Button::new(
+                                            RichText::new(format!("确认清空 ({done_count} 项)"))
+                                                .strong()
+                                                .color(Color32::WHITE),
+                                        )
+                                        .fill(palette.danger)
+                                        .stroke(Stroke::NONE)
+                                        .corner_radius(CornerRadius::same(8))
+                                        .min_size(egui::Vec2::new(0.0, 32.0));
+                                        if ui
+                                            .add(confirm_btn)
+                                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                            .clicked()
+                                        {
+                                            state.pending_clear_completed_confirm = false;
+                                            actions.push(QueueAction::ClearAllCompleted);
+                                        }
+
+                                        if secondary_button(ui, palette, "取消").clicked() {
+                                            state.pending_clear_completed_confirm = false;
+                                        }
+                                    });
+                                });
+                        });
+                });
+        }
+    }
 
     actions
 }
