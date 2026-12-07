@@ -93,7 +93,7 @@ pub fn render_settings_tab(
             ui.spacing_mut().interact_size.y = ROW_HEIGHT;
             ui.label(
                 RichText::new("进阶下载参数与自动化配置")
-                    .size(17.0)
+                    .size(19.0)
                     .strong()
                     .color(palette.text_primary),
             );

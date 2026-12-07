@@ -355,7 +355,7 @@ pub fn render_queue_tab(
                         };
                         ui.label(
                             RichText::new(title)
-                                .size(15.0)
+                                .size(16.5)
                                 .strong()
                                 .color(palette.text_secondary),
                         );
@@ -551,7 +551,7 @@ pub fn render_queue_tab(
             if matches!(task.status, TaskStatus::Completed) {
                 if let Some(done_at) = task.completed_at {
                     let elapsed = (done_at - task.created_at).num_seconds().max(0) as f64;
-                    let local_done = done_at.with_timezone(&chrono::Local).format("%H:%M:%S");
+                    let local_done = done_at.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M:%S");
                     telemetry_parts.push(format!(
                         "完成于 {local_done} (耗时 {})",
                         format_duration(elapsed)

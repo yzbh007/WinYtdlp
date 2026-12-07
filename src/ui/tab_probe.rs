@@ -140,7 +140,7 @@ pub fn render_probe_tab(
             ui.spacing_mut().interact_size.y = 32.0;
             ui.label(
                 RichText::new("新建任务与媒体嗅探")
-                    .size(18.0)
+                    .size(19.0)
                     .strong()
                     .color(palette.text_primary),
             );
@@ -202,7 +202,7 @@ pub fn render_probe_tab(
                 egui::TextEdit::singleline(url_input)
                     .vertical_align(egui::Align::Center)
                     .margin(egui::Margin::symmetric(10, 6))
-                    .hint_text("输入或粘贴 YouTube / Bilibili / X / TikTok / 直链 MP4 URL..."),
+                    .hint_text("输入或粘贴视频、音频或播放列表URL..."),
             );
             resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))
         };
@@ -574,7 +574,7 @@ pub fn render_probe_tab(
                 ui.add(
                     egui::Label::new(
                         RichText::new("粘贴任意视频或播放列表链接，点击「解析媒体」查看全部可用流")
-                            .size(14.5)
+                            .size(16.5)
                             .strong()
                             .color(palette.text_secondary),
                     )
@@ -583,7 +583,7 @@ pub fn render_probe_tab(
                 ui.add(
                     egui::Label::new(
                         RichText::new(
-                            "支持分辨率/帧率/HDR/编码独立挑选、播放列表分P勾选、SponsorBlock 跳过与时间段裁剪",
+                            "支持主流视频站与直链解析，支持单视频自定义音视频流、播放列表分集勾选",
                         )
                         .size(12.5)
                         .color(palette.text_muted),

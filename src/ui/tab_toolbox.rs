@@ -44,7 +44,7 @@ pub fn render_toolbox_tab(
         ui.horizontal(|ui| {
             ui.label(
                 RichText::new("内核环境与组件管理")
-                    .size(17.0)
+                    .size(19.0)
                     .strong()
                     .color(palette.text_primary),
             );
