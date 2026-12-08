@@ -3,7 +3,9 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::process::Stdio;
 use std::sync::OnceLock;
+use std::time::Duration;
 use tokio::process::Command;
+use tokio_util::sync::CancellationToken;
 
 use crate::command_builder::{
     append_youtube_js_runtime_args, build_probe_args, is_bandcamp_url, is_instagram_login_required_error,
@@ -13,9 +15,72 @@ use crate::config::DownloadOptions;
 use crate::engine::binary_mgr::{configure_subprocess, managed_bin_dir};
 use crate::models::{EngineKind, FormatInfo, VideoInfo};
 
+/// Execute a `yt-dlp` subprocess with a Job Object guard, timeout, and optional cancellation token.
+pub async fn run_ytdlp_captured(
+    mut cmd: Command,
+    timeout_dur: Duration,
+    cancel: Option<&CancellationToken>,
+) -> anyhow::Result<std::process::Output> {
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let child = cmd.spawn()?;
+    let mut job_guard = crate::engine::process_guard::attach_job_guard(&child);
+    let wait_fut = child.wait_with_output();
+
+    if let Some(token) = cancel {
+        tokio::select! {
+            res = tokio::time::timeout(timeout_dur, wait_fut) => {
+                if let Some(mut g) = job_guard.take() {
+                    let _ = g.terminate();
+                }
+                match res {
+                    Ok(out) => Ok(out?),
+                    Err(_) => anyhow::bail!(
+                        "连接或解析超时（超过 {} 秒未响应），请检查网络或代理设置",
+                        timeout_dur.as_secs()
+                    ),
+                }
+            }
+            _ = token.cancelled() => {
+                if let Some(mut g) = job_guard.take() {
+                    let _ = g.terminate();
+                }
+                anyhow::bail!("操作已取消")
+            }
+        }
+    } else {
+        match tokio::time::timeout(timeout_dur, wait_fut).await {
+            Ok(out) => {
+                if let Some(mut g) = job_guard.take() {
+                    let _ = g.terminate();
+                }
+                Ok(out?)
+            }
+            Err(_) => {
+                if let Some(mut g) = job_guard.take() {
+                    let _ = g.terminate();
+                }
+                anyhow::bail!(
+                    "连接或解析超时（超过 {} 秒未响应），请检查网络或代理设置",
+                    timeout_dur.as_secs()
+                )
+            }
+        }
+    }
+}
+
 /// Probe media information for a URL using `yt-dlp --dump-single-json`,
 /// falling back to direct HTTP HEAD inspection for direct file URLs.
+#[allow(dead_code)]
 pub async fn probe_media(url: &str, options: &DownloadOptions, ytdlp_path: Option<&Path>) -> anyhow::Result<VideoInfo> {
+    probe_media_cancellable(url, options, ytdlp_path, None).await
+}
+
+pub async fn probe_media_cancellable(
+    url: &str,
+    options: &DownloadOptions,
+    ytdlp_path: Option<&Path>,
+    cancel: Option<&CancellationToken>,
+) -> anyhow::Result<VideoInfo> {
     let trimmed = url.trim();
     if trimmed.is_empty() {
         anyhow::bail!("请输入有效的视频或媒体链接");
@@ -26,9 +91,9 @@ pub async fn probe_media(url: &str, options: &DownloadOptions, ytdlp_path: Optio
         let args = build_probe_args(trimmed, options);
         let mut cmd = Command::new(exe);
         configure_subprocess(&mut cmd);
-        cmd.args(&args).stdout(Stdio::piped()).stderr(Stdio::piped());
+        cmd.args(&args);
 
-        let output = cmd.output().await?;
+        let output = run_ytdlp_captured(cmd, Duration::from_secs(45), cancel).await?;
         if output.status.success() && !output.stdout.is_empty() {
             let value: serde_json::Value =
                 serde_json::from_slice(&output.stdout).map_err(|e| anyhow::anyhow!("解析 yt-dlp JSON 失败: {e}"))?;
@@ -176,7 +241,7 @@ pub async fn probe_media(url: &str, options: &DownloadOptions, ytdlp_path: Optio
     }
 
     anyhow::bail!(
-        "未检测到 yt-dlp.exe 内核。请前往【内核与历史】标签页一键下载官方 yt-dlp.exe，或输入直链媒体地址（如 .mp4/.mp3/.mkv）。"
+        "未检测到 yt-dlp.exe 内核。请前往【内核与环境】标签页一键下载官方 yt-dlp.exe，或输入直链媒体地址（如 .mp4/.mp3/.mkv）。"
     )
 }
 
@@ -304,10 +369,20 @@ fn check_known_non_media_url(raw: &str) -> anyhow::Result<()> {
 
 /// Lightweight pre-check before enqueueing an unprobed URL: verifies it is a valid media link
 /// and fetches its title + extractor without downloading or serializing full format lists.
+#[allow(dead_code)]
 pub async fn validate_media_url(
     url: &str,
     options: &DownloadOptions,
     ytdlp_path: Option<&Path>,
+) -> anyhow::Result<(String, Option<String>, Option<String>, EngineKind)> {
+    validate_media_url_cancellable(url, options, ytdlp_path, None).await
+}
+
+pub async fn validate_media_url_cancellable(
+    url: &str,
+    options: &DownloadOptions,
+    ytdlp_path: Option<&Path>,
+    cancel: Option<&CancellationToken>,
 ) -> anyhow::Result<(String, Option<String>, Option<String>, EngineKind)> {
     let trimmed = url.trim();
     if !is_valid_http_url(trimmed) {
@@ -344,9 +419,9 @@ pub async fn validate_media_url(
 
         let mut cmd = Command::new(exe);
         configure_subprocess(&mut cmd);
-        cmd.args(&args).stdout(Stdio::piped()).stderr(Stdio::piped());
+        cmd.args(&args);
 
-        let output = cmd.output().await?;
+        let output = run_ytdlp_captured(cmd, Duration::from_secs(25), cancel).await?;
         if output.status.success() {
             let stdout = String::from_utf8_lossy(&output.stdout);
             if let Some(line) = stdout.lines().find(|l| !l.trim().is_empty()) {
@@ -529,19 +604,27 @@ pub fn infer_filename_from_url(url: &str) -> String {
         .next()
         .filter(|s| !s.is_empty())
         .unwrap_or("download.bin");
-    sanitize_windows_filename(candidate)
+    crate::models::sanitize_windows_filename(candidate)
 }
 
-pub fn sanitize_windows_filename(name: &str) -> String {
-    name.chars()
-        .map(|c| {
-            if matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') {
-                '_'
-            } else {
-                c
-            }
-        })
-        .collect()
+/// Remove stale extracted thumbnail cache files older than `max_age_days` from `%TEMP%\winy_thumbs`.
+pub fn cleanup_stale_thumb_cache(max_age_days: u64) {
+    let thumb_dir = std::env::temp_dir().join("winy_thumbs");
+    let Ok(entries) = std::fs::read_dir(thumb_dir) else {
+        return;
+    };
+    let max_age = Duration::from_secs(max_age_days.saturating_mul(86_400));
+    let now = std::time::SystemTime::now();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_file()
+            && let Ok(meta) = entry.metadata()
+            && let Ok(modified) = meta.modified()
+            && now.duration_since(modified).is_ok_and(|age| age > max_age)
+        {
+            let _ = std::fs::remove_file(path);
+        }
+    }
 }
 
 fn find_ffmpeg_tool(ytdlp_path: Option<&Path>, exe_name: &str, fallback_name: &str) -> std::path::PathBuf {
@@ -810,9 +893,9 @@ async fn fetch_bilibili_first_part(url: &str, ytdlp_exe: &Path, options: &Downlo
 
     let mut cmd = Command::new(ytdlp_exe);
     configure_subprocess(&mut cmd);
-    cmd.args(&args).stdout(Stdio::piped()).stderr(Stdio::piped());
+    cmd.args(&args);
 
-    let output = cmd.output().await.ok()?;
+    let output = run_ytdlp_captured(cmd, Duration::from_secs(20), None).await.ok()?;
     if !output.status.success() || output.stdout.is_empty() {
         return None;
     }
@@ -1281,9 +1364,9 @@ pub(crate) async fn fetch_single_video_thumbnail_via_ytdlp(
 
     let mut cmd = Command::new(ytdlp_exe);
     configure_subprocess(&mut cmd);
-    cmd.args(&args).stdout(Stdio::piped()).stderr(Stdio::piped());
+    cmd.args(&args);
 
-    let output = cmd.output().await.ok()?;
+    let output = run_ytdlp_captured(cmd, Duration::from_secs(15), None).await.ok()?;
     if !output.status.success() || output.stdout.is_empty() {
         return None;
     }

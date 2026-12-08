@@ -6,7 +6,7 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use crate::command_builder::{build_download_args, format_command_preview};
+use crate::command_builder::{build_download_args, format_command_preview, normalize_url_for_ytdlp};
 use crate::config::{AppConfig, CookieBrowser, DownloadOptions, PlaylistMode, QualityPreset, SponsorBlockMode};
 use crate::engine::binary_mgr;
 use crate::engine::downloader::{DownloadJob, WorkerEvent, run_download_job};
@@ -282,9 +282,11 @@ pub fn run_cli_mode(cli: CliArgs) -> anyhow::Result<()> {
         let config = AppConfig::load();
         let options = apply_cli_to_options(&cli, &config.default_options);
 
+        let proxy_opt = (!options.proxy.trim().is_empty()).then(|| options.proxy.trim().to_string());
+
         if cli.install_ytdlp {
             println!("[WinYtdlp] 正在从 GitHub Releases 下载最新 yt-dlp.exe ...");
-            let (path, version) = binary_mgr::install_or_update_ytdlp(|down, total| {
+            let (path, version) = binary_mgr::install_or_update_ytdlp(proxy_opt.as_deref(), |down, total| {
                 if let Some(t) = total {
                     let pct = (down as f64 / t.max(1) as f64) * 100.0;
                     eprint!("\r下载进度: {pct:5.1}% ({}/{})", format_bytes(down), format_bytes(t));
@@ -299,7 +301,7 @@ pub fn run_cli_mode(cli: CliArgs) -> anyhow::Result<()> {
 
         if cli.install_ffmpeg {
             println!("[WinYtdlp] 正在从 yt-dlp/FFmpeg-Builds 下载并解压最新 ffmpeg ...");
-            let (path, version) = binary_mgr::install_or_update_ffmpeg(|down, total, stage| {
+            let (path, version) = binary_mgr::install_or_update_ffmpeg(proxy_opt.as_deref(), |down, total, stage| {
                 if let Some(t) = total {
                     let pct = (down as f64 / t.max(1) as f64) * 100.0;
                     eprint!("\r{stage}: {pct:5.1}% ({}/{})", format_bytes(down), format_bytes(t));
@@ -350,70 +352,107 @@ pub fn run_cli_mode(cli: CliArgs) -> anyhow::Result<()> {
             let (tx, mut rx) = mpsc::unbounded_channel();
             let cancel_token = CancellationToken::new();
             let pause_flag = Arc::new(AtomicBool::new(false));
+            let task_id = deterministic_cli_task_id(url, &options);
             let job = DownloadJob {
-                task_id: Uuid::new_v4(),
+                task_id,
                 url: url.clone(),
                 options: options.clone(),
                 engine_kind,
                 ytdlp_path: binaries.ytdlp_path.clone(),
                 ffmpeg_path: binaries.ffmpeg_path.clone(),
                 is_live: false,
-                cancel_token,
-                pause_flag,
+                cancel_token: cancel_token.clone(),
+                pause_flag: pause_flag.clone(),
             };
 
             let handle = tokio::spawn(async move {
                 run_download_job(job, tx).await;
             });
 
-            while let Some(ev) = rx.recv().await {
-                match ev {
-                    WorkerEvent::Progress { progress, .. } => {
-                        let speed = progress
-                            .speed_bytes_per_sec
-                            .map(format_speed)
-                            .unwrap_or_else(|| "-".to_string());
-                        let eta = progress
-                            .eta_seconds
-                            .map(format_eta)
-                            .unwrap_or_else(|| "--:--".to_string());
-                        eprint!(
-                            "\r[进度] {:5.1}% | 已下 {} | 速度 {} | ETA {}   ",
-                            progress.percent,
-                            format_bytes(progress.downloaded_bytes),
-                            speed,
-                            eta
-                        );
+            let mut interrupted = false;
+            loop {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c(), if !interrupted => {
+                        interrupted = true;
+                        eprintln!("\n[WinYtdlp] 收到中断信号，正在安全停止子进程（已保留断点续传临时目录）...");
+                        pause_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                        cancel_token.cancel();
                     }
-                    WorkerEvent::StatusChanged { status, .. } => {
-                        println!("\n[状态] {}", status.display_label());
+                    maybe_ev = rx.recv() => {
+                        let Some(ev) = maybe_ev else { break; };
+                        match ev {
+                            WorkerEvent::Progress { progress, .. } => {
+                                let speed = progress
+                                    .speed_bytes_per_sec
+                                    .map(format_speed)
+                                    .unwrap_or_else(|| "-".to_string());
+                                let eta = progress
+                                    .eta_seconds
+                                    .map(format_eta)
+                                    .unwrap_or_else(|| "--:--".to_string());
+                                eprint!(
+                                    "\r[进度] {:5.1}% | 已下 {} | 速度 {} | ETA {}   ",
+                                    progress.percent,
+                                    format_bytes(progress.downloaded_bytes),
+                                    speed,
+                                    eta
+                                );
+                            }
+                            WorkerEvent::StatusChanged { status, .. } => {
+                                println!("\n[状态] {}", status.display_label());
+                            }
+                            WorkerEvent::OutputFile { path, .. } => {
+                                println!("\n[输出] {}", path.display());
+                            }
+                            WorkerEvent::Finished { error: Some(err), .. } => {
+                                eprintln!("\n[错误] {err}");
+                            }
+                            WorkerEvent::Finished {
+                                final_path,
+                                error: None,
+                                was_paused,
+                                ..
+                            } => {
+                                if was_paused {
+                                    println!("\n[已暂停] 再次运行相同命令可继续断点续传");
+                                } else {
+                                    println!(
+                                        "\n[完成] {}",
+                                        final_path
+                                            .map(|p| p.display().to_string())
+                                            .unwrap_or_else(|| "下载已成功结束".to_string())
+                                    );
+                                }
+                            }
+                            _ => {}
+                        }
                     }
-                    WorkerEvent::OutputFile { path, .. } => {
-                        println!("\n[输出] {}", path.display());
-                    }
-                    WorkerEvent::Finished { error: Some(err), .. } => {
-                        eprintln!("\n[错误] {err}");
-                    }
-                    WorkerEvent::Finished {
-                        final_path,
-                        error: None,
-                        ..
-                    } => {
-                        println!(
-                            "\n[完成] {}",
-                            final_path
-                                .map(|p| p.display().to_string())
-                                .unwrap_or_else(|| "下载已成功结束".to_string())
-                        );
-                    }
-                    _ => {}
                 }
             }
             let _ = handle.await;
+            if interrupted {
+                break;
+            }
         }
 
         Ok(())
     })
+}
+
+fn deterministic_cli_task_id(url: &str, options: &DownloadOptions) -> Uuid {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(normalize_url_for_ytdlp(url).as_bytes());
+    hasher.update(b"\0");
+    hasher.update(options.save_dir.to_string_lossy().as_bytes());
+    hasher.update(b"\0");
+    hasher.update(options.quality_preset.label().as_bytes());
+    hasher.update(b"\0");
+    hasher.update(options.custom_format_expr.trim().as_bytes());
+    let digest = hasher.finalize();
+    let mut bytes = [0u8; 16];
+    bytes.copy_from_slice(&digest[..16]);
+    Uuid::from_bytes(bytes)
 }
 
 #[cfg(test)]

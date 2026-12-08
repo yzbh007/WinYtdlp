@@ -728,6 +728,7 @@ pub struct DownloadTask {
     pub status: TaskStatus,
     pub progress: TaskProgress,
     pub output_path: Option<PathBuf>,
+    pub predicted_output_path: Option<PathBuf>,
     pub logs: VecDeque<String>,
     pub created_at: DateTime<Utc>,
     pub completed_at: Option<DateTime<Utc>>,
@@ -757,6 +758,7 @@ impl DownloadTask {
             status: TaskStatus::Queued,
             progress: TaskProgress::default(),
             output_path: None,
+            predicted_output_path: None,
             logs: VecDeque::with_capacity(128),
             created_at: Utc::now(),
             completed_at: None,
@@ -776,6 +778,46 @@ impl DownloadTask {
             self.logs.pop_front();
         }
         self.logs.push_back(line.into());
+    }
+}
+
+/// Lightweight snapshot of a `DownloadTask` for SQLite persistence without cloning `logs`.
+#[derive(Debug, Clone)]
+pub struct QueueTaskSnapshot {
+    pub id: Uuid,
+    pub url: String,
+    pub title: String,
+    pub extractor: Option<String>,
+    pub thumbnail: Option<String>,
+    pub options: DownloadOptions,
+    pub command_preview: String,
+    pub status: TaskStatus,
+    pub progress: TaskProgress,
+    pub output_path: Option<PathBuf>,
+    pub created_at: DateTime<Utc>,
+    pub completed_at: Option<DateTime<Utc>>,
+    pub engine_kind: EngineKind,
+    pub is_live: bool,
+}
+
+impl From<&DownloadTask> for QueueTaskSnapshot {
+    fn from(task: &DownloadTask) -> Self {
+        Self {
+            id: task.id,
+            url: task.url.clone(),
+            title: task.title.clone(),
+            extractor: task.extractor.clone(),
+            thumbnail: task.thumbnail.clone(),
+            options: task.options.clone(),
+            command_preview: task.command_preview.clone(),
+            status: task.status.clone(),
+            progress: task.progress.clone(),
+            output_path: task.output_path.clone(),
+            created_at: task.created_at,
+            completed_at: task.completed_at,
+            engine_kind: task.engine_kind,
+            is_live: task.is_live,
+        }
     }
 }
 
@@ -876,11 +918,13 @@ pub fn format_subtitle_summary(langs: &[String]) -> String {
         return String::new();
     }
     let pick_best = |prefix: &str| -> Option<&str> {
+        let dash_prefix = format!("{prefix}-");
+        let under_prefix = format!("{prefix}_");
         langs
             .iter()
             .filter(|l| {
                 let low = l.to_ascii_lowercase();
-                low == prefix || low.starts_with(&format!("{prefix}-")) || low.starts_with(&format!("{prefix}_"))
+                low == prefix || low.starts_with(&dash_prefix) || low.starts_with(&under_prefix)
             })
             .min_by_key(|l| {
                 let low = l.to_ascii_lowercase();
@@ -965,25 +1009,64 @@ pub fn parse_file_lock_error(err: &str, known_output: Option<&std::path::Path>) 
     known_output.map(|p| (p.to_path_buf(), None))
 }
 
-/// Generate the next non-colliding file path like `name (1).ext`, `name (2).ext`.
-pub fn next_available_path(target: &std::path::Path) -> PathBuf {
-    let parent = target.parent().unwrap_or_else(|| std::path::Path::new("."));
-    let stem = target
-        .file_stem()
-        .map(|s| s.to_string_lossy().to_string())
-        .unwrap_or_else(|| "video".to_string());
-    let ext = target
-        .extension()
-        .map(|e| format!(".{}", e.to_string_lossy()))
-        .unwrap_or_default();
-
-    for idx in 1..=999 {
-        let candidate = parent.join(format!("{stem} ({idx}){ext}"));
-        if !candidate.exists() {
-            return candidate;
-        }
+/// Sanitize a filename or path segment for Windows NTFS: strips control chars and illegal
+/// characters, trims trailing dots/spaces, prefixes reserved device names (`CON`, `NUL`, `COM1`...),
+/// and caps length at 180 characters to prevent `MAX_PATH` issues.
+pub fn sanitize_windows_filename(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_control() || matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim().trim_end_matches(['.', ' ']);
+    if trimmed.is_empty() {
+        return "download".to_string();
     }
-    parent.join(format!("{stem} (copy){ext}"))
+    let stem_upper = trimmed.split('.').next().unwrap_or(trimmed).to_ascii_uppercase();
+    let is_reserved = matches!(
+        stem_upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    );
+    let safe = if is_reserved {
+        format!("_{trimmed}")
+    } else {
+        trimmed.to_string()
+    };
+    if safe.chars().count() > 180 {
+        safe.chars()
+            .take(180)
+            .collect::<String>()
+            .trim_end_matches(['.', ' '])
+            .to_string()
+    } else {
+        safe
+    }
 }
 
 fn is_nested_playlist_entry(item: &Value, entry_url: &str, duration: Option<f64>) -> bool {
@@ -1316,5 +1399,15 @@ mod tests {
             info.thumbnail.as_deref(),
             Some("https://thumb-cdn77.example.com/xv_15_t.jpg")
         );
+    }
+
+    #[test]
+    fn sanitizes_windows_filenames_including_reserved_devices_and_length() {
+        assert_eq!(sanitize_windows_filename("CON"), "_CON");
+        assert_eq!(sanitize_windows_filename("nul.mp4"), "_nul.mp4");
+        assert_eq!(sanitize_windows_filename("a<b>c:d/e\\f|g?h*... "), "a_b_c_d_e_f_g_h_");
+        assert_eq!(sanitize_windows_filename("   ...  "), "download");
+        let long = "x".repeat(250);
+        assert_eq!(sanitize_windows_filename(&long).chars().count(), 180);
     }
 }

@@ -136,37 +136,40 @@ pub fn apply_theme(ctx: &egui::Context, palette: Palette) {
     ctx.set_global_style(style);
 }
 
-/// Load Windows system CJK fonts (Microsoft YaHei / DengXian / SimHei) so Chinese UI renders crisply.
+/// Load Windows system CJK font (first available of Microsoft YaHei / DengXian / SimHei) plus
+/// Segoe UI Symbol as fallback fonts so Chinese UI renders crisply without loading ~37 MB of duplicates.
 pub fn install_windows_cjk_fonts(ctx: &egui::Context) {
-    let candidates = [
-        r"C:\Windows\Fonts\msyh.ttc",
-        r"C:\Windows\Fonts\Deng.ttf",
-        r"C:\Windows\Fonts\simhei.ttf",
-        r"C:\Windows\Fonts\seguisym.ttf",
-    ];
+    let fonts_dir = std::env::var_os("WINDIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"))
+        .join("Fonts");
 
     let mut fonts = FontDefinitions::default();
-    let mut loaded_names = Vec::new();
+    let mut fallback_names = Vec::new();
 
-    for (idx, path) in candidates.iter().enumerate() {
-        if let Ok(bytes) = std::fs::read(path) {
-            let name = format!("win_font_{idx}");
+    for cjk_file in ["msyh.ttc", "Deng.ttf", "simhei.ttf"] {
+        if let Ok(bytes) = std::fs::read(fonts_dir.join(cjk_file)) {
+            let name = "win_cjk_primary".to_string();
             fonts
                 .font_data
                 .insert(name.clone(), Arc::new(FontData::from_owned(bytes)));
-            loaded_names.push(name);
+            fallback_names.push(name);
+            break;
         }
     }
 
-    if !loaded_names.is_empty() {
-        if let Some(prop) = fonts.families.get_mut(&FontFamily::Proportional) {
-            for (pos, name) in loaded_names.iter().enumerate() {
-                prop.insert(pos.min(prop.len()), name.clone());
-            }
-        }
-        if let Some(mono) = fonts.families.get_mut(&FontFamily::Monospace) {
-            for name in &loaded_names {
-                mono.push(name.clone());
+    if let Ok(bytes) = std::fs::read(fonts_dir.join("seguisym.ttf")) {
+        let name = "win_symbols".to_string();
+        fonts
+            .font_data
+            .insert(name.clone(), Arc::new(FontData::from_owned(bytes)));
+        fallback_names.push(name);
+    }
+
+    if !fallback_names.is_empty() {
+        for family in [FontFamily::Proportional, FontFamily::Monospace] {
+            if let Some(list) = fonts.families.get_mut(&family) {
+                list.extend(fallback_names.iter().cloned());
             }
         }
     }

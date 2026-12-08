@@ -66,15 +66,17 @@ pub fn build_probe_args(url: &str, options: &DownloadOptions) -> Vec<String> {
 
     append_playlist_args(&mut args, options);
     let end = options.playlist_end.trim();
+    let is_single_video_with_playlist_ctx = extract_url_query_param(&normalized_url, "playlist").is_some()
+        && extract_current_video_id(&normalized_url).is_some();
     if options.playlist_mode != PlaylistMode::SingleVideo
         && options.playlist_items.trim().is_empty()
         && !end.is_empty()
-        && extract_url_query_param(&normalized_url, "list").is_some()
+        && !is_single_video_with_playlist_ctx
     {
         args.push("--playlist-end".to_string());
         args.push(end.to_string());
     }
-    append_network_auth_args(&mut args, options, false);
+    append_network_auth_args(&mut args, options, false, false);
     append_youtube_js_runtime_args(&mut args, &normalized_url, &[]);
 
     args.push(normalized_url);
@@ -120,12 +122,12 @@ pub fn build_download_args(
     {
         args.push("--no-playlist".to_string());
     }
-    append_network_auth_args(&mut args, options, true);
+    append_network_auth_args(&mut args, options, true, for_display);
 
     let extra_args = if options.extra_args.trim().is_empty() {
         Vec::new()
     } else {
-        split_shell_args(&options.extra_args)
+        sanitize_extra_args(split_shell_args(&options.extra_args))
     };
     append_domain_default_args(&mut args, &normalized_url, &extra_args);
     args.extend(extra_args);
@@ -258,6 +260,89 @@ pub fn can_auto_retry_with_firefox_cookies(url: &str, err: &str, options: &Downl
     (is_youtube_url(url) && is_youtube_bot_check_error(err))
         || (is_vimeo_url(url) && is_vimeo_login_required_error(err))
         || (is_instagram_url(url) && is_instagram_login_required_error(err))
+}
+
+/// Check whether a local Firefox profile with `cookies.sqlite` exists on this machine.
+pub fn has_firefox_cookie_db() -> bool {
+    let Some(roaming) = dirs::data_dir() else {
+        return false;
+    };
+    let profiles = roaming.join("Mozilla").join("Firefox").join("Profiles");
+    std::fs::read_dir(profiles)
+        .ok()
+        .into_iter()
+        .flatten()
+        .flatten()
+        .any(|e| e.path().join("cookies.sqlite").is_file())
+}
+
+const DANGEROUS_EXTRA_FLAGS: &[&str] = &[
+    "--exec",
+    "--exec-before-download",
+    "--config-location",
+    "--config-locations",
+    "--load-info-json",
+    "--batch-file",
+    "-a",
+    "--plugin-dirs",
+    "--paths",
+    "-P",
+    "--output",
+    "-o",
+    "--progress-template",
+];
+
+/// Strip high-risk command execution, external config, path redirection, and internal telemetry flags
+/// from user-supplied `extra_args`.
+pub fn sanitize_extra_args(tokens: Vec<String>) -> Vec<String> {
+    let mut out = Vec::with_capacity(tokens.len());
+    let mut skip_next = false;
+    for tok in tokens {
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        let flag = tok.split('=').next().unwrap_or(&tok);
+        if DANGEROUS_EXTRA_FLAGS.contains(&flag) {
+            tracing::warn!("blocked unsafe extra_arg in yt-dlp invocation: {flag}");
+            if !tok.contains('=') {
+                skip_next = true;
+            }
+            continue;
+        }
+        out.push(tok);
+    }
+    out
+}
+
+/// Normalize an output template so it cannot escape `save_dir` via drive prefixes, leading slashes, or `..`.
+pub fn sanitize_relative_output_template(tpl: &str) -> String {
+    let trimmed = tpl.trim().trim_start_matches(['/', '\\']);
+    let without_drive = if trimmed.as_bytes().get(1) == Some(&b':')
+        && trimmed.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
+    {
+        trimmed[2..].trim_start_matches(['/', '\\'])
+    } else {
+        trimmed
+    };
+    without_drive
+        .split(['/', '\\'])
+        .filter(|seg| !seg.is_empty())
+        .map(|seg| if seg.trim() == ".." { "_" } else { seg })
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+/// Mask password credentials inside a proxy URL for safe UI display and persistence.
+pub fn mask_proxy_credentials(proxy: &str) -> String {
+    let trimmed = proxy.trim();
+    if let Ok(mut parsed) = reqwest::Url::parse(trimmed)
+        && parsed.password().is_some()
+    {
+        let _ = parsed.set_password(Some("***"));
+        return parsed.to_string();
+    }
+    trimmed.to_string()
 }
 
 /// Append `--js-runtimes <runtime>` for YouTube URLs so `yt-dlp` can solve JS `n`/`sig` challenges
@@ -424,19 +509,21 @@ fn append_output_args(args: &mut Vec<String>, options: &DownloadOptions, url: &s
     if !tpl.is_empty() {
         let effective_tpl = if tpl == "%(title)s [%(id)s].%(ext)s" {
             if crate::engine::prober::looks_like_direct_media_url(url) {
-                "%(title)s.%(ext)s"
+                "%(title)s.%(ext)s".to_string()
             } else {
                 match options.quality_preset {
-                    QualityPreset::CustomFormat => "%(title)s [%(id)s] [%(format_id)s].%(ext)s",
-                    QualityPreset::BestMkv4K => "%(title)s [%(id)s] [4K].%(ext)s",
-                    _ => tpl,
+                    QualityPreset::CustomFormat => "%(title)s [%(id)s] [%(format_id)s].%(ext)s".to_string(),
+                    QualityPreset::BestMkv4K => "%(title)s [%(id)s] [4K].%(ext)s".to_string(),
+                    _ => tpl.to_string(),
                 }
             }
         } else {
-            tpl
+            sanitize_relative_output_template(tpl)
         };
-        args.push("-o".to_string());
-        args.push(effective_tpl.to_string());
+        if !effective_tpl.is_empty() {
+            args.push("-o".to_string());
+            args.push(effective_tpl);
+        }
     }
 
     if options.windows_filenames {
@@ -547,7 +634,12 @@ fn append_playlist_args(args: &mut Vec<String>, options: &DownloadOptions) {
     }
 }
 
-fn append_network_auth_args(args: &mut Vec<String>, options: &DownloadOptions, include_download_tuning: bool) {
+fn append_network_auth_args(
+    args: &mut Vec<String>,
+    options: &DownloadOptions,
+    include_download_tuning: bool,
+    for_display: bool,
+) {
     if let Some(browser) = options.cookie_browser.as_cli_value() {
         args.push("--cookies-from-browser".to_string());
         args.push(browser.to_string());
@@ -558,7 +650,12 @@ fn append_network_auth_args(args: &mut Vec<String>, options: &DownloadOptions, i
     }
     if !options.proxy.trim().is_empty() {
         args.push("--proxy".to_string());
-        args.push(options.proxy.trim().to_string());
+        let proxy_val = if for_display {
+            mask_proxy_credentials(&options.proxy)
+        } else {
+            options.proxy.trim().to_string()
+        };
+        args.push(proxy_val);
     }
 
     if include_download_tuning {
@@ -590,12 +687,12 @@ pub fn format_command_preview(exe: &str, args: &[String]) -> String {
 
 fn quote_arg(arg: &str) -> String {
     if arg.is_empty()
-        || arg
-            .chars()
-            .any(|c| c.is_whitespace() || matches!(c, '"' | '&' | '|' | '<' | '>' | '^' | '*'))
+        || arg.chars().any(|c| {
+            c.is_whitespace() || matches!(c, '"' | '\'' | '&' | '|' | '<' | '>' | '^' | '*' | '%' | '$' | '`')
+        })
     {
-        let escaped = arg.replace('"', "\\\"");
-        format!("\"{escaped}\"")
+        let escaped = arg.replace('\'', "''");
+        format!("'{escaped}'")
     } else {
         arg.to_string()
     }
@@ -657,8 +754,9 @@ mod tests {
         assert!(cmd.contains("--merge-output-format mp4"));
         assert!(cmd.contains("--embed-subs"));
         assert!(cmd.contains("--sponsorblock-remove sponsor,intro"));
-        assert!(cmd.contains("--download-sections \"*00:01:00-00:02:30\""));
-        assert!(cmd.contains("-P \"C:\\My Videos\""));
+        assert!(cmd.contains("--download-sections '*00:01:00-00:02:30'"));
+        assert!(cmd.contains("-P 'C:\\My Videos'"));
+        assert!(cmd.contains("-o '%(title)s [%(id)s].%(ext)s'"));
         assert!(cmd.ends_with("https://youtu.be/abc"));
     }
 
@@ -911,5 +1009,32 @@ mod tests {
 
         let out_pos = args.iter().position(|a| a == "-o").expect("missing -o flag");
         assert_eq!(args[out_pos + 1], "%(title)s [%(id)s].%(ext)s");
+    }
+
+    #[test]
+    fn sanitizes_extra_args_and_output_template_and_masks_proxy_in_preview() {
+        let mut opts = DownloadOptions {
+            extra_args: "--exec \"calc.exe\" --exec-before-download=whoami -P C:\\evil --add-headers Referer:https://a.com".to_string(),
+            output_template: r"C:\Windows\..\..\evil/%(title)s.%(ext)s".to_string(),
+            proxy: "http://alice:s3cr3t@127.0.0.1:7890".to_string(),
+            ..Default::default()
+        };
+
+        let display_args = build_download_args("https://example.com/watch?v=1", &opts, None, true);
+        assert!(!display_args.iter().any(|a| a.contains("exec") || a.contains("calc") || a.contains("whoami")));
+        assert!(display_args.windows(2).any(|w| w == ["--add-headers", "Referer:https://a.com"]));
+        let out_pos = display_args.iter().position(|a| a == "-o").expect("missing -o");
+        assert_eq!(display_args[out_pos + 1], "Windows/_/_/evil/%(title)s.%(ext)s");
+        let proxy_pos = display_args.iter().position(|a| a == "--proxy").expect("missing --proxy");
+        assert!(!display_args[proxy_pos + 1].contains("s3cr3t"));
+        assert!(display_args[proxy_pos + 1].contains("***"));
+
+        let exec_args = build_download_args("https://example.com/watch?v=1", &opts, None, false);
+        let exec_proxy_pos = exec_args.iter().position(|a| a == "--proxy").expect("missing --proxy");
+        assert_eq!(exec_args[exec_proxy_pos + 1], "http://alice:s3cr3t@127.0.0.1:7890");
+
+        opts.playlist_end = "25".to_string();
+        let channel_probe = build_probe_args("https://www.youtube.com/@channel/videos", &opts);
+        assert!(channel_probe.windows(2).any(|w| w == ["--playlist-end", "25"]));
     }
 }

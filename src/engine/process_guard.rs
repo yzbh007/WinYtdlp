@@ -119,13 +119,12 @@ mod imp {
             self.assigned
         }
 
-        pub fn terminate(&mut self) {
+        pub fn terminate(&mut self) -> bool {
             if self.handle != 0 {
                 // SAFETY: `self.handle` is a valid Job Object handle owned by this guard.
-                unsafe {
-                    let _ = TerminateJobObject(self.handle, 1);
-                }
+                return unsafe { TerminateJobObject(self.handle, 1) != 0 };
             }
+            false
         }
     }
 
@@ -168,7 +167,9 @@ mod imp {
             false
         }
 
-        pub fn terminate(&mut self) {}
+        pub fn terminate(&mut self) -> bool {
+            false
+        }
     }
 
     pub fn mark_dir_hidden(_path: &Path) {}

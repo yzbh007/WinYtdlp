@@ -12,10 +12,10 @@ use tokio::sync::{Notify, mpsc};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use crate::command_builder::can_auto_retry_with_firefox_cookies;
+use crate::command_builder::{can_auto_retry_with_firefox_cookies, has_firefox_cookie_db};
 use crate::config::{CookieBrowser, DownloadOptions};
 use crate::engine::downloader::{DownloadJob, WorkerEvent, run_download_job};
-use crate::models::{BinaryStatus, DownloadTask, EngineKind, VideoInfo};
+use crate::models::{BinaryStatus, DownloadTask, EngineKind, QueueTaskSnapshot, VideoInfo};
 use crate::storage::HistoryStore;
 
 /// Events delivered from the background Tokio engine to the GUI thread.
@@ -43,6 +43,8 @@ pub enum EngineEvent {
         title: String,
         extractor: Option<String>,
         thumbnail: Option<String>,
+        engine_kind: EngineKind,
+        used_firefox_fallback: bool,
         options: Box<DownloadOptions>,
     },
     EnqueueRejected {
@@ -279,13 +281,16 @@ pub struct EngineHandle {
     run_seq: Arc<AtomicU64>,
     gate: Arc<ConcurrencyGate>,
     history: Arc<tokio::sync::OnceCell<Option<HistoryStore>>>,
-    queue_pending: Arc<Mutex<Option<Vec<DownloadTask>>>>,
+    queue_pending: Arc<Mutex<Option<Vec<QueueTaskSnapshot>>>>,
     queue_notify: Arc<Notify>,
     queue_write_lock: Arc<tokio::sync::Mutex<()>>,
     queue_writer_stop: Arc<AtomicBool>,
     clipboard_monitor: Arc<AtomicBool>,
     ignored_clipboard_text: Arc<Mutex<Option<String>>>,
     thumbnail_semaphore: Arc<tokio::sync::Semaphore>,
+    validate_semaphore: Arc<tokio::sync::Semaphore>,
+    active_probe_cancel: Arc<Mutex<Option<CancellationToken>>>,
+    active_validate_cancel: Arc<Mutex<CancellationToken>>,
 }
 
 impl EngineHandle {
@@ -299,10 +304,15 @@ impl EngineHandle {
         let (event_tx, event_rx) = mpsc::unbounded_channel();
 
         let history = Arc::new(tokio::sync::OnceCell::new());
-        let queue_pending: Arc<Mutex<Option<Vec<DownloadTask>>>> = Arc::new(Mutex::new(None));
+        let queue_pending: Arc<Mutex<Option<Vec<QueueTaskSnapshot>>>> = Arc::new(Mutex::new(None));
         let queue_notify = Arc::new(Notify::new());
         let queue_write_lock = Arc::new(tokio::sync::Mutex::new(()));
         let queue_writer_stop = Arc::new(AtomicBool::new(false));
+
+        // Low-priority startup cleanup of stale thumbnail cache files (> 7 days).
+        runtime.spawn_blocking(|| {
+            prober::cleanup_stale_thumb_cache(7);
+        });
 
         // Dedicated serialized background writer that coalesces rapid queue snapshots.
         {
@@ -321,7 +331,7 @@ impl EngineHandle {
                             .await
                             .clone();
                         if let Some(store) = store
-                            && let Err(e) = store.replace_queue_tasks(&tasks).await
+                            && let Err(e) = store.sync_queue_tasks(&tasks).await
                         {
                             tracing::warn!("failed to persist queue snapshot: {e}");
                         }
@@ -352,9 +362,25 @@ impl EngineHandle {
                 clipboard_monitor: Arc::new(AtomicBool::new(false)),
                 ignored_clipboard_text: Arc::new(Mutex::new(None)),
                 thumbnail_semaphore: Arc::new(tokio::sync::Semaphore::new(4)),
+                validate_semaphore: Arc::new(tokio::sync::Semaphore::new(3)),
+                active_probe_cancel: Arc::new(Mutex::new(None)),
+                active_validate_cancel: Arc::new(Mutex::new(CancellationToken::new())),
             },
             event_rx,
         ))
+    }
+
+    /// Cancel any in-flight probe or direct-enqueue validation subprocesses immediately.
+    pub fn cancel_active_probe_and_validations(&self) {
+        if let Ok(mut slot) = self.active_probe_cancel.lock()
+            && let Some(tok) = slot.take()
+        {
+            tok.cancel();
+        }
+        if let Ok(mut slot) = self.active_validate_cancel.lock() {
+            slot.cancel();
+            *slot = CancellationToken::new();
+        }
     }
 
     pub fn set_clipboard_monitor(&self, enabled: bool) {
@@ -472,11 +498,21 @@ impl EngineHandle {
     }
 
     fn emit(&self, ev: EngineEvent) {
+        let throttle = matches!(
+            ev,
+            EngineEvent::Worker(WorkerEvent::Progress { .. } | WorkerEvent::LogLine { .. })
+                | EngineEvent::YtdlpInstallProgress { .. }
+                | EngineEvent::FfmpegInstallProgress { .. }
+        );
         let _ = self.event_tx.send(ev);
         if let Ok(guard) = self.repaint_ctx.lock()
             && let Some(ctx) = guard.as_ref()
         {
-            ctx.request_repaint();
+            if throttle {
+                ctx.request_repaint_after(std::time::Duration::from_millis(80));
+            } else {
+                ctx.request_repaint();
+            }
         }
     }
 
@@ -506,7 +542,7 @@ impl EngineHandle {
     }
 
     /// Schedule an asynchronous coalesced snapshot write of the current download queue.
-    pub fn schedule_queue_save(&self, tasks: Vec<DownloadTask>) {
+    pub fn schedule_queue_save(&self, tasks: Vec<QueueTaskSnapshot>) {
         if let Ok(mut slot) = self.queue_pending.lock() {
             *slot = Some(tasks);
         }
@@ -546,19 +582,20 @@ impl EngineHandle {
     }
 
     /// Synchronously flush the final queue snapshot on application shutdown.
-    pub fn flush_queue_sync(&self, tasks: Vec<DownloadTask>) {
+    pub fn flush_queue_sync(&self, tasks: &[DownloadTask]) {
         self.queue_writer_stop.store(true, Ordering::SeqCst);
         if let Ok(mut slot) = self.queue_pending.lock() {
             *slot = None;
         }
         self.queue_notify.notify_one();
+        let snapshots: Vec<QueueTaskSnapshot> = tasks.iter().map(QueueTaskSnapshot::from).collect();
         self.runtime.block_on(async {
             let _guard = self.queue_write_lock.lock().await;
             if let Some(store) = self.get_history().await {
-                if let Err(e) = store.replace_queue_tasks(&tasks).await {
+                if let Err(e) = store.sync_queue_tasks(&snapshots).await {
                     tracing::warn!("failed to flush persisted queue on shutdown: {e}");
                 }
-                if let Err(e) = store.save_all_task_logs(&tasks).await {
+                if let Err(e) = store.save_all_task_logs(tasks).await {
                     tracing::warn!("failed to flush persisted task logs on shutdown: {e}");
                 }
             }
@@ -573,10 +610,10 @@ impl EngineHandle {
         });
     }
 
-    pub fn install_or_update_ytdlp(&self) {
+    pub fn install_or_update_ytdlp(&self, proxy: Option<String>) {
         let this = self.clone();
         self.runtime.spawn(async move {
-            let res = binary_mgr::install_or_update_ytdlp(|downloaded, total| {
+            let res = binary_mgr::install_or_update_ytdlp(proxy.as_deref(), |downloaded, total| {
                 this.emit(EngineEvent::YtdlpInstallProgress { downloaded, total });
             })
             .await
@@ -585,10 +622,10 @@ impl EngineHandle {
         });
     }
 
-    pub fn install_or_update_ffmpeg(&self) {
+    pub fn install_or_update_ffmpeg(&self, proxy: Option<String>) {
         let this = self.clone();
         self.runtime.spawn(async move {
-            let res = binary_mgr::install_or_update_ffmpeg(|downloaded, total, stage| {
+            let res = binary_mgr::install_or_update_ffmpeg(proxy.as_deref(), |downloaded, total, stage| {
                 this.emit(EngineEvent::FfmpegInstallProgress {
                     downloaded,
                     total,
@@ -601,22 +638,46 @@ impl EngineHandle {
         });
     }
 
-    pub fn probe(&self, seq: u64, url: String, options: DownloadOptions, ytdlp_path: Option<PathBuf>) {
+    pub fn probe(
+        &self,
+        seq: u64,
+        url: String,
+        options: DownloadOptions,
+        ytdlp_path: Option<PathBuf>,
+    ) {
+        let cancel_token = CancellationToken::new();
+        if let Ok(mut slot) = self.active_probe_cancel.lock()
+            && let Some(prev) = slot.replace(cancel_token.clone())
+        {
+            prev.cancel();
+        }
         let this = self.clone();
         self.runtime.spawn(async move {
             let mut used_firefox_fallback = false;
-            let mut result = prober::probe_media(&url, &options, ytdlp_path.as_deref())
+            let mut result = prober::probe_media_cancellable(&url, &options, ytdlp_path.as_deref(), Some(&cancel_token))
                 .await
                 .map_err(|e| e.to_string());
-            if let Err(ref err) = result
-                && can_auto_retry_with_firefox_cookies(&url, err, &options)
+            if !cancel_token.is_cancelled()
+                && let Err(ref first_err) = result
+                && can_auto_retry_with_firefox_cookies(&url, first_err, &options)
+                && has_firefox_cookie_db()
             {
                 let mut firefox_opts = options.clone();
                 firefox_opts.cookie_browser = CookieBrowser::Firefox;
-                used_firefox_fallback = true;
-                result = prober::probe_media(&url, &firefox_opts, ytdlp_path.as_deref())
+                match prober::probe_media_cancellable(&url, &firefox_opts, ytdlp_path.as_deref(), Some(&cancel_token))
                     .await
-                    .map_err(|e| e.to_string());
+                {
+                    Ok(info) => {
+                        used_firefox_fallback = true;
+                        result = Ok(info);
+                    }
+                    Err(retry_err) => {
+                        let retry_msg = retry_err.to_string();
+                        if !retry_msg.to_ascii_lowercase().contains("cookies") {
+                            result = Err(retry_msg);
+                        }
+                    }
+                }
             }
             this.emit(EngineEvent::ProbeFinished {
                 seq,
@@ -626,24 +687,74 @@ impl EngineHandle {
         });
     }
 
-    pub fn validate_and_prepare_enqueue(&self, url: String, options: DownloadOptions, ytdlp_path: Option<PathBuf>) {
+    pub fn validate_and_prepare_enqueue(
+        &self,
+        url: String,
+        options: DownloadOptions,
+        ytdlp_path: Option<PathBuf>,
+    ) {
         let this = self.clone();
+        let sem = self.validate_semaphore.clone();
+        let cancel_token = self
+            .active_validate_cancel
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
         self.runtime.spawn(async move {
+            let _permit = tokio::select! {
+                p = sem.acquire_owned() => match p {
+                    Ok(p) => p,
+                    Err(_) => return,
+                },
+                _ = cancel_token.cancelled() => {
+                    this.emit(EngineEvent::EnqueueRejected {
+                        url,
+                        reason: "操作已取消".to_string(),
+                    });
+                    return;
+                }
+            };
             let mut active_opts = options;
-            let mut res = prober::validate_media_url(&url, &active_opts, ytdlp_path.as_deref()).await;
-            if let Err(ref e) = res
-                && can_auto_retry_with_firefox_cookies(&url, &e.to_string(), &active_opts)
+            let mut used_firefox_fallback = false;
+            let mut res =
+                prober::validate_media_url_cancellable(&url, &active_opts, ytdlp_path.as_deref(), Some(&cancel_token))
+                    .await;
+            if !cancel_token.is_cancelled()
+                && let Err(ref first_err) = res
+                && can_auto_retry_with_firefox_cookies(&url, &first_err.to_string(), &active_opts)
+                && has_firefox_cookie_db()
             {
-                active_opts.cookie_browser = CookieBrowser::Firefox;
-                res = prober::validate_media_url(&url, &active_opts, ytdlp_path.as_deref()).await;
+                let mut firefox_opts = active_opts.clone();
+                firefox_opts.cookie_browser = CookieBrowser::Firefox;
+                match prober::validate_media_url_cancellable(
+                    &url,
+                    &firefox_opts,
+                    ytdlp_path.as_deref(),
+                    Some(&cancel_token),
+                )
+                .await
+                {
+                    Ok(ok) => {
+                        active_opts = firefox_opts;
+                        used_firefox_fallback = true;
+                        res = Ok(ok);
+                    }
+                    Err(retry_err) => {
+                        if !retry_err.to_string().to_ascii_lowercase().contains("cookies") {
+                            res = Err(retry_err);
+                        }
+                    }
+                }
             }
             match res {
-                Ok((title, extractor, thumbnail, _kind)) => {
+                Ok((title, extractor, thumbnail, engine_kind)) => {
                     this.emit(EngineEvent::EnqueueValidated {
                         url,
                         title,
                         extractor,
                         thumbnail,
+                        engine_kind,
+                        used_firefox_fallback,
                         options: Box::new(active_opts),
                     });
                 }
@@ -797,7 +908,14 @@ impl EngineHandle {
             let relay_this = this.clone();
             let relay_handle = tokio::spawn(async move {
                 while let Some(ev) = wrx.recv().await {
-                    relay_this.emit(EngineEvent::Worker(ev));
+                    let is_current = relay_this
+                        .controls
+                        .lock()
+                        .ok()
+                        .is_none_or(|map| map.get(&task_id).is_none_or(|c| c.run_id == run_id));
+                    if is_current {
+                        relay_this.emit(EngineEvent::Worker(ev));
+                    }
                 }
             });
 
@@ -827,13 +945,15 @@ impl EngineHandle {
         });
     }
 
-    pub fn pause_task(&self, task_id: Uuid) {
+    pub fn pause_task(&self, task_id: Uuid) -> bool {
         if let Ok(map) = self.controls.lock()
             && let Some(ctrl) = map.get(&task_id)
         {
             ctrl.pause_flag.store(true, Ordering::SeqCst);
             ctrl.cancel_token.cancel();
+            return true;
         }
+        false
     }
 
     pub fn cancel_task(&self, task_id: Uuid) {

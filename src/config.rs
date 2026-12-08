@@ -413,7 +413,6 @@ pub struct AppConfig {
     pub dark_mode: bool,
     pub max_concurrent_downloads: usize,
     pub clipboard_monitor: bool,
-    pub auto_probe_on_paste: bool,
     pub custom_ytdlp_path: Option<PathBuf>,
     pub custom_ffmpeg_path: Option<PathBuf>,
     pub default_options: DownloadOptions,
@@ -426,7 +425,6 @@ impl Default for AppConfig {
             dark_mode: true,
             max_concurrent_downloads: 3,
             clipboard_monitor: false,
-            auto_probe_on_paste: true,
             custom_ytdlp_path: None,
             custom_ffmpeg_path: None,
             default_options: DownloadOptions::default(),
@@ -447,13 +445,34 @@ impl AppConfig {
     }
 
     pub fn load() -> Self {
+        Self::load_checked().0
+    }
+
+    pub fn load_checked() -> (Self, Option<String>) {
         let path = Self::config_file_path();
-        if let Ok(raw) = std::fs::read_to_string(&path)
-            && let Ok(cfg) = serde_json::from_str::<Self>(&raw)
-        {
-            return cfg;
+        let Ok(raw) = std::fs::read_to_string(&path) else {
+            return (Self::default(), None);
+        };
+        match serde_json::from_str::<Self>(&raw) {
+            Ok(mut cfg) => {
+                migrate_legacy_sub_langs(&mut cfg.default_options.sub_langs);
+                for p in &mut cfg.saved_presets {
+                    migrate_legacy_sub_langs(&mut p.options.sub_langs);
+                }
+                (cfg, None)
+            }
+            Err(e) => {
+                let ts = chrono::Local::now().format("%Y%m%d_%H%M%S");
+                let bak = path.with_file_name(format!("config.json.corrupt.{ts}.bak"));
+                let _ = std::fs::copy(&path, &bak);
+                let warn = format!(
+                    "配置文件解析失败 ({e})，已备份至 {} 并恢复默认配置",
+                    bak.display()
+                );
+                tracing::warn!("{warn}");
+                (Self::default(), Some(warn))
+            }
         }
-        Self::default()
     }
 
     pub fn save(&self) -> anyhow::Result<()> {
@@ -467,4 +486,31 @@ impl AppConfig {
         std::fs::rename(&tmp_path, &path).with_context(|| format!("替换配置文件失败: {}", path.display()))?;
         Ok(())
     }
+}
+
+/// Migrate legacy short subtitle language codes (e.g. `zh-Hans`, `en`) to exact regex patterns
+/// while preserving any unknown/custom user-specified `yt-dlp` language tokens untouched.
+pub fn migrate_legacy_sub_langs(sub_langs: &mut String) {
+    let mut cleaned: Vec<String> = Vec::new();
+    for raw in sub_langs.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        let mapped = match raw {
+            "zh-Hans" | "zh.*" => "zh-Hans(-[A-Za-z0-9_-]{11})?",
+            "zh-Hant" => "zh-Hant(-[A-Za-z0-9_-]{11})?",
+            "zh-TW" => "zh-TW(-[A-Za-z0-9_-]{11})?",
+            "en" | "en.*" => "en(-[A-Za-z0-9_-]{11})?",
+            "ja" => "ja(-[A-Za-z0-9_-]{11})?",
+            "ko" => "ko(-[A-Za-z0-9_-]{11})?",
+            "fr" => "fr(-[A-Za-z0-9_-]{11})?",
+            "de" => "de(-[A-Za-z0-9_-]{11})?",
+            "es" => "es(-[A-Za-z0-9_-]{11})?",
+            "ru" => "ru(-[A-Za-z0-9_-]{11})?",
+            "pt" => "pt(-[A-Za-z0-9_-]{11})?",
+            "ar" => "ar(-[A-Za-z0-9_-]{11})?",
+            other => other,
+        };
+        if !cleaned.iter().any(|s| s == mapped) {
+            cleaned.push(mapped.to_string());
+        }
+    }
+    *sub_langs = cleaned.join(",");
 }

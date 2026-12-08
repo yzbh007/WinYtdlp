@@ -409,7 +409,6 @@ fn render_subtitles_panel(ui: &mut egui::Ui, palette: Palette, options: &mut Dow
 
         ui.horizontal(|ui| {
             ui.spacing_mut().interact_size.y = ROW_HEIGHT;
-            normalize_legacy_sub_langs(&mut options.sub_langs);
             ui.add_enabled_ui(any_sub_enabled, |ui| {
                 ui.label("字幕语言:");
                 let summary = format_sub_langs_summary(&options.sub_langs);
@@ -426,10 +425,8 @@ fn render_subtitles_panel(ui: &mut egui::Ui, palette: Palette, options: &mut Dow
                             .map(str::to_string)
                             .collect();
                         let mut changed = false;
-                        let mut all_known: Vec<&str> = Vec::new();
                         for (codes_csv, label) in SUBTITLE_LANGUAGE_OPTIONS {
                             let codes: Vec<&str> = codes_csv.split(',').collect();
-                            all_known.extend(codes.iter().copied());
                             let mut checked = codes.iter().any(|c| tokens.iter().any(|t| t == c));
                             if square_checkbox(ui, &mut checked, *label).changed() {
                                 if checked {
@@ -445,7 +442,6 @@ fn render_subtitles_panel(ui: &mut egui::Ui, palette: Palette, options: &mut Dow
                             }
                         }
                         if changed {
-                            tokens.retain(|t| all_known.contains(&t.as_str()));
                             options.sub_langs = tokens.join(",");
                         }
                     });
@@ -464,11 +460,15 @@ fn render_subtitles_panel(ui: &mut egui::Ui, palette: Palette, options: &mut Dow
         });
 
         ui.add_space(4.0);
+        let embed_hint = "开启后下载完成时将调用 ffmpeg 写入文件，超大视频会增加后处理耗时";
         ui.horizontal_wrapped(|ui| {
-            square_checkbox(ui, &mut options.embed_thumbnail, "内嵌封面 (--embed-thumbnail)");
+            square_checkbox(ui, &mut options.embed_thumbnail, "内嵌封面 (--embed-thumbnail)")
+                .on_hover_text(embed_hint);
             square_checkbox(ui, &mut options.write_thumbnail, "另存封面图 (--write-thumbnail)");
-            square_checkbox(ui, &mut options.embed_metadata, "写入元数据 (--embed-metadata)");
-            square_checkbox(ui, &mut options.embed_chapters, "写入章节信息 (--embed-chapters)");
+            square_checkbox(ui, &mut options.embed_metadata, "写入元数据 (--embed-metadata)")
+                .on_hover_text(embed_hint);
+            square_checkbox(ui, &mut options.embed_chapters, "写入章节信息 (--embed-chapters)")
+                .on_hover_text(embed_hint);
         });
     });
 }
@@ -828,41 +828,6 @@ fn render_presets_panel(
     });
 }
 
-fn normalize_legacy_sub_langs(sub_langs: &mut String) {
-    let known: Vec<&str> = SUBTITLE_LANGUAGE_OPTIONS
-        .iter()
-        .flat_map(|(codes, _)| codes.split(','))
-        .collect();
-    let tokens: Vec<&str> = sub_langs.split(',').map(str::trim).filter(|s| !s.is_empty()).collect();
-    if tokens.iter().all(|t| known.contains(t)) {
-        return;
-    }
-
-    let mut cleaned: Vec<String> = Vec::new();
-    for raw in tokens {
-        let mapped = match raw {
-            "zh-Hans" | "zh.*" => "zh-Hans(-[A-Za-z0-9_-]{11})?",
-            "zh-Hant" => "zh-Hant(-[A-Za-z0-9_-]{11})?",
-            "zh-TW" => "zh-TW(-[A-Za-z0-9_-]{11})?",
-            "en" | "en.*" => "en(-[A-Za-z0-9_-]{11})?",
-            "ja" => "ja(-[A-Za-z0-9_-]{11})?",
-            "ko" => "ko(-[A-Za-z0-9_-]{11})?",
-            "fr" => "fr(-[A-Za-z0-9_-]{11})?",
-            "de" => "de(-[A-Za-z0-9_-]{11})?",
-            "es" => "es(-[A-Za-z0-9_-]{11})?",
-            "ru" => "ru(-[A-Za-z0-9_-]{11})?",
-            "pt" => "pt(-[A-Za-z0-9_-]{11})?",
-            "ar" => "ar(-[A-Za-z0-9_-]{11})?",
-            other if known.contains(&other) => other,
-            _ => continue,
-        };
-        if !cleaned.iter().any(|s| s == mapped) {
-            cleaned.push(mapped.to_string());
-        }
-    }
-    *sub_langs = cleaned.join(",");
-}
-
 fn format_sub_langs_summary(raw: &str) -> String {
     let tokens: Vec<&str> = raw.split(',').map(str::trim).filter(|s| !s.is_empty()).collect();
     if tokens.is_empty() {
@@ -905,11 +870,11 @@ mod tests {
             "已选 4 项 (简体中文、繁体中文…)"
         );
 
-        let mut legacy = "zh-Hans,zh-Hant,en.*,ja".to_string();
-        normalize_legacy_sub_langs(&mut legacy);
+        let mut legacy = "zh-Hans,zh-Hant,en.*,ja,live_chat".to_string();
+        crate::config::migrate_legacy_sub_langs(&mut legacy);
         assert_eq!(
             legacy,
-            "zh-Hans(-[A-Za-z0-9_-]{11})?,zh-Hant(-[A-Za-z0-9_-]{11})?,en(-[A-Za-z0-9_-]{11})?,ja(-[A-Za-z0-9_-]{11})?"
+            "zh-Hans(-[A-Za-z0-9_-]{11})?,zh-Hant(-[A-Za-z0-9_-]{11})?,en(-[A-Za-z0-9_-]{11})?,ja(-[A-Za-z0-9_-]{11})?,live_chat"
         );
     }
 }

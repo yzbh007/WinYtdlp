@@ -1,11 +1,12 @@
 use futures_util::StreamExt;
-use reqwest::header::{CONTENT_LENGTH, CONTENT_RANGE, RANGE};
+use reqwest::header::{CONTENT_LENGTH, CONTENT_RANGE, ETAG, IF_RANGE, LAST_MODIFIED, RANGE};
+use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::mpsc;
@@ -128,8 +129,7 @@ fn find_next_available_path_locked(target: &Path, reserved: &HashSet<PathBuf>) -
     let stem = target.file_stem().and_then(|s| s.to_str()).unwrap_or("output");
     let ext = target.extension().and_then(|s| s.to_str()).unwrap_or("");
 
-    let mut idx = 1usize;
-    loop {
+    for idx in 1..=9999usize {
         let name = if ext.is_empty() {
             format!("{stem} ({idx})")
         } else {
@@ -140,8 +140,14 @@ fn find_next_available_path_locked(target: &Path, reserved: &HashSet<PathBuf>) -
         if !candidate.exists() && !part_candidate.exists() && !reserved.contains(&candidate) {
             return candidate;
         }
-        idx += 1;
     }
+    let short_id = &Uuid::new_v4().simple().to_string()[..8];
+    let fallback_name = if ext.is_empty() {
+        format!("{stem} ({short_id})")
+    } else {
+        format!("{stem} ({short_id}).{ext}")
+    };
+    parent.join(fallback_name)
 }
 
 /// Atomically reserve the next unused output path across concurrent download workers.
@@ -153,17 +159,73 @@ fn reserve_available_path(target: &Path) -> ReservedPathGuard {
     ReservedPathGuard(candidate)
 }
 
+enum PathReservation {
+    Reserved(ReservedPathGuard),
+    SkipExisting(PathBuf),
+}
+
+fn acquire_output_path(target: &Path, mode: OverwriteMode) -> PathReservation {
+    let lock = RESERVED_PATHS.get_or_init(|| Mutex::new(HashSet::new()));
+    let mut set = lock.lock().unwrap_or_else(|e| e.into_inner());
+
+    match mode {
+        OverwriteMode::SkipExisting if target.exists() => PathReservation::SkipExisting(target.to_path_buf()),
+        OverwriteMode::AutoRename | OverwriteMode::SkipExisting => {
+            let chosen = if !target.exists() && !set.contains(target) {
+                target.to_path_buf()
+            } else {
+                find_next_available_path_locked(target, &set)
+            };
+            set.insert(chosen.clone());
+            PathReservation::Reserved(ReservedPathGuard(chosen))
+        }
+        OverwriteMode::ForceOverwrite => {
+            let chosen = if !set.contains(target) {
+                target.to_path_buf()
+            } else {
+                find_next_available_path_locked(target, &set)
+            };
+            set.insert(chosen.clone());
+            PathReservation::Reserved(ReservedPathGuard(chosen))
+        }
+    }
+}
+
+/// Build an output template relative to `save_dir` for a renamed target path without mutating `save_dir`.
+fn build_relative_renamed_template(save_dir: &Path, next_path: &Path) -> String {
+    let rel_dir = next_path
+        .parent()
+        .and_then(|p| p.strip_prefix(save_dir).ok())
+        .filter(|rel| !rel.as_os_str().is_empty());
+    let escaped_stem = next_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("video")
+        .replace('%', "%%");
+    match rel_dir {
+        Some(rel) => {
+            let rel_norm = rel.to_string_lossy().replace('\\', "/").replace('%', "%%");
+            format!("{rel_norm}/{escaped_stem}.%(ext)s")
+        }
+        None => format!("{escaped_stem}.%(ext)s"),
+    }
+}
+
 /// Best-effort preflight collision check for probed single-video downloads when
 /// `OverwriteMode::AutoRename` is active.
 ///
 /// Expands the user's custom `output_template` with probed metadata; if every placeholder
 /// resolves and the target file already exists, rewrites `options` to target the next
 /// available `stem (N).%(ext)s` path so `yt-dlp` doesn't waste a full extraction pass.
-pub fn preflight_auto_rename_options(
+/// Resolve the expected final output path for a probed download, rewriting `options`
+/// to `stem (N).%(ext)s` if `OverwriteMode::AutoRename` is active and the target
+/// already exists on disk or is claimed by another active/queued task.
+pub fn resolve_probe_output_path(
     info: &crate::models::VideoInfo,
     options: &mut DownloadOptions,
+    active_paths: &[PathBuf],
 ) -> Option<PathBuf> {
-    if options.overwrite_mode != OverwriteMode::AutoRename || info.is_live {
+    if info.is_live {
         return None;
     }
 
@@ -178,29 +240,44 @@ pub fn preflight_auto_rename_options(
         if !fmt.is_empty() && !fmt.eq_ignore_ascii_case("auto") {
             vec![fmt]
         } else {
-            vec!["mp4", "mkv", "webm"]
+            match options.quality_preset {
+                crate::config::QualityPreset::BestMp4 | crate::config::QualityPreset::Compat1080p => vec!["mp4"],
+                crate::config::QualityPreset::BestMkv4K => vec!["mkv"],
+                _ => vec!["mp4", "mkv", "webm"],
+            }
         }
     };
 
-    let title = crate::engine::prober::sanitize_windows_filename(info.title.trim());
-    let id = crate::engine::prober::sanitize_windows_filename(info.id.trim());
-    let mut base = options
-        .output_template
+    let raw_tpl = options.output_template.trim();
+    let effective_tpl = if raw_tpl == "%(title)s [%(id)s].%(ext)s" {
+        match options.quality_preset {
+            crate::config::QualityPreset::CustomFormat => "%(title)s [%(id)s] [%(format_id)s].%(ext)s",
+            crate::config::QualityPreset::BestMkv4K => "%(title)s [%(id)s] [4K].%(ext)s",
+            _ => raw_tpl,
+        }
+    } else {
+        raw_tpl
+    };
+
+    let title = crate::models::sanitize_windows_filename(info.title.trim());
+    let id = crate::models::sanitize_windows_filename(info.id.trim());
+    let mut base = effective_tpl
         .replace("%(title)s", &title)
         .replace("%(id)s", &id);
     if let Some(uploader) = info.uploader.as_deref() {
         base = base.replace(
             "%(uploader)s",
-            &crate::engine::prober::sanitize_windows_filename(uploader.trim()),
+            &crate::models::sanitize_windows_filename(uploader.trim()),
         );
     }
     if let Some(channel) = info.channel.as_deref() {
         base = base.replace(
             "%(channel)s",
-            &crate::engine::prober::sanitize_windows_filename(channel.trim()),
+            &crate::models::sanitize_windows_filename(channel.trim()),
         );
     }
 
+    let mut first_candidate: Option<PathBuf> = None;
     for ext in exts {
         let expanded = base.replace("%(ext)s", ext);
         if expanded.contains("%(") {
@@ -210,23 +287,24 @@ pub fn preflight_auto_rename_options(
         for seg in expanded.split(['/', '\\']).filter(|s| !s.is_empty()) {
             candidate.push(seg);
         }
+        if first_candidate.is_none() {
+            first_candidate = Some(candidate.clone());
+        }
         let part_candidate = candidate.with_extension(format!("{ext}.part"));
-        if candidate.exists() || part_candidate.exists() {
-            let next_path = find_next_available_path(&candidate);
-            if let Some(parent) = next_path.parent() {
-                options.save_dir = parent.to_path_buf();
-            }
-            let stem = next_path
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("video")
-                .replace('%', "%%");
-            options.output_template = format!("{stem}.%(ext)s");
+        let in_active = active_paths.iter().any(|p| p == &candidate);
+        if options.overwrite_mode == OverwriteMode::AutoRename
+            && (candidate.exists() || part_candidate.exists() || in_active)
+        {
+            let lock = RESERVED_PATHS.get_or_init(|| Mutex::new(HashSet::new()));
+            let mut combined = lock.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            combined.extend(active_paths.iter().cloned());
+            let next_path = find_next_available_path_locked(&candidate, &combined);
+            options.output_template = build_relative_renamed_template(&options.save_dir, &next_path);
             options.overwrite_mode = OverwriteMode::SkipExisting;
             return Some(next_path);
         }
     }
-    None
+    first_candidate
 }
 
 const TEMP_ROOT_NAME: &str = ".winytdlp_tmp";
@@ -271,8 +349,9 @@ enum YtdlpRunOutcome {
 
 async fn run_ytdlp_process(job: &DownloadJob, ytdlp_exe: &Path, tx: &mpsc::UnboundedSender<WorkerEvent>) {
     let mut current_opts = job.options.clone();
-    let mut allow_auto_rename = true;
+    let mut rename_attempts: u8 = 0;
     let mut allow_thumbnail_fallback = true;
+    let mut _reserved_guard: Option<ReservedPathGuard> = None;
 
     loop {
         match run_ytdlp_once(
@@ -280,25 +359,18 @@ async fn run_ytdlp_process(job: &DownloadJob, ytdlp_exe: &Path, tx: &mpsc::Unbou
             ytdlp_exe,
             &current_opts,
             tx,
-            allow_auto_rename,
+            rename_attempts < 3,
             allow_thumbnail_fallback,
         )
         .await
         {
             YtdlpRunOutcome::Finished => break,
             YtdlpRunOutcome::NeedsAutoRename(existing_path) => {
-                allow_auto_rename = false;
+                rename_attempts += 1;
                 let guard = reserve_available_path(&existing_path);
                 let next_path = guard.0.clone();
-                if let Some(parent) = next_path.parent() {
-                    current_opts.save_dir = parent.to_path_buf();
-                }
-                let stem = next_path
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("video")
-                    .replace('%', "%%");
-                current_opts.output_template = format!("{stem}.%(ext)s");
+                _reserved_guard = Some(guard);
+                current_opts.output_template = build_relative_renamed_template(&current_opts.save_dir, &next_path);
                 current_opts.overwrite_mode = OverwriteMode::SkipExisting;
 
                 let _ = tx.send(WorkerEvent::LogLine {
@@ -345,6 +417,33 @@ async fn run_ytdlp_process(job: &DownloadJob, ytdlp_exe: &Path, tx: &mpsc::Unbou
     }
 }
 
+#[derive(Clone)]
+struct SidecarCandidate {
+    actual_path: PathBuf,
+    final_target: Option<(PathBuf, bool)>,
+}
+
+fn cleanup_owned_sidecars(sidecars: &[SidecarCandidate], temp_dir: &Path, run_started_at: SystemTime) {
+    for sc in sidecars {
+        if sc.actual_path.starts_with(temp_dir) {
+            let _ = std::fs::remove_file(&sc.actual_path);
+        } else if let Ok(meta) = std::fs::metadata(&sc.actual_path)
+            && meta
+                .created()
+                .or_else(|_| meta.modified())
+                .is_ok_and(|t| t >= run_started_at)
+        {
+            let _ = std::fs::remove_file(&sc.actual_path);
+        }
+        if let Some((ref dst, existed_before)) = sc.final_target
+            && !existed_before
+            && dst.exists()
+        {
+            let _ = std::fs::remove_file(dst);
+        }
+    }
+}
+
 async fn run_ytdlp_once(
     job: &DownloadJob,
     ytdlp_exe: &Path,
@@ -353,6 +452,7 @@ async fn run_ytdlp_once(
     allow_auto_rename: bool,
     allow_thumbnail_fallback: bool,
 ) -> YtdlpRunOutcome {
+    let run_started_at = SystemTime::now();
     let mut args = build_download_args(&job.url, options, job.ffmpeg_path.as_deref(), false);
 
     let mut desired_live_ext: Option<&'static str> = None;
@@ -451,7 +551,7 @@ async fn run_ytdlp_once(
     let mut last_error_line: Option<String> = None;
     let mut detected_output_path: Option<PathBuf> = None;
     let mut fallback_sidecar_path: Option<PathBuf> = None;
-    let mut downloaded_sidecar_paths: Vec<PathBuf> = Vec::new();
+    let mut downloaded_sidecars: Vec<SidecarCandidate> = Vec::new();
     let mut tentative_output_path: Option<PathBuf> = None;
     let mut last_media_dest_path: Option<PathBuf> = None;
     let mut saw_video_remuxer = false;
@@ -560,12 +660,20 @@ async fn run_ytdlp_once(
                 }
                 let is_temp = using_temp_dir && path.starts_with(&temp_dir);
                 if current_dest_is_sidecar {
-                    if is_temp {
-                        if let Some(fname) = path.file_name() {
-                            downloaded_sidecar_paths.push(options.save_dir.join(fname));
-                        }
+                    let final_target = if is_temp {
+                        path.file_name().map(|fname| {
+                            let dst = options.save_dir.join(fname);
+                            let existed = dst.exists();
+                            (dst, existed)
+                        })
                     } else {
-                        downloaded_sidecar_paths.push(path.clone());
+                        None
+                    };
+                    downloaded_sidecars.push(SidecarCandidate {
+                        actual_path: path.clone(),
+                        final_target,
+                    });
+                    if !is_temp {
                         fallback_sidecar_path = Some(path);
                     }
                 } else if !is_temp {
@@ -698,9 +806,7 @@ async fn run_ytdlp_once(
             }
         }
         if was_cancelled {
-            for sidecar in &downloaded_sidecar_paths {
-                let _ = std::fs::remove_file(sidecar);
-            }
+            cleanup_owned_sidecars(&downloaded_sidecars, &temp_dir, run_started_at);
             if let Some(ref p) = detected_output_path {
                 cleanup_partial_output_files(p);
             }
@@ -731,11 +837,9 @@ async fn run_ytdlp_once(
                 && !saw_media_download.load(Ordering::Relaxed)
                 && let Some(existing_path) = detected_output_path
             {
-                // Clean up any sidecar files (e.g. subtitles) newly downloaded during this
-                // pre-rename pass so they don't linger alongside the `(1)` renamed output.
-                for sidecar in downloaded_sidecar_paths {
-                    let _ = std::fs::remove_file(sidecar);
-                }
+                // Clean up only sidecar files newly created by this pre-rename pass so
+                // pre-existing user subtitles/thumbnails are never deleted.
+                cleanup_owned_sidecars(&downloaded_sidecars, &temp_dir, run_started_at);
                 return YtdlpRunOutcome::NeedsAutoRename(existing_path);
             }
 
@@ -888,12 +992,47 @@ async fn run_ytdlp_once(
                 });
                 return YtdlpRunOutcome::Finished;
             }
-            if allow_thumbnail_fallback
-                && saw_thumbnail_convertor
+            if saw_thumbnail_convertor
                 && options.embed_thumbnail
                 && last_error_line.as_deref().is_some_and(is_thumbnail_convert_error)
             {
-                return YtdlpRunOutcome::RetryWithoutEmbedThumbnail;
+                if let Some(src_path) = last_media_dest_path.as_deref()
+                    && let Some(rescued) = rescue_remux_failed_source(
+                        src_path,
+                        None,
+                        using_temp_dir.then_some(temp_dir.as_path()),
+                        options,
+                    )
+                    .await
+                {
+                    if using_temp_dir {
+                        cleanup_task_temp_dir(&options.save_dir, job.task_id);
+                    }
+                    let file_size = std::fs::metadata(&rescued).ok().map(|m| m.len());
+                    let _ = tx.send(WorkerEvent::LogLine {
+                        task_id: job.task_id,
+                        line: format!(
+                            "[WinYtdlp] 封面图格式不兼容，已跳过封面嵌入并直接保存已下载成品: {}",
+                            rescued.display()
+                        ),
+                    });
+                    let _ = tx.send(WorkerEvent::OutputFile {
+                        task_id: job.task_id,
+                        path: rescued.clone(),
+                    });
+                    let _ = tx.send(WorkerEvent::Finished {
+                        task_id: job.task_id,
+                        final_path: Some(rescued),
+                        file_size,
+                        error: None,
+                        was_paused: false,
+                        was_cancelled: false,
+                    });
+                    return YtdlpRunOutcome::Finished;
+                }
+                if allow_thumbnail_fallback {
+                    return YtdlpRunOutcome::RetryWithoutEmbedThumbnail;
+                }
             }
             let err_msg = last_error_line
                 .map(|line| format_ytdlp_primary_error(&line, &line))
@@ -926,8 +1065,7 @@ async fn terminate_child_tree(child: &mut tokio::process::Child, job_guard: &mut
     let used_job = if let Some(guard) = job_guard.as_mut()
         && guard.is_assigned()
     {
-        guard.terminate();
-        true
+        guard.terminate()
     } else {
         false
     };
@@ -949,65 +1087,84 @@ async fn terminate_child_tree(child: &mut tokio::process::Child, job_guard: &mut
     let _ = job_guard.take();
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct NativePartMeta {
+    url: String,
+    etag: Option<String>,
+    last_modified: Option<String>,
+    total_bytes: Option<u64>,
+}
+
 async fn run_native_http(job: &DownloadJob, tx: &mpsc::UnboundedSender<WorkerEvent>) {
     let filename = infer_filename_from_url(&job.url);
-    let mut final_path = job.options.save_dir.join(&filename);
-    let mut part_path = job.options.save_dir.join(format!("{filename}.part"));
+    let raw_target = job.options.save_dir.join(&filename);
 
-    let mut _reserved_guard: Option<ReservedPathGuard> = None;
-    if final_path.exists() {
-        match job.options.overwrite_mode {
-            OverwriteMode::AutoRename => {
-                let guard = reserve_available_path(&final_path);
-                final_path = guard.0.clone();
-                _reserved_guard = Some(guard);
-                let new_name = final_path.file_name().and_then(|s| s.to_str()).unwrap_or(&filename);
-                part_path = job.options.save_dir.join(format!("{new_name}.part"));
-                let _ = tx.send(WorkerEvent::LogLine {
-                    task_id: job.task_id,
-                    line: format!("[NativeHTTP] 检测到同名文件，自动重命名为: {}", final_path.display()),
-                });
-            }
-            OverwriteMode::SkipExisting => {
-                let size = std::fs::metadata(&final_path).ok().map(|m| m.len());
-                let _ = tx.send(WorkerEvent::OutputFile {
-                    task_id: job.task_id,
-                    path: final_path.clone(),
-                });
-                let _ = tx.send(WorkerEvent::LogLine {
-                    task_id: job.task_id,
-                    line: format!("[NativeHTTP] 文件已存在，跳过下载: {}", final_path.display()),
-                });
-                let _ = tx.send(WorkerEvent::Progress {
-                    task_id: job.task_id,
-                    progress: TaskProgress {
-                        percent: 100.0,
-                        downloaded_bytes: size.unwrap_or(0),
-                        total_bytes: size,
-                        stage_label: "目标文件已存在（已跳过，未重复下载）".to_string(),
-                        ..Default::default()
-                    },
-                });
-                let _ = tx.send(WorkerEvent::Finished {
-                    task_id: job.task_id,
-                    final_path: Some(final_path),
-                    file_size: size,
-                    error: None,
-                    was_paused: false,
-                    was_cancelled: false,
-                });
-                return;
-            }
-            OverwriteMode::ForceOverwrite => {}
+    let _reserved_guard = match acquire_output_path(&raw_target, job.options.overwrite_mode) {
+        PathReservation::SkipExisting(existing) => {
+            let size = std::fs::metadata(&existing).ok().map(|m| m.len());
+            let _ = tx.send(WorkerEvent::OutputFile {
+                task_id: job.task_id,
+                path: existing.clone(),
+            });
+            let _ = tx.send(WorkerEvent::LogLine {
+                task_id: job.task_id,
+                line: format!("[NativeHTTP] 文件已存在，跳过下载: {}", existing.display()),
+            });
+            let _ = tx.send(WorkerEvent::Progress {
+                task_id: job.task_id,
+                progress: TaskProgress {
+                    percent: 100.0,
+                    downloaded_bytes: size.unwrap_or(0),
+                    total_bytes: size,
+                    stage_label: "目标文件已存在（已跳过，未重复下载）".to_string(),
+                    ..Default::default()
+                },
+            });
+            let _ = tx.send(WorkerEvent::Finished {
+                task_id: job.task_id,
+                final_path: Some(existing),
+                file_size: size,
+                error: None,
+                was_paused: false,
+                was_cancelled: false,
+            });
+            return;
         }
+        PathReservation::Reserved(guard) => guard,
+    };
+    let final_path = _reserved_guard.0.clone();
+    if final_path != raw_target {
+        let _ = tx.send(WorkerEvent::LogLine {
+            task_id: job.task_id,
+            line: format!("[NativeHTTP] 检测到同名冲突，自动重命名为: {}", final_path.display()),
+        });
     }
+
+    let temp_root = job.options.save_dir.join(TEMP_ROOT_NAME);
+    let temp_dir = task_temp_dir(&job.options.save_dir, job.task_id);
+    if let Err(e) = tokio::fs::create_dir_all(&temp_dir).await {
+        let _ = tx.send(WorkerEvent::Finished {
+            task_id: job.task_id,
+            final_path: None,
+            file_size: None,
+            error: Some(format!("创建临时目录失败: {e}")),
+            was_paused: false,
+            was_cancelled: false,
+        });
+        return;
+    }
+    mark_dir_hidden(&temp_root);
+    let part_path = temp_dir.join(format!("{filename}.part"));
+    let meta_path = temp_dir.join("part.meta.json");
 
     let _ = tx.send(WorkerEvent::OutputFile {
         task_id: job.task_id,
         path: final_path.clone(),
     });
 
-    let mut builder = reqwest::Client::builder().user_agent("WinYtdlp/0.1 (Windows; Rust)");
+    let mut builder = reqwest::Client::builder()
+        .user_agent("WinYtdlp/0.1 (Windows; Rust)")
+        .connect_timeout(Duration::from_secs(15));
     if !job.options.proxy.trim().is_empty()
         && let Ok(proxy) = reqwest::Proxy::all(job.options.proxy.trim())
     {
@@ -1029,10 +1186,17 @@ async fn run_native_http(job: &DownloadJob, tx: &mpsc::UnboundedSender<WorkerEve
         }
     };
 
-    let existing_len = if matches!(
+    let saved_meta: Option<NativePartMeta> = tokio::fs::read_to_string(&meta_path)
+        .await
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok());
+    let meta_valid = saved_meta.as_ref().is_some_and(|m| m.url == job.url);
+
+    let mut existing_len = if matches!(
         job.options.overwrite_mode,
         OverwriteMode::AutoRename | OverwriteMode::SkipExisting
-    ) && part_path.exists()
+    ) && meta_valid
+        && part_path.exists()
     {
         tokio::fs::metadata(&part_path).await.map(|m| m.len()).unwrap_or(0)
     } else {
@@ -1042,9 +1206,18 @@ async fn run_native_http(job: &DownloadJob, tx: &mpsc::UnboundedSender<WorkerEve
     let mut req = client.get(&job.url);
     if existing_len > 0 {
         req = req.header(RANGE, format!("bytes={existing_len}-"));
+        if let Some(ref meta) = saved_meta {
+            if let Some(ref etag) = meta.etag
+                && !etag.starts_with("W/")
+            {
+                req = req.header(IF_RANGE, etag);
+            } else if let Some(ref lm) = meta.last_modified {
+                req = req.header(IF_RANGE, lm);
+            }
+        }
     }
 
-    let resp = match req.send().await {
+    let mut resp = match req.send().await {
         Ok(r) => r,
         Err(e) => {
             let _ = tx.send(WorkerEvent::Finished {
@@ -1058,6 +1231,62 @@ async fn run_native_http(job: &DownloadJob, tx: &mpsc::UnboundedSender<WorkerEve
             return;
         }
     };
+
+    if resp.status() == reqwest::StatusCode::RANGE_NOT_SATISFIABLE && existing_len > 0 {
+        if let Some(ref meta) = saved_meta
+            && meta.total_bytes == Some(existing_len)
+        {
+            if final_path.exists() {
+                let _ = tokio::fs::remove_file(&final_path).await;
+            }
+            if tokio::fs::rename(&part_path, &final_path).await.is_ok() {
+                cleanup_task_temp_dir(&job.options.save_dir, job.task_id);
+                let _ = tx.send(WorkerEvent::Progress {
+                    task_id: job.task_id,
+                    progress: TaskProgress {
+                        percent: 100.0,
+                        downloaded_bytes: existing_len,
+                        total_bytes: Some(existing_len),
+                        speed_bytes_per_sec: None,
+                        eta_seconds: Some(0),
+                        fragment_index: None,
+                        fragment_count: None,
+                        stage_label: "下载完成".to_string(),
+                    },
+                });
+                let _ = tx.send(WorkerEvent::Finished {
+                    task_id: job.task_id,
+                    final_path: Some(final_path),
+                    file_size: Some(existing_len),
+                    error: None,
+                    was_paused: false,
+                    was_cancelled: false,
+                });
+                return;
+            }
+        }
+        let _ = tokio::fs::remove_file(&part_path).await;
+        let _ = tokio::fs::remove_file(&meta_path).await;
+        existing_len = 0;
+        let _ = tx.send(WorkerEvent::LogLine {
+            task_id: job.task_id,
+            line: "[NativeHTTP] 远端返回 416 Range Not Satisfiable，已自动清理旧分片并重新全量下载".to_string(),
+        });
+        resp = match client.get(&job.url).send().await {
+            Ok(r) => r,
+            Err(e) => {
+                let _ = tx.send(WorkerEvent::Finished {
+                    task_id: job.task_id,
+                    final_path: None,
+                    file_size: None,
+                    error: Some(format!("HTTP 重试请求失败: {e}")),
+                    was_paused: false,
+                    was_cancelled: false,
+                });
+                return;
+            }
+        };
+    }
 
     if !resp.status().is_success() {
         let _ = tx.send(WorkerEvent::Finished {
@@ -1088,6 +1317,24 @@ async fn run_native_http(job: &DownloadJob, tx: &mpsc::UnboundedSender<WorkerEve
     } else {
         resp.content_length()
     };
+
+    let new_meta = NativePartMeta {
+        url: job.url.clone(),
+        etag: resp
+            .headers()
+            .get(ETAG)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string),
+        last_modified: resp
+            .headers()
+            .get(LAST_MODIFIED)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string),
+        total_bytes,
+    };
+    if let Ok(json) = serde_json::to_string(&new_meta) {
+        let _ = tokio::fs::write(&meta_path, json).await;
+    }
 
     let mut downloaded = if resumed { existing_len } else { 0 };
     let mut file = match if resumed {
@@ -1136,11 +1383,11 @@ async fn run_native_http(job: &DownloadJob, tx: &mpsc::UnboundedSender<WorkerEve
                 }
                 drop(file);
                 if !was_paused {
-                    let _ = tokio::fs::remove_file(&part_path).await;
+                    cleanup_task_temp_dir(&job.options.save_dir, job.task_id);
                 }
                 let _ = tx.send(WorkerEvent::Finished {
                     task_id: job.task_id,
-                    final_path: if was_paused { Some(part_path) } else { None },
+                    final_path: None,
                     file_size: None,
                     error: None,
                     was_paused,
@@ -1227,6 +1474,7 @@ async fn run_native_http(job: &DownloadJob, tx: &mpsc::UnboundedSender<WorkerEve
         });
         return;
     }
+    cleanup_task_temp_dir(&job.options.save_dir, job.task_id);
 
     let _ = tx.send(WorkerEvent::Progress {
         task_id: job.task_id,
@@ -1669,7 +1917,7 @@ mod tests {
             ..Default::default()
         };
 
-        let renamed = preflight_auto_rename_options(&info, &mut opts).expect("should rename");
+        let renamed = resolve_probe_output_path(&info, &mut opts, &[]).expect("should rename");
         assert_eq!(renamed, dir.join("Alice - Demo Video (1).mp4"));
         assert_eq!(opts.output_template, "Alice - Demo Video (1).%(ext)s");
         assert_eq!(opts.overwrite_mode, OverwriteMode::SkipExisting);
@@ -1681,8 +1929,70 @@ mod tests {
             overwrite_mode: OverwriteMode::AutoRename,
             ..Default::default()
         };
-        assert!(preflight_auto_rename_options(&info, &mut complex_opts).is_none());
+        assert!(resolve_probe_output_path(&info, &mut complex_opts, &[]).is_none());
         assert_eq!(complex_opts.overwrite_mode, OverwriteMode::AutoRename);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_probe_output_path_avoids_active_concurrent_collision() {
+        let dir = std::env::temp_dir().join(format!("winytdlp_concurrent_rename_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let info = crate::models::VideoInfo {
+            id: "KbI-PCrmHoM".to_string(),
+            title: "Pet Shop Boys - Go West (Lyrics)".to_string(),
+            uploader: None,
+            channel: None,
+            duration: None,
+            duration_string: None,
+            view_count: None,
+            like_count: None,
+            upload_date: None,
+            webpage_url: "https://www.youtube.com/watch?v=KbI-PCrmHoM".to_string(),
+            extractor: None,
+            extractor_key: None,
+            thumbnail: None,
+            description: None,
+            is_live: false,
+            formats: Vec::new(),
+            subtitles: Default::default(),
+            automatic_captions: Default::default(),
+            entries: Vec::new(),
+            is_playlist: false,
+            playlist_title: None,
+            playlist_count: None,
+            engine_hint: EngineKind::YtDlp,
+        };
+
+        let mut first_opts = DownloadOptions {
+            save_dir: dir.clone(),
+            quality_preset: crate::config::QualityPreset::BestMp4,
+            overwrite_mode: OverwriteMode::AutoRename,
+            ..Default::default()
+        };
+        let first_target = resolve_probe_output_path(&info, &mut first_opts, &[]).expect("first target");
+        assert_eq!(first_target, dir.join("Pet Shop Boys - Go West (Lyrics) [KbI-PCrmHoM].mp4"));
+
+        // Even before the first file exists on disk, a concurrent second task must auto-rename.
+        let mut second_opts = DownloadOptions {
+            save_dir: dir.clone(),
+            quality_preset: crate::config::QualityPreset::Compat1080p,
+            overwrite_mode: OverwriteMode::AutoRename,
+            ..Default::default()
+        };
+        let second_target =
+            resolve_probe_output_path(&info, &mut second_opts, std::slice::from_ref(&first_target))
+                .expect("second target");
+        assert_eq!(
+            second_target,
+            dir.join("Pet Shop Boys - Go West (Lyrics) [KbI-PCrmHoM] (1).mp4")
+        );
+        assert_eq!(
+            second_opts.output_template,
+            "Pet Shop Boys - Go West (Lyrics) [KbI-PCrmHoM] (1).%(ext)s"
+        );
+        assert_eq!(second_opts.overwrite_mode, OverwriteMode::SkipExisting);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1737,8 +2047,10 @@ mod tests {
         std::fs::write(&src_mov, b"prores-master-bytes").unwrap();
         std::fs::write(&empty_mp4, b"").unwrap();
 
-        let mut opts = DownloadOptions::default();
-        opts.save_dir = root.clone();
+        let opts = DownloadOptions {
+            save_dir: root.clone(),
+            ..Default::default()
+        };
 
         assert!(is_remux_conversion_error("ERROR: Postprocessing: Conversion failed!"));
         assert!(!is_remux_conversion_error("ERROR: Unable to download webpage"));
@@ -1762,5 +2074,57 @@ mod tests {
         assert!(!empty_mp4.exists());
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sidecar_cleanup_preserves_preexisting_user_files() {
+        let root = std::env::temp_dir().join(format!("winytdlp_sidecar_guard_{}", Uuid::new_v4()));
+        let temp_dir = root.join(".winytdlp_tmp").join("task1");
+        std::fs::create_dir_all(&temp_dir).unwrap();
+
+        let existing_sub = root.join("video.zh-Hans.srt");
+        std::fs::write(&existing_sub, b"user-crafted-sub").unwrap();
+        let temp_sub = temp_dir.join("video.zh-Hans.srt");
+        std::fs::write(&temp_sub, b"new-temp-sub").unwrap();
+        let newly_created_sub = root.join("video.en.srt");
+        std::fs::write(&newly_created_sub, b"newly-created").unwrap();
+
+        let sidecars = vec![
+            SidecarCandidate {
+                actual_path: temp_sub.clone(),
+                final_target: Some((existing_sub.clone(), true)),
+            },
+            SidecarCandidate {
+                actual_path: temp_dir.join("video.en.srt"),
+                final_target: Some((newly_created_sub.clone(), false)),
+            },
+        ];
+
+        cleanup_owned_sidecars(&sidecars, &temp_dir, SystemTime::now());
+        assert!(existing_sub.exists(), "pre-existing user sidecar must never be deleted");
+        assert!(!temp_sub.exists(), "temp sidecar should be removed");
+        assert!(!newly_created_sub.exists(), "newly created sidecar should be removed");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn acquire_output_path_prevents_concurrent_same_name_collision() {
+        let root = std::env::temp_dir().join(format!("winytdlp_reserve_{}", Uuid::new_v4()));
+        let target = root.join("movie.mp4");
+
+        let PathReservation::Reserved(g1) = acquire_output_path(&target, OverwriteMode::AutoRename) else {
+            panic!("expected first reservation");
+        };
+        let PathReservation::Reserved(g2) = acquire_output_path(&target, OverwriteMode::AutoRename) else {
+            panic!("expected second reservation");
+        };
+        assert_eq!(g1.0, target);
+        assert_eq!(g2.0, root.join("movie (1).mp4"));
+        drop(g1);
+        drop(g2);
+
+        let tpl = build_relative_renamed_template(&root, &root.join("uploader").join("clip (1).mp4"));
+        assert_eq!(tpl, "uploader/clip (1).%(ext)s");
     }
 }

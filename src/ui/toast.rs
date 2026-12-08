@@ -273,8 +273,23 @@ impl ToastHost {
             self.items.remove(idx);
         }
 
-        if !self.items.is_empty() {
-            ctx.request_repaint_after(Duration::from_millis(16));
+        let next_delay = self
+            .items
+            .iter()
+            .map(|item| {
+                let in_enter = now.saturating_duration_since(item.created_at).as_secs_f32() < ENTER_ANIM_SECS;
+                if item.dismissing_at.is_some() || in_enter {
+                    Duration::from_millis(16)
+                } else {
+                    item.duration
+                        .saturating_sub(item.active_elapsed)
+                        .max(Duration::from_millis(20))
+                }
+            })
+            .min();
+
+        if let Some(delay) = next_delay {
+            ctx.request_repaint_after(delay);
         }
 
         rendered_rects

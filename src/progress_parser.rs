@@ -1,8 +1,6 @@
 use regex::Regex;
 use std::path::PathBuf;
 use std::sync::OnceLock;
-
-use crate::command_builder::PROGRESS_MARKER;
 use crate::models::TaskProgress;
 
 /// Parsed event produced from a single stdout/stderr line of `yt-dlp`.
@@ -42,6 +40,8 @@ fn ffmpeg_progress_re() -> &'static Regex {
     })
 }
 
+const PROGRESS_PREFIX: &str = "__WINYTDLP__|";
+
 /// Parse one output line from `yt-dlp` into structured progress, stage, or destination info.
 pub fn parse_ytdlp_line(raw_line: &str) -> ParsedLine {
     let line = raw_line.trim();
@@ -49,7 +49,7 @@ pub fn parse_ytdlp_line(raw_line: &str) -> ParsedLine {
         return ParsedLine::Log(String::new());
     }
 
-    if let Some(rest) = line.strip_prefix(&format!("{PROGRESS_MARKER}|"))
+    if let Some(rest) = line.strip_prefix(PROGRESS_PREFIX)
         && let Some(progress) = parse_template_payload(rest)
     {
         return ParsedLine::Progress(progress);

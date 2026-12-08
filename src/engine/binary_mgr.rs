@@ -1,7 +1,9 @@
 use futures_util::StreamExt;
+use sha2::{Digest, Sha256};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::time::Duration;
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 
@@ -9,8 +11,55 @@ use crate::config::AppConfig;
 use crate::models::BinaryStatus;
 
 const YTDLP_RELEASE_URL: &str = "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_win.zip";
+const YTDLP_SUMS_URL: &str = "https://github.com/yt-dlp/yt-dlp/releases/latest/download/SHA2-256SUMS";
 const FFMPEG_RELEASE_URL: &str =
     "https://github.com/yt-dlp/FFmpeg-Builds/releases/latest/download/ffmpeg-master-latest-win64-gpl.zip";
+const FFMPEG_SUMS_URL: &str = "https://github.com/yt-dlp/FFmpeg-Builds/releases/latest/download/checksums.sha256";
+
+fn build_download_client(proxy: Option<&str>) -> anyhow::Result<reqwest::Client> {
+    let mut b = reqwest::Client::builder()
+        .user_agent("WinYtdlp/0.1 (Windows; Rust)")
+        .connect_timeout(Duration::from_secs(15));
+    if let Some(p) = proxy.map(str::trim).filter(|s| !s.is_empty()) {
+        b = b.proxy(reqwest::Proxy::all(p)?);
+    }
+    Ok(b.build()?)
+}
+
+fn parse_sha256_sums(text: &str, filename: &str) -> Option<String> {
+    for line in text.lines() {
+        let mut it = line.split_whitespace();
+        if let (Some(hash), Some(name)) = (it.next(), it.next())
+            && name.trim_start_matches('*') == filename
+            && hash.len() == 64
+            && hash.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return Some(hash.to_ascii_lowercase());
+        }
+    }
+    None
+}
+
+async fn fetch_expected_sha256(client: &reqwest::Client, sums_url: &str, filename: &str) -> anyhow::Result<String> {
+    let text = tokio::time::timeout(Duration::from_secs(15), client.get(sums_url).send())
+        .await
+        .map_err(|_| anyhow::anyhow!("获取官方 SHA-256 校验清单超时"))??
+        .error_for_status()?
+        .text()
+        .await?;
+
+    parse_sha256_sums(&text, filename)
+        .ok_or_else(|| anyhow::anyhow!("官方校验清单中未找到 {filename} 的 SHA-256 记录"))
+}
+
+fn format_sha256_hex(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
 
 /// Windows process creation flag preventing console window flashes.
 #[cfg(windows)]
@@ -134,7 +183,7 @@ async fn read_version_output(bin: &Path, args: &[&str]) -> Option<String> {
 /// Download and extract the official Windows `--onedir` `yt-dlp_win.zip` release into
 /// `%LOCALAPPDATA%\WinYtdlp\bin` (`yt-dlp.exe` + `_internal/`), avoiding `--onefile`
 /// PyInstaller `_MEI*` temp extraction failures.
-pub async fn install_or_update_ytdlp<F>(mut on_progress: F) -> anyhow::Result<(PathBuf, String)>
+pub async fn install_or_update_ytdlp<F>(proxy: Option<&str>, mut on_progress: F) -> anyhow::Result<(PathBuf, String)>
 where
     F: FnMut(u64, Option<u64>) + Send,
 {
@@ -144,19 +193,26 @@ where
     let target_path = managed_ytdlp_path();
     let zip_part = bin_dir.join("yt-dlp_win.zip.part");
 
-    let client = reqwest::Client::builder()
-        .user_agent("WinYtdlp/0.1 (Windows; Rust)")
-        .build()?;
+    let client = build_download_client(proxy)?;
+    let expected_sha256 = fetch_expected_sha256(&client, YTDLP_SUMS_URL, "yt-dlp_win.zip").await?;
 
-    let resp = client.get(YTDLP_RELEASE_URL).send().await?.error_for_status()?;
+    let resp = tokio::time::timeout(Duration::from_secs(30), client.get(YTDLP_RELEASE_URL).send())
+        .await
+        .map_err(|_| anyhow::anyhow!("连接 yt-dlp 下载地址超时"))??
+        .error_for_status()?;
     let total = resp.content_length();
     let mut downloaded: u64 = 0;
 
     let mut file = tokio::fs::File::create(&zip_part).await?;
     let mut stream = resp.bytes_stream();
+    let mut hasher = Sha256::new();
 
-    while let Some(chunk) = stream.next().await {
+    while let Some(chunk) = tokio::time::timeout(Duration::from_secs(30), stream.next())
+        .await
+        .map_err(|_| anyhow::anyhow!("下载 yt-dlp 超时（超过 30 秒无数据）"))?
+    {
         let bytes = chunk?;
+        hasher.update(&bytes);
         file.write_all(&bytes).await?;
         downloaded += bytes.len() as u64;
         on_progress(downloaded, total);
@@ -164,6 +220,14 @@ where
 
     file.flush().await?;
     drop(file);
+
+    let actual_sha256 = format_sha256_hex(&hasher.finalize());
+    if actual_sha256 != expected_sha256 {
+        let _ = tokio::fs::remove_file(&zip_part).await;
+        anyhow::bail!(
+            "yt-dlp_win.zip SHA-256 校验失败（预期 {expected_sha256}，实际 {actual_sha256}），已中止安装"
+        );
+    }
 
     let zip_clone = zip_part.clone();
     let bin_clone = bin_dir.clone();
@@ -235,7 +299,7 @@ fn extract_ytdlp_from_zip(zip_path: &Path, bin_dir: &Path) -> anyhow::Result<()>
 
 /// Download and extract official `ffmpeg.exe` + `ffprobe.exe` from yt-dlp/FFmpeg-Builds
 /// into `%LOCALAPPDATA%\WinYtdlp\bin`.
-pub async fn install_or_update_ffmpeg<F>(mut on_progress: F) -> anyhow::Result<(PathBuf, String)>
+pub async fn install_or_update_ffmpeg<F>(proxy: Option<&str>, mut on_progress: F) -> anyhow::Result<(PathBuf, String)>
 where
     F: FnMut(u64, Option<u64>, &'static str) + Send,
 {
@@ -243,19 +307,28 @@ where
     tokio::fs::create_dir_all(&bin_dir).await?;
 
     let zip_part = bin_dir.join("ffmpeg-win64.zip.part");
-    let client = reqwest::Client::builder()
-        .user_agent("WinYtdlp/0.1 (Windows; Rust)")
-        .build()?;
+    let client = build_download_client(proxy)?;
+    on_progress(0, None, "正在获取官方 SHA-256 校验清单");
+    let expected_sha256 =
+        fetch_expected_sha256(&client, FFMPEG_SUMS_URL, "ffmpeg-master-latest-win64-gpl.zip").await?;
 
-    let resp = client.get(FFMPEG_RELEASE_URL).send().await?.error_for_status()?;
+    let resp = tokio::time::timeout(Duration::from_secs(30), client.get(FFMPEG_RELEASE_URL).send())
+        .await
+        .map_err(|_| anyhow::anyhow!("连接 ffmpeg 下载地址超时"))??
+        .error_for_status()?;
     let total = resp.content_length();
     let mut downloaded: u64 = 0;
 
     let mut file = tokio::fs::File::create(&zip_part).await?;
     let mut stream = resp.bytes_stream();
+    let mut hasher = Sha256::new();
 
-    while let Some(chunk) = stream.next().await {
+    while let Some(chunk) = tokio::time::timeout(Duration::from_secs(30), stream.next())
+        .await
+        .map_err(|_| anyhow::anyhow!("下载 ffmpeg 超时（超过 30 秒无数据）"))?
+    {
         let bytes = chunk?;
+        hasher.update(&bytes);
         file.write_all(&bytes).await?;
         downloaded += bytes.len() as u64;
         on_progress(downloaded, total, "正在下载 ffmpeg 套件");
@@ -263,6 +336,14 @@ where
 
     file.flush().await?;
     drop(file);
+
+    let actual_sha256 = format_sha256_hex(&hasher.finalize());
+    if actual_sha256 != expected_sha256 {
+        let _ = tokio::fs::remove_file(&zip_part).await;
+        anyhow::bail!(
+            "ffmpeg-master-latest-win64-gpl.zip SHA-256 校验失败（预期 {expected_sha256}，实际 {actual_sha256}），已中止安装"
+        );
+    }
 
     on_progress(downloaded, total, "正在解压 ffmpeg.exe 与 ffprobe.exe");
 
@@ -329,6 +410,18 @@ fn extract_ffmpeg_from_zip(zip_path: &Path, bin_dir: &Path) -> anyhow::Result<()
 mod tests {
     use super::*;
     use zip::write::SimpleFileOptions;
+
+    #[test]
+    fn parses_official_sha256_sums_lines() {
+        let sample = "\
+0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef  yt-dlp.exe\n\
+ABCDEF0123456789abcdef0123456789abcdef0123456789abcdef0123456789 *yt-dlp_win.zip\n";
+        assert_eq!(
+            parse_sha256_sums(sample, "yt-dlp_win.zip").as_deref(),
+            Some("abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789")
+        );
+        assert_eq!(parse_sha256_sums(sample, "missing.zip"), None);
+    }
 
     #[test]
     fn extract_ytdlp_from_zip_replaces_old_internal_and_cleans_staging() {

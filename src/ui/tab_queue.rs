@@ -1,5 +1,5 @@
 use egui::{Color32, CornerRadius, RichText, Stroke};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use uuid::Uuid;
 
@@ -13,6 +13,7 @@ use crate::ui::theme::{
 pub enum QueueAction {
     Pause(Uuid),
     ResumeOrRetry(Uuid),
+    RetryOverwriteLocked(Uuid),
     Prioritize(Uuid),
     Cancel(Uuid),
     Remove(Uuid),
@@ -45,6 +46,7 @@ pub struct QueueTabState {
     pub downloading_search: String,
     pub completed_search: String,
     pub pending_clear_completed_confirm: bool,
+    pub completed_file_exists: HashMap<Uuid, bool>,
 }
 
 pub fn render_queue_tab(
@@ -77,48 +79,58 @@ pub fn render_queue_tab(
 
     // 1. Fixed Top Telemetry + Bandwidth Chart Card (stays pinned while scrolling)
     card_frame(palette).show(ui, |ui| {
-        let chip_items: [(&str, String, Color32); 5] = [
+        let chip_items: [(&str, String, Color32); 4] = [
             ("进行中", active_count.to_string(), palette.accent),
             ("排队中", queued_count.to_string(), palette.warning),
             ("已暂停", paused_count.to_string(), palette.warning),
             ("失败", failed_count.to_string(), palette.danger),
-            ("已完成", done_count.to_string(), palette.success),
         ];
 
         let row_w = ui.available_width();
         let chip_spacing = 6.0;
-        let chips_w: f32 = chip_items
-            .iter()
-            .enumerate()
-            .map(|(idx, (label, val, _))| {
-                let lw = ui
-                    .painter()
-                    .layout_no_wrap(
-                        (*label).to_string(),
-                        egui::FontId::proportional(11.5),
-                        palette.text_muted,
-                    )
-                    .size()
-                    .x;
-                let vw = ui
-                    .painter()
-                    .layout_no_wrap(val.clone(), egui::FontId::proportional(13.0), palette.text_primary)
-                    .size()
-                    .x;
-                let w = lw + vw + 5.0 + 22.0;
-                if idx > 0 { w + chip_spacing } else { w }
-            })
-            .sum();
-
-        let conc_label_w = ui
-            .painter()
-            .layout_no_wrap(
-                "最大并发:".to_string(),
-                egui::FontId::proportional(12.0),
-                palette.text_secondary,
-            )
-            .size()
-            .x;
+        let kpi_key = (active_count, queued_count, paused_count, failed_count);
+        let kpi_cache_id = ui.id().with("queue_kpi_widths_cache");
+        let (chips_w, conc_label_w) = if let Some((cached_key, cw, lw)) = ui
+            .ctx()
+            .data(|d| d.get_temp::<((usize, usize, usize, usize), f32, f32)>(kpi_cache_id))
+            && cached_key == kpi_key
+        {
+            (cw, lw)
+        } else {
+            let cw: f32 = chip_items
+                .iter()
+                .enumerate()
+                .map(|(idx, (label, val, _))| {
+                    let lw = ui
+                        .painter()
+                        .layout_no_wrap(
+                            (*label).to_string(),
+                            egui::FontId::proportional(11.5),
+                            palette.text_muted,
+                        )
+                        .size()
+                        .x;
+                    let vw = ui
+                        .painter()
+                        .layout_no_wrap(val.clone(), egui::FontId::proportional(13.0), palette.text_primary)
+                        .size()
+                        .x;
+                    let w = lw + vw + 5.0 + 22.0;
+                    if idx > 0 { w + chip_spacing } else { w }
+                })
+                .sum();
+            let lw = ui
+                .painter()
+                .layout_no_wrap(
+                    "最大并发:".to_string(),
+                    egui::FontId::proportional(12.0),
+                    palette.text_secondary,
+                )
+                .size()
+                .x;
+            ui.ctx().data_mut(|d| d.insert_temp(kpi_cache_id, (kpi_key, cw, lw)));
+            (cw, lw)
+        };
         let conc_w = conc_label_w + 90.0 + ui.spacing().interact_size.x + 28.0;
 
         let render_chips = |ui: &mut egui::Ui| {
@@ -202,6 +214,9 @@ pub fn render_queue_tab(
                 &format!("已完成 ({done_count})"),
                 state.sub_tab == QueueSubTab::Completed,
             ) {
+                if state.sub_tab != QueueSubTab::Completed {
+                    state.completed_file_exists.clear();
+                }
                 state.sub_tab = QueueSubTab::Completed;
             }
         });
@@ -375,9 +390,22 @@ pub fn render_queue_tab(
                 return;
             }
 
+            let clip = ui.clip_rect().expand(240.0);
             for idx in visible_indices {
+                let card_h_id = ui.id().with(("queue_card_h", tasks[idx].id));
+                let cached_card_h = ui.ctx().data(|d| d.get_temp::<f32>(card_h_id));
+                let cursor_top = ui.cursor().top();
+                if !tasks[idx].show_logs
+                    && let Some(h) = cached_card_h
+                    && (cursor_top + h < clip.top() || cursor_top > clip.bottom())
+                {
+                    ui.allocate_exact_size(egui::vec2(ui.available_width(), h), egui::Sense::hover());
+                    ui.add_space(8.0);
+                    continue;
+                }
+
                 let task = &mut tasks[idx];
-        card_frame(palette).show(ui, |ui| {
+        let card_resp = card_frame(palette).show(ui, |ui| {
             let card_w = ui.available_width();
             ui.set_width(card_w);
             ui.set_max_width(card_w);
@@ -585,7 +613,7 @@ pub fn render_queue_tab(
                 }
             };
 
-            let render_buttons = |ui: &mut egui::Ui,
+            let mut render_buttons = |ui: &mut egui::Ui,
                                   task: &mut DownloadTask,
                                   actions: &mut Vec<QueueAction>| {
                 let log_label = if task.show_logs {
@@ -660,7 +688,7 @@ pub fn render_queue_tab(
                             actions.push(QueueAction::Remove(task.id));
                         }
                         if secondary_button(ui, palette, "重试覆盖").clicked() {
-                            actions.push(QueueAction::ResumeOrRetry(task.id));
+                            actions.push(QueueAction::RetryOverwriteLocked(task.id));
                         }
                         if temp_path.as_ref().is_some_and(|p| p.exists()) {
                             if secondary_button(ui, palette, "另存为...").clicked() {
@@ -675,16 +703,20 @@ pub fn render_queue_tab(
                         if danger_button(ui, palette, "移除").clicked() {
                             actions.push(QueueAction::Remove(task.id));
                         }
-                        if matches!(
-                task.status,
-                TaskStatus::Completed | TaskStatus::FileLocked { .. }
-            ) && let Some(path) = &task.output_path
-            {
-                            if secondary_button(ui, palette, "打开目录").clicked() {
-                                actions.push(QueueAction::RevealInExplorer(path.clone()));
-                            }
-                            if primary_button(ui, palette, "播放 / 打开").clicked() {
-                                actions.push(QueueAction::OpenFile(path.clone()));
+                        if let Some(path) = &task.output_path {
+                            let file_exists = *state
+                                .completed_file_exists
+                                .entry(task.id)
+                                .or_insert_with(|| path.exists());
+                            if file_exists {
+                                if secondary_button(ui, palette, "打开目录").clicked() {
+                                    actions.push(QueueAction::RevealInExplorer(path.clone()));
+                                }
+                                if primary_button(ui, palette, "播放 / 打开").clicked() {
+                                    actions.push(QueueAction::OpenFile(path.clone()));
+                                }
+                            } else {
+                                badge(ui, "文件不存在", palette.text_muted, palette.bg_card_elevated);
                             }
                         } else if secondary_button(ui, palette, "打开输出文件夹").clicked() {
                             actions.push(QueueAction::OpenFile(task.options.save_dir.clone()));
@@ -810,7 +842,7 @@ pub fn render_queue_tab(
                         ui.set_width(ui.available_width());
                         ui.add(
                             egui::Label::new(
-                                RichText::new(format!("$ {}", task.command_preview))
+                                RichText::new(format!("PS> {}", task.command_preview))
                                     .monospace()
                                     .size(11.5)
                                     .color(palette.accent),
@@ -864,6 +896,8 @@ pub fn render_queue_tab(
                 });
             }
         });
+        ui.ctx()
+            .data_mut(|d| d.insert_temp(card_h_id, card_resp.response.rect.height()));
         ui.add_space(8.0);
             }
         });

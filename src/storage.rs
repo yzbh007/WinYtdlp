@@ -1,7 +1,7 @@
 use chrono::{DateTime, Utc};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
 use sqlx::{Row, SqlitePool};
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 #[cfg(test)]
 use std::str::FromStr;
@@ -10,7 +10,7 @@ use uuid::Uuid;
 use crate::config::{AppConfig, DownloadOptions};
 #[cfg(test)]
 use crate::models::HistoryRecord;
-use crate::models::{DownloadTask, EngineKind, TaskProgress, TaskStatus};
+use crate::models::{DownloadTask, EngineKind, QueueTaskSnapshot, TaskProgress, TaskStatus};
 
 /// SQLite-backed download archive, history, and persistent queue store.
 #[derive(Clone)]
@@ -50,39 +50,42 @@ impl HistoryStore {
     }
 
     async fn migrate(&self) -> anyhow::Result<()> {
-        sqlx::query(
-            r#"
-            CREATE TABLE IF NOT EXISTS download_history (
-                id TEXT PRIMARY KEY NOT NULL,
-                url TEXT NOT NULL,
-                title TEXT NOT NULL,
-                format_summary TEXT NOT NULL,
-                output_path TEXT,
-                file_size INTEGER,
-                status TEXT NOT NULL,
-                error_message TEXT,
-                engine_kind TEXT NOT NULL,
-                created_at TEXT NOT NULL,
-                completed_at TEXT
-            );
-            CREATE INDEX IF NOT EXISTS idx_history_created_at
-                ON download_history(created_at DESC);
-            "#,
-        )
-        .execute(&self.pool)
-        .await?;
-
-        let cols = sqlx::query("PRAGMA table_info(download_history)")
-            .fetch_all(&self.pool)
+        #[cfg(test)]
+        {
+            sqlx::query(
+                r#"
+                CREATE TABLE IF NOT EXISTS download_history (
+                    id TEXT PRIMARY KEY NOT NULL,
+                    url TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    format_summary TEXT NOT NULL,
+                    output_path TEXT,
+                    file_size INTEGER,
+                    status TEXT NOT NULL,
+                    error_message TEXT,
+                    engine_kind TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    completed_at TEXT
+                );
+                CREATE INDEX IF NOT EXISTS idx_history_created_at
+                    ON download_history(created_at DESC);
+                "#,
+            )
+            .execute(&self.pool)
             .await?;
-        let has_error_col = cols.iter().any(|row| {
-            row.try_get::<String, _>("name")
-                .is_ok_and(|name| name == "error_message")
-        });
-        if !has_error_col {
-            sqlx::query("ALTER TABLE download_history ADD COLUMN error_message TEXT")
-                .execute(&self.pool)
+
+            let cols = sqlx::query("PRAGMA table_info(download_history)")
+                .fetch_all(&self.pool)
                 .await?;
+            let has_error_col = cols.iter().any(|row| {
+                row.try_get::<String, _>("name")
+                    .is_ok_and(|name| name == "error_message")
+            });
+            if !has_error_col {
+                sqlx::query("ALTER TABLE download_history ADD COLUMN error_message TEXT")
+                    .execute(&self.pool)
+                    .await?;
+            }
         }
 
         sqlx::query(
@@ -217,12 +220,18 @@ impl HistoryStore {
         Ok(())
     }
 
-    /// Atomically replace the persisted download queue snapshot while preserving task order.
-    pub async fn replace_queue_tasks(&self, tasks: &[DownloadTask]) -> anyhow::Result<()> {
+    /// Incrementally upsert the persisted download queue snapshot and delete removed IDs.
+    pub async fn sync_queue_tasks(&self, tasks: &[QueueTaskSnapshot]) -> anyhow::Result<()> {
         let mut tx = self.pool.begin().await?;
-        sqlx::query("DELETE FROM queue_tasks").execute(&mut *tx).await?;
+        if tasks.is_empty() {
+            sqlx::query("DELETE FROM queue_tasks").execute(&mut *tx).await?;
+            tx.commit().await?;
+            return Ok(());
+        }
 
+        let mut keep_ids = HashSet::with_capacity(tasks.len());
         for (idx, task) in tasks.iter().enumerate() {
+            let id_str = task.id.to_string();
             let options_json = serde_json::to_string(&task.options)?;
             let engine_kind = serde_json::to_string(&task.engine_kind)?;
             let status_json = serde_json::to_string(&task.status)?;
@@ -240,9 +249,19 @@ impl HistoryStore {
                     created_at, completed_at, is_live
                 )
                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+                ON CONFLICT(id) DO UPDATE SET
+                    sort_order = excluded.sort_order,
+                    title = excluded.title,
+                    thumbnail = excluded.thumbnail,
+                    options_json = excluded.options_json,
+                    command_preview = excluded.command_preview,
+                    status_json = excluded.status_json,
+                    progress_json = excluded.progress_json,
+                    output_path = excluded.output_path,
+                    completed_at = excluded.completed_at
                 "#,
             )
-            .bind(task.id.to_string())
+            .bind(&id_str)
             .bind(idx as i64)
             .bind(&task.url)
             .bind(&task.title)
@@ -259,10 +278,28 @@ impl HistoryStore {
             .bind(if task.is_live { 1_i64 } else { 0_i64 })
             .execute(&mut *tx)
             .await?;
+            keep_ids.insert(id_str);
+        }
+
+        let existing_rows = sqlx::query("SELECT id FROM queue_tasks").fetch_all(&mut *tx).await?;
+        for row in existing_rows {
+            let existing_id: String = row.try_get("id")?;
+            if !keep_ids.contains(&existing_id) {
+                sqlx::query("DELETE FROM queue_tasks WHERE id = ?1")
+                    .bind(&existing_id)
+                    .execute(&mut *tx)
+                    .await?;
+            }
         }
 
         tx.commit().await?;
         Ok(())
+    }
+
+    /// Atomically replace the persisted download queue snapshot while preserving task order.
+    pub async fn replace_queue_tasks(&self, tasks: &[DownloadTask]) -> anyhow::Result<()> {
+        let snapshots: Vec<QueueTaskSnapshot> = tasks.iter().map(QueueTaskSnapshot::from).collect();
+        self.sync_queue_tasks(&snapshots).await
     }
 
     /// Load all persisted download queue tasks ordered by `sort_order ASC`.
@@ -337,6 +374,7 @@ impl HistoryStore {
                 status,
                 progress,
                 output_path: output_path.filter(|s| !s.trim().is_empty()).map(PathBuf::from),
+                predicted_output_path: None,
                 logs,
                 created_at,
                 completed_at,
