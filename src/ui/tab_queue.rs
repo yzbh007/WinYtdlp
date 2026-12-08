@@ -338,6 +338,11 @@ pub fn render_queue_tab(
         });
     }
 
+    let first_queued_id = tasks
+        .iter()
+        .find(|t| matches!(t.status, TaskStatus::Queued))
+        .map(|t| t.id);
+
     egui::ScrollArea::vertical()
         .auto_shrink([false, false])
         .id_salt(("queue_tasks_scroll", state.sub_tab))
@@ -613,9 +618,11 @@ pub fn render_queue_tab(
                         if secondary_button(ui, palette, "暂停").clicked() {
                             actions.push(QueueAction::Pause(task.id));
                         }
-                        if secondary_button(ui, palette, "优先下载")
-                            .on_hover_text("移至排队最前方，不中断正在下载的任务")
-                            .clicked()
+                        if queued_count > 1
+                            && first_queued_id != Some(task.id)
+                            && secondary_button(ui, palette, "优先下载")
+                                .on_hover_text("移至排队最前方，不中断正在下载的任务")
+                                .clicked()
                         {
                             actions.push(QueueAction::Prioritize(task.id));
                         }
@@ -640,9 +647,10 @@ pub fn render_queue_tab(
                         if primary_button(ui, palette, resume_label).clicked() {
                             actions.push(QueueAction::ResumeOrRetry(task.id));
                         }
-                        if secondary_button(ui, palette, "优先下载")
-                            .on_hover_text("优先恢复并移至排队最前方，不中断正在下载的任务")
-                            .clicked()
+                        if queued_count > 0
+                            && secondary_button(ui, palette, "优先下载")
+                                .on_hover_text("优先恢复并移至排队最前方，不中断正在下载的任务")
+                                .clicked()
                         {
                             actions.push(QueueAction::Prioritize(task.id));
                         }

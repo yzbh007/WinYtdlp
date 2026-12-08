@@ -266,47 +266,81 @@ fn cleanup_partial_output_files(path: &Path) {
 enum YtdlpRunOutcome {
     Finished,
     NeedsAutoRename(PathBuf),
+    RetryWithoutEmbedThumbnail,
 }
 
 async fn run_ytdlp_process(job: &DownloadJob, ytdlp_exe: &Path, tx: &mpsc::UnboundedSender<WorkerEvent>) {
-    match run_ytdlp_once(job, ytdlp_exe, &job.options, tx, true).await {
-        YtdlpRunOutcome::Finished => {}
-        YtdlpRunOutcome::NeedsAutoRename(existing_path) => {
-            let guard = reserve_available_path(&existing_path);
-            let next_path = guard.0.clone();
-            let mut retry_opts = job.options.clone();
-            if let Some(parent) = next_path.parent() {
-                retry_opts.save_dir = parent.to_path_buf();
+    let mut current_opts = job.options.clone();
+    let mut allow_auto_rename = true;
+    let mut allow_thumbnail_fallback = true;
+
+    loop {
+        match run_ytdlp_once(
+            job,
+            ytdlp_exe,
+            &current_opts,
+            tx,
+            allow_auto_rename,
+            allow_thumbnail_fallback,
+        )
+        .await
+        {
+            YtdlpRunOutcome::Finished => break,
+            YtdlpRunOutcome::NeedsAutoRename(existing_path) => {
+                allow_auto_rename = false;
+                let guard = reserve_available_path(&existing_path);
+                let next_path = guard.0.clone();
+                if let Some(parent) = next_path.parent() {
+                    current_opts.save_dir = parent.to_path_buf();
+                }
+                let stem = next_path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("video")
+                    .replace('%', "%%");
+                current_opts.output_template = format!("{stem}.%(ext)s");
+                current_opts.overwrite_mode = OverwriteMode::SkipExisting;
+
+                let _ = tx.send(WorkerEvent::LogLine {
+                    task_id: job.task_id,
+                    line: format!("[WinYtdlp] 检测到同名文件已存在，自动重命名为: {}", next_path.display()),
+                });
+                let _ = tx.send(WorkerEvent::OutputFile {
+                    task_id: job.task_id,
+                    path: next_path,
+                });
+                let _ = tx.send(WorkerEvent::StatusChanged {
+                    task_id: job.task_id,
+                    status: TaskStatus::Downloading,
+                });
+                let _ = tx.send(WorkerEvent::Progress {
+                    task_id: job.task_id,
+                    progress: TaskProgress {
+                        stage_label: "发现同名文件，正在自动编号重下...".to_string(),
+                        ..Default::default()
+                    },
+                });
             }
-            let stem = next_path
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("video")
-                .replace('%', "%%");
-            retry_opts.output_template = format!("{stem}.%(ext)s");
-            retry_opts.overwrite_mode = OverwriteMode::SkipExisting;
-
-            let _ = tx.send(WorkerEvent::LogLine {
-                task_id: job.task_id,
-                line: format!("[WinYtdlp] 检测到同名文件已存在，自动重命名为: {}", next_path.display()),
-            });
-            let _ = tx.send(WorkerEvent::OutputFile {
-                task_id: job.task_id,
-                path: next_path,
-            });
-            let _ = tx.send(WorkerEvent::StatusChanged {
-                task_id: job.task_id,
-                status: TaskStatus::Downloading,
-            });
-            let _ = tx.send(WorkerEvent::Progress {
-                task_id: job.task_id,
-                progress: TaskProgress {
-                    stage_label: "发现同名文件，正在自动编号重下...".to_string(),
-                    ..Default::default()
-                },
-            });
-
-            let _ = run_ytdlp_once(job, ytdlp_exe, &retry_opts, tx, false).await;
+            YtdlpRunOutcome::RetryWithoutEmbedThumbnail => {
+                allow_thumbnail_fallback = false;
+                current_opts.embed_thumbnail = false;
+                let _ = tx.send(WorkerEvent::LogLine {
+                    task_id: job.task_id,
+                    line: "[WinYtdlp] 封面图转换失败（AVIF 等特殊封面不被 yt-dlp 的 ffmpeg 参数兼容），已自动跳过封面嵌入并完成保存".to_string(),
+                });
+                let _ = tx.send(WorkerEvent::StatusChanged {
+                    task_id: job.task_id,
+                    status: TaskStatus::Downloading,
+                });
+                let _ = tx.send(WorkerEvent::Progress {
+                    task_id: job.task_id,
+                    progress: TaskProgress {
+                        percent: 99.0,
+                        stage_label: "跳过不兼容封面，正在完成保存...".to_string(),
+                        ..Default::default()
+                    },
+                });
+            }
         }
     }
 }
@@ -317,6 +351,7 @@ async fn run_ytdlp_once(
     options: &DownloadOptions,
     tx: &mpsc::UnboundedSender<WorkerEvent>,
     allow_auto_rename: bool,
+    allow_thumbnail_fallback: bool,
 ) -> YtdlpRunOutcome {
     let mut args = build_download_args(&job.url, options, job.ffmpeg_path.as_deref(), false);
 
@@ -421,6 +456,7 @@ async fn run_ytdlp_once(
     let mut last_media_dest_path: Option<PathBuf> = None;
     let mut saw_video_remuxer = false;
     let mut remux_dest_path: Option<PathBuf> = None;
+    let mut saw_thumbnail_convertor = false;
     let mut was_cancelled = false;
     let mut was_paused = false;
     let saw_media_download = std::sync::atomic::AtomicBool::new(false);
@@ -440,6 +476,8 @@ async fn run_ytdlp_once(
             if let Some((_, dest)) = line.split_once("; Destination: ") {
                 remux_dest_path = Some(PathBuf::from(dest.trim().trim_matches('"')));
             }
+        } else if line.starts_with("[ThumbnailsConvertor]") {
+            saw_thumbnail_convertor = true;
         } else if let Some(merged) = line.strip_prefix("[Merger] Merging formats into ") {
             let merged_path = PathBuf::from(merged.trim().trim_matches('"'));
             last_media_dest_path = Some(merged_path);
@@ -849,6 +887,13 @@ async fn run_ytdlp_once(
                     was_cancelled: false,
                 });
                 return YtdlpRunOutcome::Finished;
+            }
+            if allow_thumbnail_fallback
+                && saw_thumbnail_convertor
+                && options.embed_thumbnail
+                && last_error_line.as_deref().is_some_and(is_thumbnail_convert_error)
+            {
+                return YtdlpRunOutcome::RetryWithoutEmbedThumbnail;
             }
             let err_msg = last_error_line
                 .map(|line| format_ytdlp_primary_error(&line, &line))
@@ -1468,6 +1513,11 @@ fn is_remux_conversion_error(err_line: &str) -> bool {
     lower.contains("postprocessing:") && lower.contains("conversion failed")
 }
 
+fn is_thumbnail_convert_error(err_line: &str) -> bool {
+    let lower = err_line.to_ascii_lowercase();
+    lower.contains("postprocessing:") && lower.contains("invalid argument")
+}
+
 /// When `yt-dlp` downloads a valid source container (such as Vimeo `.mov` ProRes/PCM)
 /// and `--remux-video mp4` fails at `[VideoRemuxer]`, preserve the original master
 /// file in `save_dir` instead of leaving it stranded in `.winytdlp_tmp`.
@@ -1692,6 +1742,10 @@ mod tests {
 
         assert!(is_remux_conversion_error("ERROR: Postprocessing: Conversion failed!"));
         assert!(!is_remux_conversion_error("ERROR: Unable to download webpage"));
+        assert!(is_thumbnail_convert_error(
+            "ERROR: Postprocessing: Error opening output files: Invalid argument"
+        ));
+        assert!(!is_thumbnail_convert_error("ERROR: Unable to download webpage"));
 
         let rescued = rescue_remux_failed_source(
             &src_mov,

@@ -642,19 +642,54 @@ pub fn strip_playlist_params(url: &str) -> String {
     out
 }
 
+fn is_avif_thumbnail_url(url: &str) -> bool {
+    url.split(['?', '#'])
+        .next()
+        .unwrap_or(url)
+        .to_ascii_lowercase()
+        .ends_with(".avif")
+}
+
 fn extract_thumbnail(val: &Value) -> Option<String> {
-    if let Some(s) = val.get("thumbnail").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+    let top = val
+        .get("thumbnail")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty());
+    if let Some(s) = top
+        && !is_avif_thumbnail_url(s)
+    {
         return Some(s.to_string());
     }
-    let arr = val.get("thumbnails").and_then(|v| v.as_array())?;
-    arr.iter()
-        .filter_map(|item| {
-            let url = item.get("url").and_then(|v| v.as_str()).filter(|s| !s.is_empty())?;
-            let width = item.get("width").and_then(|v| v.as_u64()).unwrap_or(0);
-            Some((width, url))
-        })
-        .max_by_key(|(w, _)| *w)
-        .map(|(_, url)| url.to_string())
+    if let Some(arr) = val.get("thumbnails").and_then(|v| v.as_array()) {
+        if let Some((_, url)) = arr
+            .iter()
+            .filter_map(|item| {
+                let url = item.get("url").and_then(|v| v.as_str()).filter(|s| !s.is_empty())?;
+                if is_avif_thumbnail_url(url) {
+                    return None;
+                }
+                let width = item.get("width").and_then(|v| v.as_u64()).unwrap_or(0);
+                let pref = item.get("preference").and_then(|v| v.as_i64()).unwrap_or(0);
+                Some(((width, pref), url))
+            })
+            .max_by_key(|(score, _)| *score)
+        {
+            return Some(url.to_string());
+        }
+        if let Some(s) = top {
+            return Some(s.to_string());
+        }
+        return arr
+            .iter()
+            .filter_map(|item| {
+                let url = item.get("url").and_then(|v| v.as_str()).filter(|s| !s.is_empty())?;
+                let width = item.get("width").and_then(|v| v.as_u64()).unwrap_or(0);
+                Some((width, url))
+            })
+            .max_by_key(|(w, _)| *w)
+            .map(|(_, url)| url.to_string());
+    }
+    top.map(str::to_string)
 }
 
 fn parse_subtitles_map(val: Option<&Value>) -> BTreeMap<String, Vec<SubtitleTrack>> {
@@ -1261,5 +1296,25 @@ mod tests {
         assert_eq!(info.title, "Inner Video Title");
         assert_eq!(info.extractor_key.as_deref(), Some("BBC"));
         assert_eq!(info.duration, Some(95.0));
+    }
+
+    #[test]
+    fn prefers_non_avif_thumbnail_over_top_level_avif() {
+        let payload = json!({
+            "id": "olmllukc771",
+            "title": "Demo",
+            "thumbnail": "https://thumb-cdn77.example.com/xv_15_p.avif",
+            "thumbnails": [
+                {"url": "https://thumb-cdn77.example.com/xv_15_t.jpg", "preference": 0, "id": "0"},
+                {"url": "https://thumb-cdn77.example.com/xv_15_p.avif", "preference": 1, "id": "1"}
+            ],
+            "formats": []
+        });
+
+        let info = VideoInfo::from_ytdlp_json(&payload, "https://www.xvideos.com/video.olmllukc771/demo").unwrap();
+        assert_eq!(
+            info.thumbnail.as_deref(),
+            Some("https://thumb-cdn77.example.com/xv_15_t.jpg")
+        );
     }
 }
