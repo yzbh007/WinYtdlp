@@ -225,7 +225,7 @@ pub fn resolve_probe_output_path(
     options: &mut DownloadOptions,
     active_paths: &[PathBuf],
 ) -> Option<PathBuf> {
-    if info.is_live {
+    if info.is_live || info.engine_hint == crate::models::EngineKind::NativeHttp {
         return None;
     }
 
