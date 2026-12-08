@@ -139,6 +139,14 @@ pub async fn probe_media(url: &str, options: &DownloadOptions, ytdlp_path: Optio
             if info.thumbnail.is_none() && looks_like_direct_media_url(trimmed) {
                 info.thumbnail = extract_first_frame_thumbnail(trimmed, info.duration, ytdlp_path, options).await;
             }
+            if info.thumbnail.is_none() && is_bbc_extractor_or_url(info.extractor_key.as_deref(), &info.webpage_url) {
+                let target = if info.webpage_url.is_empty() {
+                    normalized.as_str()
+                } else {
+                    info.webpage_url.as_str()
+                };
+                info.thumbnail = fetch_bbc_og_thumbnail(target, options).await;
+            }
             return Ok(info);
         }
 
@@ -352,10 +360,13 @@ pub async fn validate_media_url(
                     raw_title.to_string()
                 };
                 let extractor = (!raw_ext.is_empty() && raw_ext != "NA").then(|| raw_ext.to_string());
-                let thumbnail = (!raw_thumb.is_empty()
+                let mut thumbnail = (!raw_thumb.is_empty()
                     && raw_thumb != "NA"
                     && (raw_thumb.starts_with("http://") || raw_thumb.starts_with("https://")))
                 .then(|| raw_thumb.to_string());
+                if thumbnail.is_none() && is_bbc_extractor_or_url(extractor.as_deref(), trimmed) {
+                    thumbnail = fetch_bbc_og_thumbnail(trimmed, options).await;
+                }
                 return Ok((title, extractor, thumbnail, EngineKind::YtDlp));
             }
             anyhow::bail!("该链接不包含可下载的视频或音频资源");
@@ -1172,6 +1183,37 @@ fn parse_vimeo_rss_metadata(xml: &str) -> HashMap<String, VimeoFeedEntryMeta> {
         }
     }
     out
+}
+
+fn is_bbc_extractor_or_url(extractor_key: Option<&str>, url: &str) -> bool {
+    if extractor_key.is_some_and(|k| k.to_ascii_lowercase().starts_with("bbc")) {
+        return true;
+    }
+    let lower = url.trim().to_ascii_lowercase();
+    let Some(after_scheme) = lower.strip_prefix("https://").or_else(|| lower.strip_prefix("http://")) else {
+        return false;
+    };
+    let host = after_scheme
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or("")
+        .rsplit('@')
+        .next()
+        .unwrap_or("")
+        .split(':')
+        .next()
+        .unwrap_or("");
+    host == "bbc.com" || host.ends_with(".bbc.com") || host == "bbc.co.uk" || host.ends_with(".bbc.co.uk")
+}
+
+async fn fetch_bbc_og_thumbnail(url: &str, options: &DownloadOptions) -> Option<String> {
+    let client = build_metadata_http_client(options)?;
+    let resp = client.get(url).send().await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let html = resp.text().await.ok()?;
+    extract_og_image_url(&html)
 }
 
 fn extract_og_image_url(html: &str) -> Option<String> {
@@ -2508,5 +2550,26 @@ You might want to use a VPN or a proxy server (with --proxy) to workaround.\n";
             info.entries[0].thumbnail.as_deref(),
             Some("https://f4.bcbits.com/img/a0722176663_5.jpg")
         );
+    }
+
+    #[test]
+    fn extracts_bbc_og_image_thumbnail_and_detects_bbc_host() {
+        let html = r#"<html><head><meta data-rh="true" property="og:image" content="https://ichef.bbci.co.uk/ace/branded_sport/1200/cpsprodpb/b75f/live/551fc150-f261-11f1-99b6-a35a62fa4264.jpg"/></head></html>"#;
+        assert_eq!(
+            extract_og_image_url(html).as_deref(),
+            Some("https://ichef.bbci.co.uk/ace/branded_sport/1200/cpsprodpb/b75f/live/551fc150-f261-11f1-99b6-a35a62fa4264.jpg")
+        );
+        assert!(is_bbc_extractor_or_url(
+            Some("BBC"),
+            "https://www.bbc.com/sport/football/videos/cmx20ee59njpo"
+        ));
+        assert!(is_bbc_extractor_or_url(
+            None,
+            "https://www.bbc.co.uk/iplayer/episode/m0012345"
+        ));
+        assert!(!is_bbc_extractor_or_url(
+            Some("Youtube"),
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+        ));
     }
 }

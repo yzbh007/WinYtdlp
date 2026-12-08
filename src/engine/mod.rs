@@ -958,6 +958,10 @@ pub fn is_supported_clipboard_media_url(url: &str) -> bool {
         return true;
     }
 
+    if is_bbc_media_url(host, req_path) {
+        return true;
+    }
+
     const VIDEO_DOMAINS: &[&str] = &[
         "youtube.com",
         "youtu.be",
@@ -1011,6 +1015,32 @@ fn is_pinterest_host(host: &str) -> bool {
     let second = rev.next();
     let third = rev.next();
     second == Some("pinterest") || third == Some("pinterest")
+}
+
+fn is_bbc_media_url(host: &str, req_path: &str) -> bool {
+    let is_bbc_host =
+        host == "bbc.com" || host.ends_with(".bbc.com") || host == "bbc.co.uk" || host.ends_with(".bbc.co.uk");
+    if !is_bbc_host {
+        return false;
+    }
+
+    let path = req_path.trim_matches('/');
+    if path.is_empty() {
+        return false;
+    }
+
+    const BBC_MEDIA_PREFIXES: &[&str] = &["iplayer/", "sounds/play/", "programmes/"];
+    if BBC_MEDIA_PREFIXES
+        .iter()
+        .any(|prefix| path.strip_prefix(prefix).is_some_and(|rest| !rest.is_empty()))
+    {
+        return true;
+    }
+
+    path.split('/')
+        .rev()
+        .skip(1)
+        .any(|seg| matches!(seg, "videos" | "video" | "av"))
 }
 
 #[cfg(test)]
@@ -1078,6 +1108,22 @@ mod tests {
         assert!(!is_supported_clipboard_media_url(
             "https://notpinterest.com/pin/123"
         ));
+        assert!(is_supported_clipboard_media_url(
+            "https://www.bbc.com/news/videos/cx1l0r2mq906o"
+        ));
+        assert!(is_supported_clipboard_media_url(
+            "https://www.bbc.co.uk/iplayer/episode/m0012345"
+        ));
+        assert!(is_supported_clipboard_media_url(
+            "https://www.bbc.co.uk/sounds/play/m0012345"
+        ));
+        assert!(is_supported_clipboard_media_url(
+            "https://www.bbc.com/sport/av/football/12345"
+        ));
+        assert!(!is_supported_clipboard_media_url(
+            "https://www.bbc.com/news/articles/cx1l0r2mq906o"
+        ));
+        assert!(!is_supported_clipboard_media_url("https://www.bbc.com/news/videos"));
     }
 
     #[test]

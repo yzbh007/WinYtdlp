@@ -275,6 +275,47 @@ impl VideoInfo {
         };
 
         let entries_raw = obj.get("entries").and_then(|v| v.as_array());
+        let has_list = has_list_param(fallback_url);
+        if !has_list
+            && obj.get("formats").and_then(|v| v.as_array()).is_none_or(|f| f.is_empty())
+            && let Some(arr) = entries_raw
+        {
+            let mut non_null = arr.iter().filter(|item| !item.is_null());
+            if let (Some(single), None) = (non_null.next(), non_null.next())
+                && let Some(entry_obj) = single.as_object()
+                && entry_obj
+                    .get("formats")
+                    .and_then(|v| v.as_array())
+                    .is_some_and(|f| !f.is_empty())
+            {
+                let mut merged = entry_obj.clone();
+                merged.remove("entries");
+                merged.remove("_type");
+                for key in [
+                    "webpage_url",
+                    "original_url",
+                    "extractor",
+                    "extractor_key",
+                    "thumbnail",
+                    "thumbnails",
+                    "uploader",
+                    "uploader_id",
+                    "channel",
+                    "description",
+                    "upload_date",
+                    "title",
+                ] {
+                    let missing = merged
+                        .get(key)
+                        .is_none_or(|v| v.is_null() || v.as_str().is_some_and(str::is_empty));
+                    if missing && let Some(outer_val) = obj.get(key) {
+                        merged.insert(key.to_string(), outer_val.clone());
+                    }
+                }
+                return Self::from_ytdlp_json(&Value::Object(merged), fallback_url);
+            }
+        }
+
         let is_playlist = obj
             .get("_type")
             .and_then(|v| v.as_str())
@@ -282,7 +323,6 @@ impl VideoInfo {
             .unwrap_or(false)
             || entries_raw.is_some();
 
-        let has_list = has_list_param(fallback_url);
         let is_rd = is_rd_playlist_url(fallback_url);
         let current_vid = extract_current_video_id(fallback_url);
         let mut seen_ids = std::collections::HashSet::new();
@@ -1179,5 +1219,47 @@ mod tests {
         let info = VideoInfo::from_ytdlp_json(&payload, url).unwrap();
         assert!(info.entries[0].selected);
         assert!(!info.entries[1].selected);
+    }
+
+    #[test]
+    fn unwraps_single_entry_playlist_with_formats_into_single_video() {
+        let payload = json!({
+            "_type": "playlist",
+            "id": "cmx20ee59njpo",
+            "title": "Outer BBC Title",
+            "extractor": "bbc",
+            "extractor_key": "BBC",
+            "webpage_url": "https://www.bbc.com/sport/football/videos/cmx20ee59njpo",
+            "entries": [
+                {
+                    "id": "p0prz5md",
+                    "title": "Inner Video Title",
+                    "duration": 95.0,
+                    "webpage_url": "https://www.bbc.com/sport/football/videos/cmx20ee59njpo",
+                    "formats": [
+                        {
+                            "format_id": "hls-5070",
+                            "ext": "mp4",
+                            "width": 1920,
+                            "height": 1080,
+                            "vcodec": "avc1",
+                            "acodec": "mp4a"
+                        }
+                    ]
+                }
+            ]
+        });
+
+        let info = VideoInfo::from_ytdlp_json(
+            &payload,
+            "https://www.bbc.com/sport/football/videos/cmx20ee59njpo",
+        )
+        .unwrap();
+        assert!(!info.is_playlist);
+        assert!(info.entries.is_empty());
+        assert_eq!(info.formats.len(), 1);
+        assert_eq!(info.title, "Inner Video Title");
+        assert_eq!(info.extractor_key.as_deref(), Some("BBC"));
+        assert_eq!(info.duration, Some(95.0));
     }
 }
