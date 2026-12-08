@@ -958,7 +958,7 @@ pub fn is_supported_clipboard_media_url(url: &str) -> bool {
         return true;
     }
 
-    if is_bbc_media_url(host, req_path) {
+    if is_bbc_media_url(host, req_path) || is_foxnews_media_url(host, req_path) || is_arte_media_url(host, req_path) {
         return true;
     }
 
@@ -1043,6 +1043,43 @@ fn is_bbc_media_url(host: &str, req_path: &str) -> bool {
         .any(|seg| matches!(seg, "videos" | "video" | "av"))
 }
 
+fn is_foxnews_media_url(host: &str, req_path: &str) -> bool {
+    let is_fox_host = host == "foxnews.com"
+        || host.ends_with(".foxnews.com")
+        || host == "foxbusiness.com"
+        || host.ends_with(".foxbusiness.com");
+    if !is_fox_host {
+        return false;
+    }
+
+    let path = req_path.trim_matches('/');
+    if path.is_empty() {
+        return false;
+    }
+
+    if host.starts_with("video.") {
+        return true;
+    }
+
+    ["video/", "media/"]
+        .iter()
+        .any(|prefix| path.strip_prefix(prefix).is_some_and(|rest| !rest.is_empty()))
+}
+
+fn is_arte_media_url(host: &str, req_path: &str) -> bool {
+    if host != "arte.tv" && !host.ends_with(".arte.tv") {
+        return false;
+    }
+    let path = req_path.trim_matches('/');
+    if path.is_empty() {
+        return false;
+    }
+    if path.strip_prefix("player/").is_some_and(|rest| !rest.is_empty()) {
+        return true;
+    }
+    path.split('/').rev().skip(1).any(|seg| seg == "videos")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1124,6 +1161,31 @@ mod tests {
             "https://www.bbc.com/news/articles/cx1l0r2mq906o"
         ));
         assert!(!is_supported_clipboard_media_url("https://www.bbc.com/news/videos"));
+        assert!(is_supported_clipboard_media_url(
+            "https://www.foxnews.com/video/6409295533112"
+        ));
+        assert!(is_supported_clipboard_media_url(
+            "https://www.foxnews.com/media/the-view-hosts-call-new-york-juvenile-law-reform-blame-parents-jacky-liang-subway-attack-death"
+        ));
+        assert!(is_supported_clipboard_media_url(
+            "https://video.foxnews.com/v/6409295533112"
+        ));
+        assert!(is_supported_clipboard_media_url(
+            "https://www.foxbusiness.com/video/6409295533112"
+        ));
+        assert!(!is_supported_clipboard_media_url(
+            "https://www.foxnews.com/politics/some-article"
+        ));
+        assert!(!is_supported_clipboard_media_url("https://www.foxnews.com/video"));
+        assert!(!is_supported_clipboard_media_url("https://www.foxnews.com/media"));
+        assert!(is_supported_clipboard_media_url(
+            "https://www.arte.tv/en/videos/134164-000-A/pietro-mascagni-iris/"
+        ));
+        assert!(is_supported_clipboard_media_url(
+            "https://www.arte.tv/en/videos/126492-001-A/cover-s/"
+        ));
+        assert!(!is_supported_clipboard_media_url("https://www.arte.tv/en/videos/"));
+        assert!(!is_supported_clipboard_media_url("https://www.arte.tv/en/"));
     }
 
     #[test]
