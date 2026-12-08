@@ -1002,6 +1002,7 @@ pub fn is_supported_clipboard_media_url(url: &str) -> bool {
         "rumble.com",
         "odysee.com",
         "kick.com",
+        "iwara.tv",
     ];
 
     VIDEO_DOMAINS
@@ -1186,6 +1187,9 @@ mod tests {
         ));
         assert!(!is_supported_clipboard_media_url("https://www.arte.tv/en/videos/"));
         assert!(!is_supported_clipboard_media_url("https://www.arte.tv/en/"));
+        assert!(is_supported_clipboard_media_url(
+            "https://www.iwara.tv/video/qZsjCIsKq4a7uV/srkmfbk"
+        ));
     }
 
     #[test]
