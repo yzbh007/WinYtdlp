@@ -34,14 +34,95 @@ fn attach_parent_console_if_cli() {
     }
 }
 
+#[cfg(windows)]
+struct SingleInstanceGuard {
+    handle: isize,
+}
+
+#[cfg(windows)]
+impl Drop for SingleInstanceGuard {
+    fn drop(&mut self) {
+        if self.handle != 0 {
+            unsafe extern "system" {
+                fn CloseHandle(h_object: isize) -> i32;
+            }
+            // SAFETY: `self.handle` is a valid Windows mutex handle owned by this guard.
+            unsafe {
+                let _ = CloseHandle(self.handle);
+            }
+            self.handle = 0;
+        }
+    }
+}
+
+#[cfg(windows)]
+fn focus_existing_winytdlp_window() {
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn FindWindowW(lp_class_name: *const u16, lp_window_name: *const u16) -> isize;
+        fn IsIconic(h_wnd: isize) -> i32;
+        fn ShowWindow(h_wnd: isize, n_cmd_show: i32) -> i32;
+        fn SetForegroundWindow(h_wnd: isize) -> i32;
+    }
+    const SW_RESTORE: i32 = 9;
+    let title: Vec<u16> = "WinYtdlp\0".encode_utf16().collect();
+    // SAFETY: `title` is a valid null-terminated UTF-16 string.
+    let hwnd = unsafe { FindWindowW(std::ptr::null(), title.as_ptr()) };
+    if hwnd != 0 {
+        // SAFETY: `hwnd` is a non-zero window handle returned by `FindWindowW`.
+        unsafe {
+            if IsIconic(hwnd) != 0 {
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+            }
+            let _ = SetForegroundWindow(hwnd);
+        }
+    }
+}
+
+#[cfg(windows)]
+fn acquire_gui_single_instance_or_focus() -> Option<SingleInstanceGuard> {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CreateMutexW(lp_mutex_attributes: *mut std::ffi::c_void, b_initial_owner: i32, lp_name: *const u16) -> isize;
+        fn GetLastError() -> u32;
+        fn CloseHandle(h_object: isize) -> i32;
+    }
+    const ERROR_ALREADY_EXISTS: u32 = 183;
+    let name: Vec<u16> = "WinYtdlp_SingleInstance_Mutex_v1\0".encode_utf16().collect();
+    // SAFETY: `name` is a valid null-terminated UTF-16 string and security attributes are null.
+    let handle = unsafe { CreateMutexW(std::ptr::null_mut(), 0, name.as_ptr()) };
+    if handle == 0 {
+        return Some(SingleInstanceGuard { handle: 0 });
+    }
+    // SAFETY: `GetLastError` reads the calling thread's last-error code set by `CreateMutexW`.
+    if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+        // SAFETY: `handle` is valid and must be closed before exiting the duplicate instance.
+        unsafe {
+            let _ = CloseHandle(handle);
+        }
+        focus_existing_winytdlp_window();
+        return None;
+    }
+    Some(SingleInstanceGuard { handle })
+}
+
+#[cfg(not(windows))]
+struct SingleInstanceGuard;
+
+#[cfg(not(windows))]
+fn acquire_gui_single_instance_or_focus() -> Option<SingleInstanceGuard> {
+    Some(SingleInstanceGuard)
+}
+
 fn sanitize_crash_log(msg: &str) -> String {
     use std::sync::OnceLock;
     static CRED_RE: OnceLock<regex::Regex> = OnceLock::new();
     static QUERY_RE: OnceLock<regex::Regex> = OnceLock::new();
 
     let cred_re = CRED_RE.get_or_init(|| regex::Regex::new(r"://[^/\s:@]+:[^/\s@]+@").unwrap());
-    let query_re =
-        QUERY_RE.get_or_init(|| regex::Regex::new(r"(?i)([?&](?:token|key|auth|sig|signature|password|pass)=)[^&\s]+").unwrap());
+    let query_re = QUERY_RE.get_or_init(|| {
+        regex::Regex::new(r"(?i)([?&](?:token|key|auth|sig|signature|password|pass)=)[^&\s]+").unwrap()
+    });
 
     let step1 = cred_re.replace_all(msg, "://***:***@");
     query_re.replace_all(&step1, "${1}***").into_owned()
@@ -139,6 +220,9 @@ fn main() -> anyhow::Result<()> {
     match parse_cli_or_gui() {
         CliDecision::RunCli(args) => run_cli_mode(*args),
         CliDecision::LaunchCpuGui => {
+            let Some(_instance_guard) = acquire_gui_single_instance_or_focus() else {
+                return Ok(());
+            };
             let (config, config_warning) = AppConfig::load_checked();
             let (engine, event_rx) = match engine::EngineHandle::new(config.max_concurrent_downloads) {
                 Ok(pair) => pair,
@@ -156,6 +240,9 @@ fn main() -> anyhow::Result<()> {
             Ok(())
         }
         CliDecision::LaunchGui => {
+            let Some(instance_guard) = acquire_gui_single_instance_or_focus() else {
+                return Ok(());
+            };
             let (config, config_warning) = AppConfig::load_checked();
             let (engine, event_rx) = match engine::EngineHandle::new(config.max_concurrent_downloads) {
                 Ok(pair) => pair,
@@ -190,6 +277,10 @@ fn main() -> anyhow::Result<()> {
                     write_crash_log(&format!("硬件加速渲染不可用，自动切换为 CPU 软件渲染: {err}"));
                 }
             }
+
+            // Release the mutex before spawning the `--cpu-render` child so it does not
+            // mistake this exiting process for an active GUI instance.
+            drop(instance_guard);
 
             // `winit` allows only one `EventLoop` per process, so re-launch a fresh
             // process with `--cpu-render` when `eframe` already consumed the process EventLoop.

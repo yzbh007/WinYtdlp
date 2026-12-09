@@ -341,6 +341,29 @@ impl WinYtdlpApp {
                         }
                     }
                 }
+                EngineEvent::AppUpdateChecked(res) => {
+                    self.toolbox_state.checking_app_update = false;
+                    match res {
+                        Ok(info) => {
+                            if info.has_update {
+                                self.show_toast_kind(
+                                    ToastKind::Info,
+                                    format!("发现 WinYtdlp 新版本 v{}", info.latest_version),
+                                );
+                            } else {
+                                self.show_toast_kind(
+                                    ToastKind::Success,
+                                    format!("WinYtdlp v{} 已是最新版本", info.current_version),
+                                );
+                            }
+                            self.toolbox_state.app_update_error = None;
+                            self.toolbox_state.app_update_info = Some(info);
+                        }
+                        Err(err) => {
+                            self.toolbox_state.app_update_error = Some(err);
+                        }
+                    }
+                }
                 EngineEvent::ProbeFinished {
                     seq,
                     result,
@@ -1790,6 +1813,18 @@ impl WinYtdlpApp {
                         self.config.custom_ytdlp_path.clone(),
                         self.config.custom_ffmpeg_path.clone(),
                     );
+                }
+                ToolboxAction::CheckAppUpdate => {
+                    self.toolbox_state.checking_app_update = true;
+                    self.toolbox_state.app_update_error = None;
+                    let proxy = (!self.config.default_options.proxy.trim().is_empty())
+                        .then(|| self.config.default_options.proxy.trim().to_string());
+                    self.engine.check_app_update(proxy);
+                }
+                ToolboxAction::OpenUrl(url) => {
+                    if let Err(err) = open::that(&url) {
+                        self.show_toast_kind(ToastKind::Error, format!("打开链接失败: {err}"));
+                    }
                 }
             }
         }

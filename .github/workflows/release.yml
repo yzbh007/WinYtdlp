@@ -1,0 +1,145 @@
+name: Release Windows Installer & Portable
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: '可选发布版本号（留空则读取 Cargo.toml）'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    name: Build Windows x64 (Installer + Portable)
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+
+      - name: Cache Cargo registry and target
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run unit tests
+        shell: pwsh
+        run: cargo test --locked
+
+      - name: Build Release binary
+        shell: pwsh
+        run: cargo build --release --locked
+
+      - name: Resolve and validate version
+        id: meta
+        shell: pwsh
+        env:
+          INPUT_TAG: ${{ github.event.inputs.tag }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $cargoToml = Get-Content -Raw Cargo.toml
+          if ($cargoToml -match '(?m)^version\s*=\s*"([^"]+)"') {
+            $pkgVersion = $Matches[1]
+          } else {
+            throw "Failed to parse version from Cargo.toml"
+          }
+          $tagName = if (-not [string]::IsNullOrWhiteSpace($env:INPUT_TAG)) {
+            $env:INPUT_TAG.Trim()
+          } elseif ($env:REF_TYPE -eq 'tag') {
+            $env:REF_NAME
+          } else {
+            "v$pkgVersion"
+          }
+          $cleanVer = $tagName.TrimStart('v')
+          if ($env:REF_TYPE -eq 'tag' -and $cleanVer -ne $pkgVersion) {
+            throw "Tag version ($cleanVer) does not match Cargo.toml version ($pkgVersion). Please update Cargo.toml before tagging."
+          }
+          "version=$cleanVer" >> $env:GITHUB_OUTPUT
+          "tag=$tagName" >> $env:GITHUB_OUTPUT
+
+      - name: Ensure Inno Setup 6.5+
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $isccPath = $null
+          $cmd = Get-Command ISCC.exe -ErrorAction SilentlyContinue
+          if ($cmd) {
+            $isccPath = $cmd.Source
+          } elseif (Test-Path 'C:\Program Files (x86)\Inno Setup 6\ISCC.exe') {
+            $isccPath = 'C:\Program Files (x86)\Inno Setup 6\ISCC.exe'
+          }
+
+          $needInstall = $true
+          if ($isccPath) {
+            $verRaw = (Get-Item $isccPath).VersionInfo.FileVersionRaw
+            Write-Host "Found preinstalled ISCC: $verRaw at $isccPath"
+            if ($verRaw -ge [version]'6.5.0.0') {
+              $needInstall = $false
+              (Split-Path -Parent $isccPath) >> $env:GITHUB_PATH
+            }
+          }
+
+          if ($needInstall) {
+            Write-Host "Installing Inno Setup 6.5.0..."
+            curl.exe -fsSL -o innosetup-6.5.0.exe https://files.jrsoftware.org/is/6/innosetup-6.5.0.exe
+            Start-Process -FilePath .\innosetup-6.5.0.exe -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/SP-' -Wait
+            Remove-Item .\innosetup-6.5.0.exe -Force
+            'C:\Program Files (x86)\Inno Setup 6' >> $env:GITHUB_PATH
+          }
+
+      - name: Build Installer & Portable Zip
+        shell: pwsh
+        env:
+          APP_VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ver = $env:APP_VERSION
+          $distDir = Join-Path $PWD 'dist'
+          New-Item -ItemType Directory -Force -Path $distDir | Out-Null
+
+          # 1. Inno Setup Installer (.exe)
+          ISCC.exe "/DAppVersion=$ver" "installer\WinYtdlp.iss"
+
+          # 2. Portable Zip
+          $portableStage = Join-Path $distDir "WinYtdlp-$ver-windows-x64-portable"
+          New-Item -ItemType Directory -Force -Path $portableStage | Out-Null
+          Copy-Item "target\release\win-ytdlp.exe" -Destination $portableStage
+          Copy-Item "LICENSE" -Destination $portableStage
+          Copy-Item "README.md" -Destination $portableStage
+          $zipPath = Join-Path $distDir "WinYtdlp-$ver-windows-x64-portable.zip"
+          if (Test-Path $zipPath) { Remove-Item $zipPath -Force }
+          Compress-Archive -Path "$portableStage\*" -DestinationPath $zipPath
+          Remove-Item $portableStage -Recurse -Force
+
+          # 3. SHA-256 Checksums
+          Get-ChildItem -Path $distDir -File | Sort-Object Name | ForEach-Object {
+            $hash = (Get-FileHash -Path $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$hash  $($_.Name)"
+          } | Out-File -FilePath (Join-Path $distDir 'SHA256SUMS.txt') -Encoding utf8
+
+          Get-ChildItem -Path $distDir
+
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: WinYtdlp-${{ steps.meta.outputs.version }}-windows-x64
+          path: dist/*
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            dist/*.exe
+            dist/*.zip
+            dist/SHA256SUMS.txt

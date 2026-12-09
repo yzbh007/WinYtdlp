@@ -5,6 +5,7 @@ edition = "2024"
 description = "Modern Windows desktop & CLI yt-dlp client built with Rust, Tokio, egui, and SQLx"
 authors = ["WinYtdlp Contributors"]
 license = "MIT"
+build = "build.rs"
 
 [dependencies]
 eframe = { version = "0.34", default-features = false, features = ["accesskit", "default_fonts", "glow"] }
@@ -34,6 +35,9 @@ open = "5.3"
 uuid = { version = "1.10", features = ["v4", "serde"] }
 zip = { version = "2", default-features = false, features = ["deflate"] }
 sha2 = "0.10"
+
+[build-dependencies]
+winresource = "0.1"
 
 [profile.release]
 opt-level = 3

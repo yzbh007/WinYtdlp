@@ -10,15 +10,134 @@ use tokio::process::Command;
 use crate::config::AppConfig;
 use crate::models::BinaryStatus;
 
+pub const APP_REPO_URL: &str = "https://github.com/yzbh007/WinYtdlp";
+const APP_LATEST_RELEASE_API: &str = "https://api.github.com/repos/yzbh007/WinYtdlp/releases/latest";
 const YTDLP_RELEASE_URL: &str = "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_win.zip";
 const YTDLP_SUMS_URL: &str = "https://github.com/yt-dlp/yt-dlp/releases/latest/download/SHA2-256SUMS";
 const FFMPEG_RELEASE_URL: &str =
     "https://github.com/yt-dlp/FFmpeg-Builds/releases/latest/download/ffmpeg-master-latest-win64-gpl.zip";
 const FFMPEG_SUMS_URL: &str = "https://github.com/yt-dlp/FFmpeg-Builds/releases/latest/download/checksums.sha256";
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppUpdateInfo {
+    pub current_version: String,
+    pub latest_version: String,
+    pub has_update: bool,
+    pub release_url: String,
+    pub installer_url: Option<String>,
+    pub release_notes: String,
+}
+
+fn parse_semver_parts(raw: &str) -> Option<([u64; 3], bool)> {
+    let trimmed = raw.trim().trim_start_matches(['v', 'V']);
+    let (core, has_prerelease) = match trimmed.split_once('-') {
+        Some((c, pre)) if !pre.is_empty() => (c, true),
+        _ => (trimmed, false),
+    };
+    let core = core.split('+').next().unwrap_or(core);
+    let mut nums = [0_u64; 3];
+    let mut count = 0;
+    for part in core.split('.') {
+        if count >= 3 {
+            return None;
+        }
+        nums[count] = part.parse::<u64>().ok()?;
+        count += 1;
+    }
+    if count == 0 {
+        return None;
+    }
+    Some((nums, has_prerelease))
+}
+
+pub fn is_newer_semver(current: &str, latest: &str) -> bool {
+    let Some((cur_nums, cur_pre)) = parse_semver_parts(current) else {
+        return false;
+    };
+    let Some((lat_nums, lat_pre)) = parse_semver_parts(latest) else {
+        return false;
+    };
+    if lat_nums != cur_nums {
+        return lat_nums > cur_nums;
+    }
+    cur_pre && !lat_pre
+}
+
+pub fn parse_app_update_release_json(current_version: &str, json: &serde_json::Value) -> anyhow::Result<AppUpdateInfo> {
+    let tag_name = json
+        .get("tag_name")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| anyhow::anyhow!("GitHub Release 响应缺少 tag_name 字段"))?;
+
+    let latest_version = tag_name.trim_start_matches(['v', 'V']).to_string();
+    let release_url = json
+        .get("html_url")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(APP_REPO_URL)
+        .to_string();
+
+    let installer_url = json.get("assets").and_then(|v| v.as_array()).and_then(|assets| {
+        assets.iter().find_map(|asset| {
+            let name = asset.get("name").and_then(|v| v.as_str())?;
+            if name.to_ascii_lowercase().ends_with(".exe") {
+                asset
+                    .get("browser_download_url")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string())
+            } else {
+                None
+            }
+        })
+    });
+
+    let release_notes = json
+        .get("body")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or("")
+        .to_string();
+
+    Ok(AppUpdateInfo {
+        current_version: current_version.trim_start_matches(['v', 'V']).to_string(),
+        has_update: is_newer_semver(current_version, &latest_version),
+        latest_version,
+        release_url,
+        installer_url,
+        release_notes,
+    })
+}
+
+pub async fn check_app_update(proxy: Option<&str>) -> anyhow::Result<AppUpdateInfo> {
+    let client = build_download_client(proxy)?;
+    let resp = tokio::time::timeout(
+        Duration::from_secs(15),
+        client
+            .get(APP_LATEST_RELEASE_API)
+            .header(reqwest::header::ACCEPT, "application/vnd.github+json")
+            .send(),
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("检查更新超时（超过 15 秒未响应）"))??;
+
+    let status = resp.status();
+    if status == reqwest::StatusCode::NOT_FOUND {
+        anyhow::bail!("GitHub 仓库暂未发布任何 Release 版本");
+    }
+    if status == reqwest::StatusCode::FORBIDDEN || status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+        anyhow::bail!("GitHub API 请求受限，请稍后再试或配置代理");
+    }
+
+    let json: serde_json::Value = resp.error_for_status()?.json().await?;
+    parse_app_update_release_json(env!("CARGO_PKG_VERSION"), &json)
+}
+
 fn build_download_client(proxy: Option<&str>) -> anyhow::Result<reqwest::Client> {
     let mut b = reqwest::Client::builder()
-        .user_agent("WinYtdlp/0.1 (Windows; Rust)")
+        .user_agent(concat!("WinYtdlp/", env!("CARGO_PKG_VERSION"), " (Windows; Rust)"))
         .connect_timeout(Duration::from_secs(15));
     if let Some(p) = proxy.map(str::trim).filter(|s| !s.is_empty()) {
         b = b.proxy(reqwest::Proxy::all(p)?);
@@ -48,8 +167,7 @@ async fn fetch_expected_sha256(client: &reqwest::Client, sums_url: &str, filenam
         .text()
         .await?;
 
-    parse_sha256_sums(&text, filename)
-        .ok_or_else(|| anyhow::anyhow!("官方校验清单中未找到 {filename} 的 SHA-256 记录"))
+    parse_sha256_sums(&text, filename).ok_or_else(|| anyhow::anyhow!("官方校验清单中未找到 {filename} 的 SHA-256 记录"))
 }
 
 fn format_sha256_hex(bytes: &[u8]) -> String {
@@ -224,9 +342,7 @@ where
     let actual_sha256 = format_sha256_hex(&hasher.finalize());
     if actual_sha256 != expected_sha256 {
         let _ = tokio::fs::remove_file(&zip_part).await;
-        anyhow::bail!(
-            "yt-dlp_win.zip SHA-256 校验失败（预期 {expected_sha256}，实际 {actual_sha256}），已中止安装"
-        );
+        anyhow::bail!("yt-dlp_win.zip SHA-256 校验失败（预期 {expected_sha256}，实际 {actual_sha256}），已中止安装");
     }
 
     let zip_clone = zip_part.clone();
@@ -309,8 +425,7 @@ where
     let zip_part = bin_dir.join("ffmpeg-win64.zip.part");
     let client = build_download_client(proxy)?;
     on_progress(0, None, "正在获取官方 SHA-256 校验清单");
-    let expected_sha256 =
-        fetch_expected_sha256(&client, FFMPEG_SUMS_URL, "ffmpeg-master-latest-win64-gpl.zip").await?;
+    let expected_sha256 = fetch_expected_sha256(&client, FFMPEG_SUMS_URL, "ffmpeg-master-latest-win64-gpl.zip").await?;
 
     let resp = tokio::time::timeout(Duration::from_secs(30), client.get(FFMPEG_RELEASE_URL).send())
         .await
@@ -410,6 +525,45 @@ fn extract_ffmpeg_from_zip(zip_path: &Path, bin_dir: &Path) -> anyhow::Result<()
 mod tests {
     use super::*;
     use zip::write::SimpleFileOptions;
+
+    #[test]
+    fn semver_comparison_handles_v_prefix_numeric_order_and_prerelease() {
+        assert!(is_newer_semver("0.1.0", "0.2.0"));
+        assert!(is_newer_semver("0.1.2", "v0.1.10"));
+        assert!(is_newer_semver("0.2.0-beta.1", "0.2.0"));
+        assert!(!is_newer_semver("0.2.0", "0.2.0-beta.1"));
+        assert!(!is_newer_semver("0.2.0", "v0.2.0"));
+        assert!(!is_newer_semver("1.0.0", "0.9.9"));
+    }
+
+    #[test]
+    fn parses_github_release_json_and_picks_installer_asset() {
+        let sample = serde_json::json!({
+            "tag_name": "v0.2.0",
+            "html_url": "https://github.com/yzbh007/WinYtdlp/releases/tag/v0.2.0",
+            "body": "## 更新内容\n- 支持应用内版本检查",
+            "assets": [
+                {
+                    "name": "WinYtdlp-0.2.0-windows-x64-portable.zip",
+                    "browser_download_url": "https://github.com/yzbh007/WinYtdlp/releases/download/v0.2.0/WinYtdlp-0.2.0-windows-x64-portable.zip"
+                },
+                {
+                    "name": "WinYtdlp-Setup-0.2.0-windows-x64.exe",
+                    "browser_download_url": "https://github.com/yzbh007/WinYtdlp/releases/download/v0.2.0/WinYtdlp-Setup-0.2.0-windows-x64.exe"
+                }
+            ]
+        });
+
+        let info = parse_app_update_release_json("0.1.0", &sample).unwrap();
+        assert_eq!(info.current_version, "0.1.0");
+        assert_eq!(info.latest_version, "0.2.0");
+        assert!(info.has_update);
+        assert_eq!(
+            info.installer_url.as_deref(),
+            Some("https://github.com/yzbh007/WinYtdlp/releases/download/v0.2.0/WinYtdlp-Setup-0.2.0-windows-x64.exe")
+        );
+        assert!(info.release_notes.contains("支持应用内版本检查"));
+    }
 
     #[test]
     fn parses_official_sha256_sums_lines() {

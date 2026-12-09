@@ -33,6 +33,7 @@ pub enum EngineEvent {
         stage: String,
     },
     FfmpegInstallFinished(Result<(PathBuf, String), String>),
+    AppUpdateChecked(Result<binary_mgr::AppUpdateInfo, String>),
     ProbeFinished {
         seq: u64,
         result: Box<Result<VideoInfo, String>>,
@@ -637,6 +638,15 @@ impl EngineHandle {
             .await
             .map_err(|e| e.to_string());
             this.emit(EngineEvent::FfmpegInstallFinished(res));
+        });
+    }
+    pub fn check_app_update(&self, proxy: Option<String>) {
+        let this = self.clone();
+        self.runtime.spawn(async move {
+            let res = binary_mgr::check_app_update(proxy.as_deref())
+                .await
+                .map_err(|e| e.to_string());
+            this.emit(EngineEvent::AppUpdateChecked(res));
         });
     }
 
