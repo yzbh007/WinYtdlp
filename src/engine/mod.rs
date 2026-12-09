@@ -39,6 +39,7 @@ pub enum EngineEvent {
         used_firefox_fallback: bool,
     },
     EnqueueValidated {
+        seq: u64,
         url: String,
         title: String,
         extractor: Option<String>,
@@ -48,6 +49,7 @@ pub enum EngineEvent {
         options: Box<DownloadOptions>,
     },
     EnqueueRejected {
+        seq: u64,
         url: String,
         reason: String,
     },
@@ -689,6 +691,7 @@ impl EngineHandle {
 
     pub fn validate_and_prepare_enqueue(
         &self,
+        seq: u64,
         url: String,
         options: DownloadOptions,
         ytdlp_path: Option<PathBuf>,
@@ -708,6 +711,7 @@ impl EngineHandle {
                 },
                 _ = cancel_token.cancelled() => {
                     this.emit(EngineEvent::EnqueueRejected {
+                        seq,
                         url,
                         reason: "操作已取消".to_string(),
                     });
@@ -749,6 +753,7 @@ impl EngineHandle {
             match res {
                 Ok((title, extractor, thumbnail, engine_kind)) => {
                     this.emit(EngineEvent::EnqueueValidated {
+                        seq,
                         url,
                         title,
                         extractor,
@@ -760,6 +765,7 @@ impl EngineHandle {
                 }
                 Err(e) => {
                     this.emit(EngineEvent::EnqueueRejected {
+                        seq,
                         url,
                         reason: e.to_string(),
                     });

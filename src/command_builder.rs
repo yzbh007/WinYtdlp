@@ -1,7 +1,7 @@
 use std::path::Path;
 
 use crate::config::{CookieBrowser, DownloadOptions, OverwriteMode, PlaylistMode, QualityPreset, SponsorBlockMode};
-use crate::models::{extract_current_video_id, extract_url_query_param, has_list_param};
+use crate::models::{extract_current_video_id, has_list_param, is_rd_playlist_url};
 
 /// Internal marker prefix used with `--progress-template` for structured telemetry parsing.
 pub const PROGRESS_MARKER: &str = "__WINYTDLP__";
@@ -66,12 +66,10 @@ pub fn build_probe_args(url: &str, options: &DownloadOptions) -> Vec<String> {
 
     append_playlist_args(&mut args, options);
     let end = options.playlist_end.trim();
-    let is_single_video_with_playlist_ctx = extract_url_query_param(&normalized_url, "playlist").is_some()
-        && extract_current_video_id(&normalized_url).is_some();
     if options.playlist_mode != PlaylistMode::SingleVideo
         && options.playlist_items.trim().is_empty()
         && !end.is_empty()
-        && !is_single_video_with_playlist_ctx
+        && is_rd_playlist_url(&normalized_url)
     {
         args.push("--playlist-end".to_string());
         args.push(end.to_string());
@@ -988,9 +986,22 @@ mod tests {
         let dl_args = build_download_args(dm_url, &opts, None, true);
         assert!(dl_args.iter().any(|a| a == "--no-playlist"));
 
-        let yt_url = "https://www.youtube.com/watch?v=abc&list=RDabc";
-        let yt_probe_args = build_probe_args(yt_url, &opts);
-        assert!(yt_probe_args.iter().any(|a| a == "--playlist-end"));
+        let yt_rd_url = "https://www.youtube.com/watch?v=KbI-PCrmHoM&list=RDKbI-PCrmHoM&start_radio=1";
+        let yt_rd_probe_args = build_probe_args(yt_rd_url, &opts);
+        assert!(yt_rd_probe_args.windows(2).any(|w| w == ["--playlist-end", "25"]));
+
+        for untruncated_url in [
+            "https://www.youtube.com/watch?v=p-Tc81WuCzQ&list=PLliocbKHJNwvQ9LRqhgAoS2f5BY4CDZgE",
+            "https://www.youtube.com/playlist?list=PLliocbKHJNwvQ9LRqhgAoS2f5BY4CDZgE",
+            "https://www.youtube.com/@channel/videos",
+            "https://www.bilibili.com/video/BV1xx411c7mD",
+        ] {
+            let args = build_probe_args(untruncated_url, &opts);
+            assert!(
+                !args.iter().any(|a| a == "--playlist-end"),
+                "did not expect --playlist-end for {untruncated_url}, got {args:?}"
+            );
+        }
     }
 
     #[test]
@@ -1013,7 +1024,7 @@ mod tests {
 
     #[test]
     fn sanitizes_extra_args_and_output_template_and_masks_proxy_in_preview() {
-        let mut opts = DownloadOptions {
+        let opts = DownloadOptions {
             extra_args: "--exec \"calc.exe\" --exec-before-download=whoami -P C:\\evil --add-headers Referer:https://a.com".to_string(),
             output_template: r"C:\Windows\..\..\evil/%(title)s.%(ext)s".to_string(),
             proxy: "http://alice:s3cr3t@127.0.0.1:7890".to_string(),
@@ -1032,9 +1043,5 @@ mod tests {
         let exec_args = build_download_args("https://example.com/watch?v=1", &opts, None, false);
         let exec_proxy_pos = exec_args.iter().position(|a| a == "--proxy").expect("missing --proxy");
         assert_eq!(exec_args[exec_proxy_pos + 1], "http://alice:s3cr3t@127.0.0.1:7890");
-
-        opts.playlist_end = "25".to_string();
-        let channel_probe = build_probe_args("https://www.youtube.com/@channel/videos", &opts);
-        assert!(channel_probe.windows(2).any(|w| w == ["--playlist-end", "25"]));
     }
 }

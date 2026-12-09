@@ -51,6 +51,11 @@ pub enum ProbeAction {
         is_live: bool,
         options: Box<DownloadOptions>,
     },
+    EnqueueBatchUrls {
+        urls: Vec<String>,
+        options: Box<DownloadOptions>,
+        skipped_note: Option<String>,
+    },
     EnqueuePlaylistSelected {
         info: Box<VideoInfo>,
         options: Box<DownloadOptions>,
@@ -71,6 +76,7 @@ pub enum PendingBatchConfirm {
     BatchUrls {
         urls: Vec<String>,
         options: Box<DownloadOptions>,
+        skipped_note: Option<String>,
     },
 }
 
@@ -81,6 +87,7 @@ pub struct ProbeTabState {
     pub probing: bool,
     pub pending_validations: usize,
     pub probe_seq: u64,
+    pub validation_seq: u64,
     pub probe_error: Option<String>,
     pub probed_info: Option<VideoInfo>,
     pub used_firefox_cookies: bool,
@@ -107,6 +114,7 @@ impl Default for ProbeTabState {
             probing: false,
             pending_validations: 0,
             probe_seq: 0,
+            validation_seq: 0,
             probe_error: None,
             probed_info: None,
             used_firefox_cookies: false,
@@ -240,11 +248,13 @@ pub fn render_probe_tab(
                     state.probing = false;
                     state.pending_validations = 0;
                     state.probe_seq = state.probe_seq.wrapping_add(1);
+                    state.validation_seq = state.validation_seq.wrapping_add(1);
                 } else {
                     state.url_input.clear();
                     state.probing = false;
                     state.pending_validations = 0;
                     state.probe_seq = state.probe_seq.wrapping_add(1);
+                    state.validation_seq = state.validation_seq.wrapping_add(1);
                     state.probe_error = None;
                     state.probed_info = None;
                     state.used_firefox_cookies = false;
@@ -365,20 +375,14 @@ pub fn render_probe_tab(
                             "未检测到有效的 http:// 或 https:// 链接".to_string(),
                         ));
                     } else {
-                        if invalid_count > 0 || dup_count > 0 {
-                            let mut notes = Vec::new();
-                            if invalid_count > 0 {
-                                notes.push(format!("{invalid_count} 条无效链接"));
-                            }
-                            if dup_count > 0 {
-                                notes.push(format!("{dup_count} 条重复链接"));
-                            }
-                            actions.push(ProbeAction::ShowToast(format!(
-                                "已跳过 {}，正在校验其余 {} 条...",
-                                notes.join("、"),
-                                valid_lines.len()
-                            )));
+                        let mut notes = Vec::new();
+                        if invalid_count > 0 {
+                            notes.push(format!("{invalid_count} 条无效链接"));
                         }
+                        if dup_count > 0 {
+                            notes.push(format!("{dup_count} 条重复链接"));
+                        }
+                        let skipped_note = (!notes.is_empty()).then(|| notes.join("、"));
                         let template_opts = active_template_options(
                             state.selected_preset_name.as_deref(),
                             default_options,
@@ -388,18 +392,14 @@ pub fn render_probe_tab(
                             state.pending_batch_confirm = Some(PendingBatchConfirm::BatchUrls {
                                 urls: valid_lines,
                                 options: Box::new(template_opts),
+                                skipped_note,
                             });
                         } else {
-                            for url in valid_lines {
-                                actions.push(ProbeAction::EnqueueSingle {
-                                    title: url.clone(),
-                                    url,
-                                    extractor: None,
-                                    thumbnail: None,
-                                    is_live: false,
-                                    options: Box::new(template_opts.clone()),
-                                });
-                            }
+                            actions.push(ProbeAction::EnqueueBatchUrls {
+                                urls: valid_lines,
+                                options: Box::new(template_opts),
+                                skipped_note,
+                            });
                             state.batch_urls_input.clear();
                             state.show_batch_box = false;
                         }
@@ -719,17 +719,16 @@ pub fn render_probe_tab(
                                             PendingBatchConfirm::Playlist { info, options, .. } => {
                                                 actions.push(ProbeAction::EnqueuePlaylistSelected { info, options });
                                             }
-                                            PendingBatchConfirm::BatchUrls { urls, options } => {
-                                                for url in urls {
-                                                    actions.push(ProbeAction::EnqueueSingle {
-                                                        title: url.clone(),
-                                                        url,
-                                                        extractor: None,
-                                                        thumbnail: None,
-                                                        is_live: false,
-                                                        options: options.clone(),
-                                                    });
-                                                }
+                                            PendingBatchConfirm::BatchUrls {
+                                                urls,
+                                                options,
+                                                skipped_note,
+                                            } => {
+                                                actions.push(ProbeAction::EnqueueBatchUrls {
+                                                    urls,
+                                                    options,
+                                                    skipped_note,
+                                                });
                                                 state.batch_urls_input.clear();
                                                 state.show_batch_box = false;
                                             }

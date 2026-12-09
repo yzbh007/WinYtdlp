@@ -42,6 +42,84 @@ pub enum AppTab {
     Toolbox,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ValidationBatchState {
+    seq: u64,
+    is_batch: bool,
+    total: usize,
+    succeeded: usize,
+    failed: usize,
+    switched_tab: bool,
+}
+
+impl ValidationBatchState {
+    fn new_single(seq: u64) -> Self {
+        Self {
+            seq,
+            is_batch: false,
+            total: 1,
+            succeeded: 0,
+            failed: 0,
+            switched_tab: false,
+        }
+    }
+
+    fn new_batch(seq: u64, total: usize, preflight_failed: usize) -> Self {
+        Self {
+            seq,
+            is_batch: true,
+            total,
+            succeeded: 0,
+            failed: preflight_failed,
+            switched_tab: false,
+        }
+    }
+
+    fn record_success(&mut self, current_tab: AppTab) -> (bool, Option<(ToastKind, String)>) {
+        self.succeeded += 1;
+        let should_switch = if !self.is_batch {
+            true
+        } else if !self.switched_tab {
+            self.switched_tab = true;
+            current_tab == AppTab::Probe
+        } else {
+            false
+        };
+        let summary = if self.is_batch && self.is_finished() {
+            Some(self.summary_toast())
+        } else {
+            None
+        };
+        (should_switch, summary)
+    }
+
+    fn record_failure(&mut self) -> Option<(ToastKind, String)> {
+        self.failed += 1;
+        if self.is_batch && self.is_finished() {
+            Some(self.summary_toast())
+        } else {
+            None
+        }
+    }
+
+    fn is_finished(&self) -> bool {
+        self.succeeded + self.failed >= self.total
+    }
+
+    fn summary_toast(&self) -> (ToastKind, String) {
+        if self.failed == 0 {
+            (ToastKind::Success, format!("批量导入完成：成功 {} 条", self.succeeded))
+        } else if self.succeeded > 0 {
+            (
+                ToastKind::Warn,
+                format!("批量导入完成：成功 {} 条，失败 {} 条", self.succeeded, self.failed),
+            )
+        } else {
+            (ToastKind::Error, format!("批量导入完成：成功 0 条，失败 {} 条", self.failed))
+        }
+    }
+}
+
 pub struct WinYtdlpApp {
     tab: AppTab,
     render_mode: &'static str,
@@ -53,6 +131,7 @@ pub struct WinYtdlpApp {
     event_rx: mpsc::UnboundedReceiver<EngineEvent>,
 
     probe_state: ProbeTabState,
+    validation_batch: Option<ValidationBatchState>,
     queue_state: QueueTabState,
     settings_state: SettingsTabState,
     toolbox_state: ToolboxTabState,
@@ -128,6 +207,7 @@ impl WinYtdlpApp {
             engine,
             event_rx,
             probe_state: ProbeTabState::default(),
+            validation_batch: None,
             queue_state: QueueTabState::default(),
             settings_state: SettingsTabState::default(),
             toolbox_state: ToolboxTabState::default(),
@@ -289,6 +369,7 @@ impl WinYtdlpApp {
                     }
                 }
                 EngineEvent::EnqueueValidated {
+                    seq,
                     url,
                     title,
                     extractor,
@@ -297,21 +378,68 @@ impl WinYtdlpApp {
                     used_firefox_fallback,
                     options,
                 } => {
+                    if seq != self.probe_state.validation_seq {
+                        continue;
+                    }
                     self.probe_state.pending_validations = self.probe_state.pending_validations.saturating_sub(1);
                     let display_title = title.clone();
-                    self.enqueue_task(url, title, extractor, thumbnail, false, *options, Some(engine_kind));
-                    self.tab = AppTab::Queue;
-                    if used_firefox_fallback {
-                        self.show_toast_kind(
-                            ToastKind::Success,
-                            format!("已借用 Firefox 登录态加入队列: {display_title}"),
-                        );
+                    let enqueued = self
+                        .enqueue_task(url, title, extractor, thumbnail, false, *options, Some(engine_kind))
+                        .is_some();
+
+                    let is_batch = self
+                        .validation_batch
+                        .as_ref()
+                        .is_some_and(|b| b.seq == seq && b.is_batch);
+                    if is_batch {
+                        if let Some(batch) = self.validation_batch.as_mut() {
+                            let (should_switch, summary) = if enqueued {
+                                batch.record_success(self.tab)
+                            } else {
+                                (false, batch.record_failure())
+                            };
+                            if should_switch {
+                                self.tab = AppTab::Queue;
+                            }
+                            if let Some((kind, msg)) = summary {
+                                self.validation_batch = None;
+                                self.show_toast_kind(kind, msg);
+                            }
+                        }
                     } else {
-                        self.show_toast_kind(ToastKind::Success, format!("已加入下载队列: {display_title}"));
+                        self.validation_batch = None;
+                        if enqueued {
+                            self.tab = AppTab::Queue;
+                            if used_firefox_fallback {
+                                self.show_toast_kind(
+                                    ToastKind::Success,
+                                    format!("已借用 Firefox 登录态加入队列: {display_title}"),
+                                );
+                            } else {
+                                self.show_toast_kind(ToastKind::Success, format!("已加入下载队列: {display_title}"));
+                            }
+                        }
                     }
                 }
-                EngineEvent::EnqueueRejected { url, reason } => {
+                EngineEvent::EnqueueRejected { seq, url, reason } => {
+                    if seq != self.probe_state.validation_seq {
+                        continue;
+                    }
                     self.probe_state.pending_validations = self.probe_state.pending_validations.saturating_sub(1);
+                    let is_batch = self
+                        .validation_batch
+                        .as_ref()
+                        .is_some_and(|b| b.seq == seq && b.is_batch);
+                    if is_batch {
+                        if let Some(batch) = self.validation_batch.as_mut()
+                            && let Some((kind, msg)) = batch.record_failure()
+                        {
+                            self.validation_batch = None;
+                            self.show_toast_kind(kind, msg);
+                        }
+                        continue;
+                    }
+                    self.validation_batch = None;
                     if reason == "操作已取消" {
                         continue;
                     }
@@ -956,6 +1084,10 @@ impl WinYtdlpApp {
                     self.start_probe(url);
                 }
                 ProbeAction::CancelActive => {
+                    self.probe_state.probing = false;
+                    self.probe_state.pending_validations = 0;
+                    self.probe_state.validation_seq = self.probe_state.validation_seq.wrapping_add(1);
+                    self.validation_batch = None;
                     self.engine.cancel_active_probe_and_validations();
                     self.show_toast_kind(ToastKind::Info, "已取消当前解析或校验操作");
                 }
@@ -970,6 +1102,9 @@ impl WinYtdlpApp {
                 }
                 ProbeAction::GoBack => {
                     if self.probe_state.probing {
+                        self.probe_state.pending_validations = 0;
+                        self.probe_state.validation_seq = self.probe_state.validation_seq.wrapping_add(1);
+                        self.validation_batch = None;
                         self.engine.cancel_active_probe_and_validations();
                     }
                     if let Some((prev_url, prev_info)) = self.probe_state.probe_history.pop() {
@@ -995,15 +1130,17 @@ impl WinYtdlpApp {
                             self.show_toast_kind(ToastKind::Warn, "未检测到 yt-dlp.exe，请前往「内核与环境」一键安装");
                             self.tab = AppTab::Toolbox;
                         } else {
-                            self.probe_state.pending_validations += 1;
+                            self.probe_state.validation_seq = self.probe_state.validation_seq.wrapping_add(1);
+                            let seq = self.probe_state.validation_seq;
+                            self.probe_state.pending_validations = 1;
+                            self.validation_batch = Some(ValidationBatchState::new_single(seq));
                             self.engine.validate_and_prepare_enqueue(
+                                seq,
                                 url,
                                 *options,
                                 self.binaries.ytdlp_path.clone(),
                             );
-                            if self.probe_state.pending_validations == 1 {
-                                self.show_toast_kind(ToastKind::Info, "正在校验链接并加入下载队列...");
-                            }
+                            self.show_toast_kind(ToastKind::Info, "正在校验链接并加入下载队列...");
                         }
                     } else {
                         let mut task_opts = *options;
@@ -1040,6 +1177,59 @@ impl WinYtdlpApp {
                             self.tab = AppTab::Queue;
                             self.show_toast_kind(ToastKind::Success, "已加入下载队列");
                         }
+                    }
+                }
+                ProbeAction::EnqueueBatchUrls {
+                    urls,
+                    options,
+                    skipped_note,
+                } => {
+                    if urls.is_empty() {
+                        continue;
+                    }
+                    if !self.binaries_checked {
+                        self.show_toast_kind(ToastKind::Warn, "正在检测内核环境，请稍候片刻再加入队列");
+                        continue;
+                    }
+                    let mut to_validate = Vec::with_capacity(urls.len());
+                    let mut missing_ytdlp_count = 0usize;
+                    for url in urls {
+                        if self.binaries.ytdlp_path.is_some() || looks_like_direct_media_url(&url) {
+                            to_validate.push(url);
+                        } else {
+                            missing_ytdlp_count += 1;
+                        }
+                    }
+                    if to_validate.is_empty() {
+                        self.show_toast_kind(ToastKind::Warn, "未检测到 yt-dlp.exe，请前往「内核与环境」一键安装");
+                        self.tab = AppTab::Toolbox;
+                        continue;
+                    }
+
+                    let total = to_validate.len() + missing_ytdlp_count;
+                    self.probe_state.validation_seq = self.probe_state.validation_seq.wrapping_add(1);
+                    let seq = self.probe_state.validation_seq;
+                    self.probe_state.pending_validations = to_validate.len();
+                    self.validation_batch = Some(ValidationBatchState::new_batch(
+                        seq,
+                        total,
+                        missing_ytdlp_count,
+                    ));
+                    for url in to_validate {
+                        self.engine.validate_and_prepare_enqueue(
+                            seq,
+                            url,
+                            (*options).clone(),
+                            self.binaries.ytdlp_path.clone(),
+                        );
+                    }
+                    if let Some(note) = skipped_note {
+                        self.show_toast_kind(
+                            ToastKind::Warn,
+                            format!("已跳过 {note}，开始校验其余 {total} 条链接..."),
+                        );
+                    } else {
+                        self.show_toast_kind(ToastKind::Info, format!("开始校验 {total} 条链接..."));
                     }
                 }
                 ProbeAction::EnqueuePlaylistSelected { info, options } => {
@@ -1852,5 +2042,45 @@ mod tests {
             expand_playlist_template("%(playlist_index)d %(playlist_index)s", &info, 12),
             "12 12"
         );
+    }
+
+    #[test]
+    fn batch_validation_switches_tab_once_and_emits_single_summary_toast() {
+        let mut batch = ValidationBatchState::new_batch(7, 10, 0);
+        // Item 1 succeeds while user is on Probe -> switches once, no toast yet.
+        assert_eq!(batch.record_success(AppTab::Probe), (true, None));
+        // User switches back to Probe; items 2..=9 succeed -> never force-switches again, no toast.
+        for _ in 2..=9 {
+            assert_eq!(batch.record_success(AppTab::Probe), (false, None));
+        }
+        // Item 10 fails -> batch finishes and emits single summary toast.
+        assert_eq!(
+            batch.record_failure(),
+            Some((ToastKind::Warn, "批量导入完成：成功 9 条，失败 1 条".to_string()))
+        );
+    }
+
+    #[test]
+    fn batch_validation_all_success_and_all_failure_summaries() {
+        let mut all_ok = ValidationBatchState::new_batch(1, 2, 0);
+        assert_eq!(all_ok.record_success(AppTab::Settings), (false, None));
+        assert_eq!(
+            all_ok.record_success(AppTab::Probe),
+            (false, Some((ToastKind::Success, "批量导入完成：成功 2 条".to_string())))
+        );
+
+        let mut all_err = ValidationBatchState::new_batch(2, 3, 1);
+        assert_eq!(all_err.record_failure(), None);
+        assert_eq!(
+            all_err.record_failure(),
+            Some((ToastKind::Error, "批量导入完成：成功 0 条，失败 3 条".to_string()))
+        );
+    }
+
+    #[test]
+    fn single_validation_always_switches_tab_without_batch_summary() {
+        let mut single = ValidationBatchState::new_single(4);
+        assert_eq!(single.record_success(AppTab::Probe), (true, None));
+        assert!(single.is_finished());
     }
 }
