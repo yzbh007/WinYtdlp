@@ -43,6 +43,9 @@ pub enum QueueSubTab {
 #[derive(Default)]
 pub struct QueueTabState {
     pub sub_tab: QueueSubTab,
+    pub last_rendered_sub_tab: QueueSubTab,
+    pub downloading_scroll_y: f32,
+    pub completed_scroll_y: f32,
     pub downloading_search: String,
     pub completed_search: String,
     pub pending_clear_completed_confirm: bool,
@@ -358,549 +361,566 @@ pub fn render_queue_tab(
         .find(|t| matches!(t.status, TaskStatus::Queued))
         .map(|t| t.id);
 
-    egui::ScrollArea::vertical()
+    let mut scroll_area = egui::ScrollArea::vertical()
         .auto_shrink([false, false])
-        .id_salt(("queue_tasks_scroll", state.sub_tab))
-        .show(ui, |ui| {
-            if visible_indices.is_empty() {
-                elevated_card_frame(palette).show(ui, |ui| {
-                    ui.vertical_centered(|ui| {
-                        ui.add_space(24.0);
-                        let (title, subtitle) = if !active_query.is_empty() {
-                            ("暂无匹配的下载记录", "请尝试修改或清空上方检索关键字")
-                        } else if state.sub_tab == QueueSubTab::Downloading {
-                            ("当前没有下载中的任务", "请在「新建与解析」页粘贴视频链接并加入下载队列")
-                        } else {
-                            ("暂无已完成的下载记录", "任务下载完成后会自动移动到此处")
-                        };
-                        ui.label(
-                            RichText::new(title)
-                                .size(16.5)
-                                .strong()
-                                .color(palette.text_secondary),
-                        );
-                        ui.label(
-                            RichText::new(subtitle)
-                                .size(12.5)
-                                .color(palette.text_muted),
-                        );
-                        ui.add_space(24.0);
-                    });
-                });
-                return;
-            }
+        .id_salt("queue_tasks_scroll");
+    if state.last_rendered_sub_tab != state.sub_tab {
+        let target_y = match state.sub_tab {
+            QueueSubTab::Downloading => state.downloading_scroll_y,
+            QueueSubTab::Completed => state.completed_scroll_y,
+        };
+        scroll_area = scroll_area.vertical_scroll_offset(target_y);
+        state.last_rendered_sub_tab = state.sub_tab;
+    }
 
-            let clip = ui.clip_rect().expand(240.0);
-            for idx in visible_indices {
-                let card_h_id = ui.id().with(("queue_card_h", tasks[idx].id));
-                let cached_card_h = ui.ctx().data(|d| d.get_temp::<f32>(card_h_id));
-                let cursor_top = ui.cursor().top();
-                if !tasks[idx].show_logs
-                    && let Some(h) = cached_card_h
-                    && (cursor_top + h < clip.top() || cursor_top > clip.bottom())
-                {
-                    ui.allocate_exact_size(egui::vec2(ui.available_width(), h), egui::Sense::hover());
-                    ui.add_space(8.0);
-                    continue;
-                }
-
-                let task = &mut tasks[idx];
-        let card_resp = card_frame(palette).show(ui, |ui| {
-            let card_w = ui.available_width();
-            ui.set_width(card_w);
-            ui.set_max_width(card_w);
-
-            // Header row: match thumbnail height to the right-side metadata block (title + badges + url)
-            let meta_h_id = ui.id().with(("queue_meta_h", task.id));
-            let prev_meta_h = ui.ctx().data(|d| d.get_temp::<f32>(meta_h_id));
-            let target_thumb_h = prev_meta_h.unwrap_or(66.0).clamp(60.0, 96.0);
-
-            ui.horizontal(|ui| {
-                let mut right_w = card_w;
-                if let Some(thumb) = &task.thumbnail {
-                    let max_thumb = egui::Vec2::new((target_thumb_h * 16.0 / 9.0).max(116.0), target_thumb_h);
-                    let thumb_sz = adaptive_thumb_size(ui.ctx(), thumb, max_thumb, 36.0);
-                    right_w = (card_w - thumb_sz.x - ui.spacing().item_spacing.x - 4.0).max(120.0);
-                    egui::Frame::NONE
-                        .fill(palette.bg_card_elevated)
-                        .stroke(Stroke::new(1.0_f32, palette.border))
-                        .corner_radius(CornerRadius::same(6))
-                        .show(ui, |ui| {
-                            ui.set_min_size(thumb_sz);
-                            ui.set_max_size(thumb_sz);
-                            ui.add(
-                                egui::Image::from_uri(thumb)
-                                    .fit_to_exact_size(thumb_sz)
-                                    .corner_radius(CornerRadius::same(5)),
-                            );
-                        });
-                }
-
-                let meta_resp = ui.vertical(|ui| {
-                    ui.set_width(right_w);
-                    ui.set_max_width(right_w);
-
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(&task.title)
-                                .size(15.0)
-                                .strong()
-                                .color(palette.text_primary),
-                        )
-                        .wrap(),
-                    );
-
-                    ui.add_space(4.0);
-
-                    ui.horizontal_wrapped(|ui| {
-                        if task.engine_kind != EngineKind::YtDlp {
-                            badge(
-                                ui,
-                                task.engine_kind.label(),
-                                palette.indigo,
-                                palette.indigo.gamma_multiply(0.16),
-                            );
-                        }
-
-                        let is_skipped = matches!(task.status, TaskStatus::Completed)
-                            && task.progress.stage_label.contains("已跳过");
-                        let is_preserved_master = matches!(task.status, TaskStatus::Completed)
-                            && task.progress.stage_label.contains("已保留原始母版");
-                        let (status_fg, status_bg) = if is_skipped || is_preserved_master {
-                            (palette.warning, palette.warning.gamma_multiply(0.16))
-                        } else {
-                            status_colors(&task.status, palette)
-                        };
-                        let status_text = if is_skipped {
-                            "已存在/跳过".to_string()
-                        } else if is_preserved_master {
-                            "已保留原片".to_string()
-                        } else {
-                            task.status.display_label()
-                        };
-                        badge(ui, &status_text, status_fg, status_bg);
-
-                        if let Some(ext) = &task.extractor {
-                            badge(ui, ext, palette.text_secondary, palette.bg_card_elevated);
-                        }
-
-                        badge(
-                            ui,
-                            &task.options.format_summary(),
-                            palette.accent,
-                            palette.accent_soft,
-                        );
-                    });
-
-                    ui.add_space(4.0);
-
-                    ui.horizontal_top(|ui| {
-                        ui.spacing_mut().item_spacing.x = 5.0;
-                        if url_copy_icon_button(ui, palette, ("queue_url_copy", task.id)) {
-                            actions.push(QueueAction::CopyUrl(task.url.clone()));
-                        }
-                        let font_meta = egui::FontId::proportional(11.5);
-                        let mut url_job = egui::text::LayoutJob::default();
-                        url_job.append(
-                            &task.url,
-                            0.0,
-                            egui::TextFormat::simple(font_meta.clone(), palette.accent),
-                        );
-                        url_job.append(
-                            &format!("  •  目录: {}", task.options.save_dir.display()),
-                            0.0,
-                            egui::TextFormat::simple(font_meta, palette.text_secondary),
-                        );
-                        ui.add(egui::Label::new(url_job).wrap());
-                    });
-                });
-                let actual_h = meta_resp.response.rect.height();
-                if actual_h > 0.0 && prev_meta_h.is_none_or(|h| (h - actual_h).abs() > 1.0) {
-                    ui.ctx().data_mut(|d| d.insert_temp(meta_h_id, actual_h));
-                    ui.ctx().request_repaint();
-                }
-            });
-
-            ui.add_space(8.0);
-
-            // Progress bar
-            let is_skipped = matches!(task.status, TaskStatus::Completed)
-                && task.progress.stage_label.contains("已跳过");
-            let is_preserved_master = matches!(task.status, TaskStatus::Completed)
-                && task.progress.stage_label.contains("已保留原始母版");
-            let bar_color = match &task.status {
-                TaskStatus::Completed if is_skipped || is_preserved_master => palette.warning,
-                TaskStatus::Completed => palette.success,
-                TaskStatus::Failed(_) => palette.danger,
-                TaskStatus::FileLocked { .. } => palette.warning,
-                TaskStatus::Paused => palette.warning,
-                TaskStatus::PostProcessing(_) => palette.indigo,
-                _ => palette.accent,
-            };
-            let pct_display = if matches!(
-                task.status,
-                TaskStatus::Completed | TaskStatus::FileLocked { .. }
-            ) {
-                100.0
-            } else {
-                task.progress.percent
-            };
-            let stage_txt = if matches!(task.status, TaskStatus::Completed)
-                && !is_skipped
-                && !is_preserved_master
-            {
-                "全部完成"
-            } else {
-                &task.progress.stage_label
-            };
-            let overlay = if task.is_live && matches!(task.status, TaskStatus::Downloading) {
-                format!("LIVE  •  {stage_txt}")
-            } else {
-                format!("{pct_display:.1}%  •  {stage_txt}")
-            };
-            custom_progress_bar(ui, palette, pct_display, bar_color, &overlay);
-
-            ui.add_space(6.0);
-
-            // Telemetry + Action buttons row (anchored Sides on wide screens,
-            // two-row stacked layout on narrow screens so buttons never overlap text).
-            let mut telemetry_parts = Vec::new();
-            let hide_unknown_failed_size = matches!(task.status, TaskStatus::Failed(_))
-                && task.progress.downloaded_bytes == 0
-                && task.progress.total_bytes.is_none();
-            if !hide_unknown_failed_size {
-                let downloaded = format_bytes(task.progress.downloaded_bytes);
-                let total = task
-                    .progress
-                    .total_bytes
-                    .map(format_bytes)
-                    .unwrap_or_else(|| "未知".to_string());
-                telemetry_parts.push(format!("大小: {downloaded} / {total}"));
-            }
-
-            if let Some(spd) = task.progress.speed_bytes_per_sec {
-                telemetry_parts.push(format!("速度: {}", format_speed(spd)));
-            }
-            if matches!(task.status, TaskStatus::Completed) {
-                if let Some(done_at) = task.completed_at {
-                    let elapsed = (done_at - task.created_at).num_seconds().max(0) as f64;
-                    let local_done = done_at.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M:%S");
-                    telemetry_parts.push(format!(
-                        "完成于 {local_done} (耗时 {})",
-                        format_duration(elapsed)
-                    ));
-                }
-            } else if let Some(eta) = task.progress.eta_seconds {
-                telemetry_parts.push(format!("剩余: {}", format_eta(eta)));
-            }
-            if let (Some(fi), Some(fc)) =
-                (task.progress.fragment_index, task.progress.fragment_count)
-            {
-                telemetry_parts.push(format!("分片: {fi}/{fc}"));
-            }
-            let telemetry_text = telemetry_parts.join("  •  ");
-
-            let render_telemetry = |ui: &mut egui::Ui| {
-                if !telemetry_text.is_empty() {
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(&telemetry_text)
-                                .size(12.0)
-                                .color(palette.text_secondary),
-                        )
-                        .wrap(),
-                    );
-                }
-            };
-
-            let mut render_buttons = |ui: &mut egui::Ui,
-                                  task: &mut DownloadTask,
-                                  actions: &mut Vec<QueueAction>| {
-                let log_label = if task.show_logs {
-                    format!("收起日志 ({})", task.logs.len())
-                } else {
-                    format!("日志 ({})", task.logs.len())
-                };
-                let log_btn = egui::Button::new(
-                    RichText::new(&log_label)
-                        .size(12.5)
-                        .color(palette.text_primary),
-                )
-                .fill(palette.bg_card_elevated)
-                .stroke(Stroke::new(1.0_f32, palette.border))
-                .corner_radius(CornerRadius::same(8))
-                .min_size(egui::Vec2::new(82.0, 32.0));
-                if ui
-                    .add(log_btn)
-                    .on_hover_cursor(egui::CursorIcon::PointingHand)
-                    .clicked()
-                {
-                    task.show_logs = !task.show_logs;
-                }
-
-                match &task.status {
-                    TaskStatus::Queued => {
-                        if danger_button(ui, palette, "取消").clicked() {
-                            actions.push(QueueAction::Cancel(task.id));
-                        }
-                        if secondary_button(ui, palette, "暂停").clicked() {
-                            actions.push(QueueAction::Pause(task.id));
-                        }
-                        if queued_count > 1
-                            && first_queued_id != Some(task.id)
-                            && secondary_button(ui, palette, "优先下载")
-                                .on_hover_text("移至排队最前方，不中断正在下载的任务")
-                                .clicked()
-                        {
-                            actions.push(QueueAction::Prioritize(task.id));
-                        }
-                    }
-                    TaskStatus::Probing | TaskStatus::Downloading | TaskStatus::PostProcessing(_) => {
-                        if danger_button(ui, palette, "取消").clicked() {
-                            actions.push(QueueAction::Cancel(task.id));
-                        }
-                        if secondary_button(ui, palette, "暂停").clicked() {
-                            actions.push(QueueAction::Pause(task.id));
-                        }
-                    }
-                    TaskStatus::Paused | TaskStatus::Failed(_) => {
-                        if danger_button(ui, palette, "移除").clicked() {
-                            actions.push(QueueAction::Remove(task.id));
-                        }
-                        let resume_label = if matches!(task.status, TaskStatus::Paused) {
-                            "继续"
-                        } else {
-                            "重试"
-                        };
-                        if primary_button(ui, palette, resume_label).clicked() {
-                            actions.push(QueueAction::ResumeOrRetry(task.id));
-                        }
-                        if queued_count > 0
-                            && secondary_button(ui, palette, "优先下载")
-                                .on_hover_text("优先恢复并移至排队最前方，不中断正在下载的任务")
-                                .clicked()
-                        {
-                            actions.push(QueueAction::Prioritize(task.id));
-                        }
-                    }
-                    TaskStatus::FileLocked { temp_path, .. } => {
-                        if danger_button(ui, palette, "移除").clicked() {
-                            actions.push(QueueAction::Remove(task.id));
-                        }
-                        if secondary_button(ui, palette, "重试覆盖").clicked() {
-                            actions.push(QueueAction::RetryOverwriteLocked(task.id));
-                        }
-                        if temp_path.as_ref().is_some_and(|p| p.exists()) {
-                            if secondary_button(ui, palette, "另存为...").clicked() {
-                                actions.push(QueueAction::SaveTempAs(task.id));
-                            }
-                            if primary_button(ui, palette, "自动另存为 (1)").clicked() {
-                                actions.push(QueueAction::SaveTempAutoRename(task.id));
-                            }
-                        }
-                    }
-                    TaskStatus::Completed => {
-                        if danger_button(ui, palette, "移除").clicked() {
-                            actions.push(QueueAction::Remove(task.id));
-                        }
-                        if let Some(path) = &task.output_path {
-                            let file_exists = *state
-                                .completed_file_exists
-                                .entry(task.id)
-                                .or_insert_with(|| path.exists());
-                            if file_exists {
-                                if secondary_button(ui, palette, "打开目录").clicked() {
-                                    actions.push(QueueAction::RevealInExplorer(path.clone()));
-                                }
-                                if primary_button(ui, palette, "播放 / 打开").clicked() {
-                                    actions.push(QueueAction::OpenFile(path.clone()));
-                                }
-                            } else {
-                                badge(ui, "文件不存在", palette.text_muted, palette.bg_card_elevated);
-                            }
-                        } else if secondary_button(ui, palette, "打开输出文件夹").clicked() {
-                            actions.push(QueueAction::OpenFile(task.options.save_dir.clone()));
-                        }
-                    }
-                }
-            };
-
-            let output_path_display = if matches!(
-                task.status,
-                TaskStatus::Completed | TaskStatus::FileLocked { .. }
-            ) {
-                task.output_path
-                    .as_ref()
-                    .map(|p| p.display().to_string())
-            } else {
-                None
-            };
-
-            let render_left_meta = |ui: &mut egui::Ui| {
-                ui.vertical(|ui| {
-                    ui.spacing_mut().item_spacing.y = 3.0;
-                    render_telemetry(ui);
-                    if let Some(path_str) = &output_path_display {
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(format!("输出路径: {path_str}"))
-                                    .size(11.5)
-                                    .color(palette.text_muted),
-                            )
-                            .wrap()
-                            .selectable(true),
-                        );
-                    }
-                });
-            };
-
-            let stack_threshold = if matches!(
-                task.status,
-                TaskStatus::FileLocked { .. } | TaskStatus::Queued | TaskStatus::Paused | TaskStatus::Failed(_)
-            ) {
-                840.0
-            } else {
-                760.0
-            };
-
-            if ui.available_width() >= stack_threshold {
-                egui::Sides::new().shrink_left().show(
-                    ui,
-                    |ui| {
-                        render_left_meta(ui);
-                    },
-                    |ui| {
-                        render_buttons(ui, task, &mut actions);
-                    },
-                );
-            } else {
-                render_left_meta(ui);
-                ui.add_space(6.0);
-                ui.allocate_ui_with_layout(
-                    egui::Vec2::new(ui.available_width(), 32.0),
-                    egui::Layout::right_to_left(egui::Align::Center),
-                    |ui| {
-                        render_buttons(ui, task, &mut actions);
-                    },
-                );
-            }
-
-            match &task.status {
-                TaskStatus::FileLocked {
-                    target_path,
-                    temp_path,
-                } => {
-                    ui.add_space(6.0);
-                    egui::Frame::NONE
-                        .fill(palette.warning.gamma_multiply(0.12))
-                        .stroke(Stroke::new(1.0_f32, palette.warning.gamma_multiply(0.45)))
-                        .corner_radius(CornerRadius::same(8))
-                        .inner_margin(egui::Margin::symmetric(10, 8))
-                        .show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            let hint = if temp_path.as_ref().is_some_and(|p| p.exists()) {
-                                format!(
-                                    "目标文件正被其他程序占用（可能正在播放中），无法覆盖：{}\n新视频已下载至临时文件，可直接点击「自动另存为 (1)」或「另存为...」保存，无需重新下载。",
-                                    target_path.display()
-                                )
-                            } else {
-                                format!(
-                                    "目标文件正被其他程序占用，无法写入：{}。请先关闭占用程序后点击「重试覆盖」。",
-                                    target_path.display()
-                                )
-                            };
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(hint).size(12.0).color(palette.warning),
-                                )
-                                .wrap(),
-                            );
-                        });
-                }
-                TaskStatus::Failed(err) => {
-                    ui.add_space(6.0);
-                    if render_error_banner(ui, palette, "失败原因", err, ("queue_err", task.id)) {
-                        actions.push(QueueAction::CopyError(err.clone()));
-                    }
-                }
-                _ => {}
-            }
-
-            // Expandable terminal output box
-            if task.show_logs {
-                ui.add_space(6.0);
-                egui::Frame::NONE
-                    .fill(if palette.dark {
-                        Color32::from_rgb(9, 12, 18)
+    let scroll_out = scroll_area.show(ui, |ui| {
+        if visible_indices.is_empty() {
+            elevated_card_frame(palette).show(ui, |ui| {
+                ui.vertical_centered(|ui| {
+                    ui.add_space(24.0);
+                    let (title, subtitle) = if !active_query.is_empty() {
+                        ("暂无匹配的下载记录", "请尝试修改或清空上方检索关键字")
+                    } else if state.sub_tab == QueueSubTab::Downloading {
+                        ("当前没有下载中的任务", "请在「新建与解析」页粘贴视频链接并加入下载队列")
                     } else {
-                        Color32::from_rgb(240, 244, 250)
-                    })
-                    .stroke(Stroke::new(1.0_f32, palette.border))
-                    .corner_radius(CornerRadius::same(8))
-                    .inner_margin(egui::Margin::same(10))
-                    .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
+                        ("暂无已完成的下载记录", "任务下载完成后会自动移动到此处")
+                    };
+                    ui.label(
+                        RichText::new(title)
+                            .size(16.5)
+                            .strong()
+                            .color(palette.text_secondary),
+                    );
+                    ui.label(
+                        RichText::new(subtitle)
+                            .size(12.5)
+                            .color(palette.text_muted),
+                    );
+                    ui.add_space(24.0);
+                });
+            });
+            return;
+        }
+
+        let clip = ui.clip_rect().expand(240.0);
+        for idx in visible_indices {
+            let task_id = tasks[idx].id;
+            let card_h_id = ui.id().with(("queue_card_h", task_id));
+            let cached_card_h = ui.ctx().data(|d| d.get_temp::<f32>(card_h_id));
+            let cursor_top = ui.cursor().top();
+            if !tasks[idx].show_logs
+                && let Some(h) = cached_card_h
+                && (cursor_top + h < clip.top() || cursor_top > clip.bottom())
+            {
+                let placeholder_rect =
+                    egui::Rect::from_min_size(ui.cursor().min, egui::vec2(ui.available_width(), h));
+                ui.advance_cursor_after_rect(placeholder_rect);
+                ui.add_space(8.0);
+                continue;
+            }
+
+            let task = &mut tasks[idx];
+            let card_rect = paint_queue_card_frame(ui, palette, |ui| {
+                let card_w = ui.available_width();
+                ui.set_width(card_w);
+                ui.set_max_width(card_w);
+
+                // Header row: match thumbnail height to the right-side metadata block (title + badges + url)
+                let meta_h_id = ui.id().with(("queue_meta_h", task.id));
+                let prev_meta_h = ui.ctx().data(|d| d.get_temp::<f32>(meta_h_id));
+                let target_thumb_h = prev_meta_h.unwrap_or(66.0).clamp(60.0, 96.0);
+
+                ui.horizontal(|ui| {
+                    let mut right_w = card_w;
+                    if let Some(thumb) = &task.thumbnail {
+                        let max_thumb = egui::Vec2::new((target_thumb_h * 16.0 / 9.0).max(116.0), target_thumb_h);
+                        let thumb_sz = adaptive_thumb_size(ui.ctx(), thumb, max_thumb, 36.0);
+                        right_w = (card_w - thumb_sz.x - ui.spacing().item_spacing.x - 4.0).max(120.0);
+                        egui::Frame::NONE
+                            .fill(palette.bg_card_elevated)
+                            .stroke(Stroke::new(1.0_f32, palette.border))
+                            .corner_radius(CornerRadius::same(6))
+                            .show(ui, |ui| {
+                                ui.set_min_size(thumb_sz);
+                                ui.set_max_size(thumb_sz);
+                                ui.add(
+                                    egui::Image::from_uri(thumb)
+                                        .fit_to_exact_size(thumb_sz)
+                                        .corner_radius(CornerRadius::same(5)),
+                                );
+                            });
+                    }
+
+                    let meta_resp = ui.vertical(|ui| {
+                        ui.set_width(right_w);
+                        ui.set_max_width(right_w);
+
                         ui.add(
                             egui::Label::new(
-                                RichText::new(format!("PS> {}", task.command_preview))
-                                    .monospace()
-                                    .size(11.5)
-                                    .color(palette.accent),
+                                RichText::new(&task.title)
+                                    .size(15.0)
+                                    .strong()
+                                    .color(palette.text_primary),
                             )
                             .wrap(),
                         );
-                        ui.separator();
-                        egui::ScrollArea::vertical()
-                            .auto_shrink([false, true])
-                            .max_height(150.0)
-                            .stick_to_bottom(true)
-                            .id_salt(format!("log_{}", task.id))
+
+                        ui.add_space(4.0);
+
+                        ui.horizontal_wrapped(|ui| {
+                            if task.engine_kind != EngineKind::YtDlp {
+                                badge(
+                                    ui,
+                                    task.engine_kind.label(),
+                                    palette.indigo,
+                                    palette.indigo.gamma_multiply(0.16),
+                                );
+                            }
+
+                            let is_skipped = matches!(task.status, TaskStatus::Completed)
+                                && task.progress.stage_label.contains("已跳过");
+                            let is_preserved_master = matches!(task.status, TaskStatus::Completed)
+                                && task.progress.stage_label.contains("已保留原始母版");
+                            let (status_fg, status_bg) = if is_skipped || is_preserved_master {
+                                (palette.warning, palette.warning.gamma_multiply(0.16))
+                            } else {
+                                status_colors(&task.status, palette)
+                            };
+                            let status_text = if is_skipped {
+                                "已存在/跳过".to_string()
+                            } else if is_preserved_master {
+                                "已保留原片".to_string()
+                            } else {
+                                task.status.display_label()
+                            };
+                            badge(ui, &status_text, status_fg, status_bg);
+
+                            if let Some(ext) = &task.extractor {
+                                badge(ui, ext, palette.text_secondary, palette.bg_card_elevated);
+                            }
+
+                            badge(
+                                ui,
+                                &task.options.format_summary(),
+                                palette.accent,
+                                palette.accent_soft,
+                            );
+                        });
+
+                        ui.add_space(4.0);
+
+                        ui.horizontal_top(|ui| {
+                            ui.spacing_mut().item_spacing.x = 5.0;
+                            if url_copy_icon_button(ui, palette, ("queue_url_copy", task.id)) {
+                                actions.push(QueueAction::CopyUrl(task.url.clone()));
+                            }
+                            let font_meta = egui::FontId::proportional(11.5);
+                            let mut url_job = egui::text::LayoutJob::default();
+                            url_job.append(
+                                &task.url,
+                                0.0,
+                                egui::TextFormat::simple(font_meta.clone(), palette.accent),
+                            );
+                            url_job.append(
+                                &format!("  •  目录: {}", task.options.save_dir.display()),
+                                0.0,
+                                egui::TextFormat::simple(font_meta, palette.text_secondary),
+                            );
+                            ui.add(egui::Label::new(url_job).wrap());
+                        });
+                    });
+                    let actual_h = meta_resp.response.rect.height();
+                    if actual_h > 0.0 && prev_meta_h.is_none_or(|h| (h - actual_h).abs() > 1.0) {
+                        ui.ctx().data_mut(|d| d.insert_temp(meta_h_id, actual_h));
+                        ui.ctx().request_repaint();
+                    }
+                });
+
+                ui.add_space(8.0);
+
+                // Progress bar
+                let is_skipped = matches!(task.status, TaskStatus::Completed)
+                    && task.progress.stage_label.contains("已跳过");
+                let is_preserved_master = matches!(task.status, TaskStatus::Completed)
+                    && task.progress.stage_label.contains("已保留原始母版");
+                let bar_color = match &task.status {
+                    TaskStatus::Completed if is_skipped || is_preserved_master => palette.warning,
+                    TaskStatus::Completed => palette.success,
+                    TaskStatus::Failed(_) => palette.danger,
+                    TaskStatus::FileLocked { .. } => palette.warning,
+                    TaskStatus::Paused => palette.warning,
+                    TaskStatus::PostProcessing(_) => palette.indigo,
+                    _ => palette.accent,
+                };
+                let pct_display = if matches!(
+                    task.status,
+                    TaskStatus::Completed | TaskStatus::FileLocked { .. }
+                ) {
+                    100.0
+                } else {
+                    task.progress.percent
+                };
+                let stage_txt = if matches!(task.status, TaskStatus::Completed)
+                    && !is_skipped
+                    && !is_preserved_master
+                {
+                    "全部完成"
+                } else {
+                    &task.progress.stage_label
+                };
+                let overlay = if task.is_live && matches!(task.status, TaskStatus::Downloading) {
+                    format!("LIVE  •  {stage_txt}")
+                } else {
+                    format!("{pct_display:.1}%  •  {stage_txt}")
+                };
+                custom_progress_bar(ui, palette, pct_display, bar_color, &overlay);
+
+                ui.add_space(6.0);
+
+                // Telemetry + Action buttons row (anchored Sides on wide screens,
+                // two-row stacked layout on narrow screens so buttons never overlap text).
+                let mut telemetry_parts = Vec::new();
+                let hide_unknown_failed_size = matches!(task.status, TaskStatus::Failed(_))
+                    && task.progress.downloaded_bytes == 0
+                    && task.progress.total_bytes.is_none();
+                if !hide_unknown_failed_size {
+                    let downloaded = format_bytes(task.progress.downloaded_bytes);
+                    let total = task
+                        .progress
+                        .total_bytes
+                        .map(format_bytes)
+                        .unwrap_or_else(|| "未知".to_string());
+                    telemetry_parts.push(format!("大小: {downloaded} / {total}"));
+                }
+
+                if let Some(spd) = task.progress.speed_bytes_per_sec {
+                    telemetry_parts.push(format!("速度: {}", format_speed(spd)));
+                }
+                if matches!(task.status, TaskStatus::Completed) {
+                    if let Some(done_at) = task.completed_at {
+                        let elapsed = (done_at - task.created_at).num_seconds().max(0) as f64;
+                        let local_done = done_at.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M:%S");
+                        telemetry_parts.push(format!(
+                            "完成于 {local_done} (耗时 {})",
+                            format_duration(elapsed)
+                        ));
+                    }
+                } else if let Some(eta) = task.progress.eta_seconds {
+                    telemetry_parts.push(format!("剩余: {}", format_eta(eta)));
+                }
+                if let (Some(fi), Some(fc)) =
+                    (task.progress.fragment_index, task.progress.fragment_count)
+                {
+                    telemetry_parts.push(format!("分片: {fi}/{fc}"));
+                }
+                let telemetry_text = telemetry_parts.join("  •  ");
+
+                let render_telemetry = |ui: &mut egui::Ui| {
+                    if !telemetry_text.is_empty() {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(&telemetry_text)
+                                    .size(12.0)
+                                    .color(palette.text_secondary),
+                            )
+                            .wrap(),
+                        );
+                    }
+                };
+
+                let mut render_buttons = |ui: &mut egui::Ui,
+                                      task: &mut DownloadTask,
+                                      actions: &mut Vec<QueueAction>| {
+                    let log_label = if task.show_logs {
+                        format!("收起日志 ({})", task.logs.len())
+                    } else {
+                        format!("日志 ({})", task.logs.len())
+                    };
+                    let log_btn = egui::Button::new(
+                        RichText::new(&log_label)
+                            .size(12.5)
+                            .color(palette.text_primary),
+                    )
+                    .fill(palette.bg_card_elevated)
+                    .stroke(Stroke::new(1.0_f32, palette.border))
+                    .corner_radius(CornerRadius::same(8))
+                    .min_size(egui::Vec2::new(82.0, 32.0));
+                    if ui
+                        .add(log_btn)
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .clicked()
+                    {
+                        task.show_logs = !task.show_logs;
+                    }
+
+                    match &task.status {
+                        TaskStatus::Queued => {
+                            if danger_button(ui, palette, "取消").clicked() {
+                                actions.push(QueueAction::Cancel(task.id));
+                            }
+                            if secondary_button(ui, palette, "暂停").clicked() {
+                                actions.push(QueueAction::Pause(task.id));
+                            }
+                            if queued_count > 1
+                                && first_queued_id != Some(task.id)
+                                && secondary_button(ui, palette, "优先下载")
+                                    .on_hover_text("移至排队最前方，不中断正在下载的任务")
+                                    .clicked()
+                            {
+                                actions.push(QueueAction::Prioritize(task.id));
+                            }
+                        }
+                        TaskStatus::Probing | TaskStatus::Downloading | TaskStatus::PostProcessing(_) => {
+                            if danger_button(ui, palette, "取消").clicked() {
+                                actions.push(QueueAction::Cancel(task.id));
+                            }
+                            if secondary_button(ui, palette, "暂停").clicked() {
+                                actions.push(QueueAction::Pause(task.id));
+                            }
+                        }
+                        TaskStatus::Paused | TaskStatus::Failed(_) => {
+                            if danger_button(ui, palette, "移除").clicked() {
+                                actions.push(QueueAction::Remove(task.id));
+                            }
+                            let resume_label = if matches!(task.status, TaskStatus::Paused) {
+                                "继续"
+                            } else {
+                                "重试"
+                            };
+                            if primary_button(ui, palette, resume_label).clicked() {
+                                actions.push(QueueAction::ResumeOrRetry(task.id));
+                            }
+                            if queued_count > 0
+                                && secondary_button(ui, palette, "优先下载")
+                                    .on_hover_text("优先恢复并移至排队最前方，不中断正在下载的任务")
+                                    .clicked()
+                            {
+                                actions.push(QueueAction::Prioritize(task.id));
+                            }
+                        }
+                        TaskStatus::FileLocked { temp_path, .. } => {
+                            if danger_button(ui, palette, "移除").clicked() {
+                                actions.push(QueueAction::Remove(task.id));
+                            }
+                            if secondary_button(ui, palette, "重试覆盖").clicked() {
+                                actions.push(QueueAction::RetryOverwriteLocked(task.id));
+                            }
+                            if temp_path.as_ref().is_some_and(|p| p.exists()) {
+                                if secondary_button(ui, palette, "另存为...").clicked() {
+                                    actions.push(QueueAction::SaveTempAs(task.id));
+                                }
+                                if primary_button(ui, palette, "自动另存为 (1)").clicked() {
+                                    actions.push(QueueAction::SaveTempAutoRename(task.id));
+                                }
+                            }
+                        }
+                        TaskStatus::Completed => {
+                            if danger_button(ui, palette, "移除").clicked() {
+                                actions.push(QueueAction::Remove(task.id));
+                            }
+                            if let Some(path) = &task.output_path {
+                                let file_exists = *state
+                                    .completed_file_exists
+                                    .entry(task.id)
+                                    .or_insert_with(|| path.exists());
+                                if file_exists {
+                                    if secondary_button(ui, palette, "打开目录").clicked() {
+                                        actions.push(QueueAction::RevealInExplorer(path.clone()));
+                                    }
+                                    if primary_button(ui, palette, "播放 / 打开").clicked() {
+                                        actions.push(QueueAction::OpenFile(path.clone()));
+                                    }
+                                } else {
+                                    badge(ui, "文件不存在", palette.text_muted, palette.bg_card_elevated);
+                                }
+                            } else if secondary_button(ui, palette, "打开输出文件夹").clicked() {
+                                actions.push(QueueAction::OpenFile(task.options.save_dir.clone()));
+                            }
+                        }
+                    }
+                };
+
+                let output_path_display = if matches!(
+                    task.status,
+                    TaskStatus::Completed | TaskStatus::FileLocked { .. }
+                ) {
+                    task.output_path
+                        .as_ref()
+                        .map(|p| p.display().to_string())
+                } else {
+                    None
+                };
+
+                let render_left_meta = |ui: &mut egui::Ui| {
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 3.0;
+                        render_telemetry(ui);
+                        if let Some(path_str) = &output_path_display {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(format!("输出路径: {path_str}"))
+                                        .size(11.5)
+                                        .color(palette.text_muted),
+                                )
+                                .wrap()
+                                .selectable(true),
+                            );
+                        }
+                    });
+                };
+
+                let stack_threshold = if matches!(
+                    task.status,
+                    TaskStatus::FileLocked { .. } | TaskStatus::Queued | TaskStatus::Paused | TaskStatus::Failed(_)
+                ) {
+                    840.0
+                } else {
+                    760.0
+                };
+
+                if ui.available_width() >= stack_threshold {
+                    egui::Sides::new().shrink_left().show(
+                        ui,
+                        |ui| {
+                            render_left_meta(ui);
+                        },
+                        |ui| {
+                            render_buttons(ui, task, &mut actions);
+                        },
+                    );
+                } else {
+                    render_left_meta(ui);
+                    ui.add_space(6.0);
+                    ui.allocate_ui_with_layout(
+                        egui::Vec2::new(ui.available_width(), 32.0),
+                        egui::Layout::right_to_left(egui::Align::Center),
+                        |ui| {
+                            render_buttons(ui, task, &mut actions);
+                        },
+                    );
+                }
+
+                match &task.status {
+                    TaskStatus::FileLocked {
+                        target_path,
+                        temp_path,
+                    } => {
+                        ui.add_space(6.0);
+                        egui::Frame::NONE
+                            .fill(palette.warning.gamma_multiply(0.12))
+                            .stroke(Stroke::new(1.0_f32, palette.warning.gamma_multiply(0.45)))
+                            .corner_radius(CornerRadius::same(8))
+                            .inner_margin(egui::Margin::symmetric(10, 8))
                             .show(ui, |ui| {
                                 ui.set_width(ui.available_width());
-                                if task.logs.is_empty() {
-                                    ui.label(
-                                        RichText::new("等待进程日志输出...")
-                                            .monospace()
-                                            .size(11.0)
-                                            .color(palette.text_muted),
-                                    );
+                                let hint = if temp_path.as_ref().is_some_and(|p| p.exists()) {
+                                    format!(
+                                        "目标文件正被其他程序占用（可能正在播放中），无法覆盖：{}\n新视频已下载至临时文件，可直接点击「自动另存为 (1)」或「另存为...」保存，无需重新下载。",
+                                        target_path.display()
+                                    )
                                 } else {
-                                    for line in &task.logs {
+                                    format!(
+                                        "目标文件正被其他程序占用，无法写入：{}。请先关闭占用程序后点击「重试覆盖」。",
+                                        target_path.display()
+                                    )
+                                };
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(hint).size(12.0).color(palette.warning),
+                                    )
+                                    .wrap(),
+                                );
+                            });
+                    }
+                    TaskStatus::Failed(err) => {
+                        ui.add_space(6.0);
+                        if render_error_banner(ui, palette, "失败原因", err, ("queue_err", task.id)) {
+                            actions.push(QueueAction::CopyError(err.clone()));
+                        }
+                    }
+                    _ => {}
+                }
+
+                // Expandable terminal output box
+                if task.show_logs {
+                    ui.add_space(6.0);
+                    egui::Frame::NONE
+                        .fill(if palette.dark {
+                            Color32::from_rgb(9, 12, 18)
+                        } else {
+                            Color32::from_rgb(240, 244, 250)
+                        })
+                        .stroke(Stroke::new(1.0_f32, palette.border))
+                        .corner_radius(CornerRadius::same(8))
+                        .inner_margin(egui::Margin::same(10))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(format!("PS> {}", task.command_preview))
+                                        .monospace()
+                                        .size(11.5)
+                                        .color(palette.accent),
+                                )
+                                .wrap(),
+                            );
+                            ui.separator();
+                            egui::ScrollArea::vertical()
+                                .auto_shrink([false, true])
+                                .max_height(150.0)
+                                .stick_to_bottom(true)
+                                .id_salt(format!("log_{}", task.id))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    if task.logs.is_empty() {
                                         ui.label(
-                                            RichText::new(line)
+                                            RichText::new("等待进程日志输出...")
                                                 .monospace()
                                                 .size(11.0)
-                                                .color(palette.text_secondary),
+                                                .color(palette.text_muted),
                                         );
+                                    } else {
+                                        for line in &task.logs {
+                                            ui.label(
+                                                RichText::new(line)
+                                                    .monospace()
+                                                    .size(11.0)
+                                                    .color(palette.text_secondary),
+                                            );
+                                        }
                                     }
-                                }
-                            });
+                                });
+                        });
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        ui.set_width(ui.available_width());
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if secondary_button(ui, palette, "复制日志").clicked() {
+                                let logs_text = task
+                                    .logs
+                                    .iter()
+                                    .cloned()
+                                    .collect::<Vec<_>>()
+                                    .join("\n");
+                                actions.push(QueueAction::CopyLogs(logs_text));
+                            }
+                            if secondary_button(ui, palette, "复制命令").clicked() {
+                                actions.push(QueueAction::CopyCommand(task.command_preview.clone()));
+                            }
+                        });
                     });
-                ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    ui.set_width(ui.available_width());
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if secondary_button(ui, palette, "复制日志").clicked() {
-                            let logs_text = task
-                                .logs
-                                .iter()
-                                .cloned()
-                                .collect::<Vec<_>>()
-                                .join("\n");
-                            actions.push(QueueAction::CopyLogs(logs_text));
-                        }
-                        if secondary_button(ui, palette, "复制命令").clicked() {
-                            actions.push(QueueAction::CopyCommand(task.command_preview.clone()));
-                        }
-                    });
-                });
-            }
-        });
-        ui.ctx()
-            .data_mut(|d| d.insert_temp(card_h_id, card_resp.response.rect.height()));
-        ui.add_space(8.0);
-            }
-        });
+                }
+            });
+            ui.ctx()
+                .data_mut(|d| d.insert_temp(card_h_id, card_rect.height()));
+            ui.add_space(8.0);
+        }
+    });
+
+    match state.sub_tab {
+        QueueSubTab::Downloading => state.downloading_scroll_y = scroll_out.state.offset.y,
+        QueueSubTab::Completed => state.completed_scroll_y = scroll_out.state.offset.y,
+    }
 
     if state.pending_clear_completed_confirm {
         if done_count == 0 {
@@ -1008,6 +1028,46 @@ pub fn render_queue_tab(
     actions
 }
 
+/// Paint a card frame without registering an outer `WidgetRect` in egui's ID clash detector,
+/// so switching tabs or removing/reordering queue tasks never warns on identical card rects.
+fn paint_queue_card_frame(ui: &mut egui::Ui, palette: Palette, add_contents: impl FnOnce(&mut egui::Ui)) -> egui::Rect {
+    let bg_idx = ui.painter().add(egui::Shape::Noop);
+    let margin = egui::Margin::same(16);
+    let avail_w = ui.available_width();
+    let start_pos = ui.cursor().min;
+    let inner_w = (avail_w - margin.sum().x).max(0.0);
+    let inner_rect = egui::Rect::from_min_size(
+        start_pos + egui::vec2(margin.left as f32, margin.top as f32),
+        egui::vec2(inner_w, ui.available_height()),
+    );
+    let mut child_ui = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(inner_rect)
+            .layout(egui::Layout::top_down(egui::Align::LEFT)),
+    );
+    add_contents(&mut child_ui);
+    let used = child_ui.min_rect();
+    let outer_rect = egui::Rect::from_min_max(
+        start_pos,
+        egui::pos2(
+            (start_pos.x + avail_w).max(used.right() + margin.right as f32),
+            used.bottom() + margin.bottom as f32,
+        ),
+    );
+    ui.painter().set(
+        bg_idx,
+        egui::epaint::RectShape::new(
+            outer_rect,
+            CornerRadius::same(12),
+            palette.bg_card,
+            Stroke::new(1.0_f32, palette.border),
+            egui::StrokeKind::Inside,
+        ),
+    );
+    ui.advance_cursor_after_rect(outer_rect);
+    outer_rect
+}
+
 fn sub_tab_button(ui: &mut egui::Ui, palette: Palette, label: &str, selected: bool) -> bool {
     let fill = if selected {
         palette.accent_soft
@@ -1025,9 +1085,7 @@ fn sub_tab_button(ui: &mut egui::Ui, palette: Palette, label: &str, selected: bo
         .stroke(stroke)
         .corner_radius(CornerRadius::same(8))
         .min_size(egui::Vec2::new(112.0, 32.0));
-    ui.add(btn)
-        .on_hover_cursor(egui::CursorIcon::PointingHand)
-        .clicked()
+    ui.add(btn).on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
 }
 
 fn kpi_chip(ui: &mut egui::Ui, palette: Palette, label: &str, value: &str, accent: Color32) {
@@ -1054,5 +1112,120 @@ fn status_colors(status: &TaskStatus, palette: Palette) -> (Color32, Color32) {
         TaskStatus::Completed => (palette.success, palette.success.gamma_multiply(0.16)),
         TaskStatus::FileLocked { .. } => (palette.warning, palette.warning.gamma_multiply(0.16)),
         TaskStatus::Failed(_) => (palette.danger, palette.danger.gamma_multiply(0.16)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::DownloadOptions;
+    use crate::models::TaskProgress;
+    use chrono::Utc;
+
+    fn make_task(title: &str, status: TaskStatus) -> DownloadTask {
+        let mut t = DownloadTask::new(
+            format!("https://example.com/{title}"),
+            title.to_string(),
+            None,
+            None,
+            DownloadOptions::default(),
+            "yt-dlp".to_string(),
+            EngineKind::YtDlp,
+        );
+        t.status = status;
+        t.completed_at = Some(Utc::now());
+        t.progress = TaskProgress::default();
+        t
+    }
+
+    #[test]
+    fn capture_egui_warnings_detects_intentional_id_swap() {
+        let warnings = crate::ui::theme::capture_egui_warnings(|| {
+            let ctx = egui::Context::default();
+            for pass in 0..2 {
+                let _ = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 200.0))),
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::CentralPanel::default().show_inside(ctx, |ui| {
+                            ui.push_id(pass, |ui| {
+                                let _ = ui.button("same_rect");
+                            });
+                        });
+                    },
+                );
+            }
+        });
+        assert!(
+            warnings.iter().any(|w| w.contains("changed id between passes")),
+            "expected log capture to detect egui ID swap warning, got: {warnings:#?}"
+        );
+    }
+
+    #[test]
+    fn switching_subtabs_and_removing_cards_emits_no_egui_id_warnings() {
+        let warnings = crate::ui::theme::capture_egui_warnings(|| {
+            let ctx = egui::Context::default();
+            let palette = Palette::from_dark(false);
+            let mut state = QueueTabState::default();
+            let mut tasks = Vec::new();
+            for i in 0..15 {
+                let mut active = make_task(&format!("active_{i}"), TaskStatus::Queued);
+                active.thumbnail = Some("bytes://thumb.png".to_string());
+                tasks.push(active);
+                let mut done = make_task(&format!("done_{i}"), TaskStatus::Completed);
+                done.thumbnail = Some("bytes://thumb.png".to_string());
+                done.output_path = Some(PathBuf::from(format!("C:\\Downloads\\done_{i}.mp4")));
+                tasks.push(done);
+            }
+            let mut max_conc = 3usize;
+            let speed_history = VecDeque::new();
+
+            let mut render_frame = |ctx: &egui::Context, state: &mut QueueTabState, tasks: &mut Vec<DownloadTask>| {
+                let _ = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1920.0, 1080.0))),
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::CentralPanel::default().show_inside(ctx, |ui| {
+                            let _ = render_queue_tab(ui, palette, state, tasks, &mut max_conc, &speed_history);
+                        });
+                    },
+                );
+            };
+
+            // Pass 1 & 2 on Downloading (populates cached heights & culled cards)
+            render_frame(&ctx, &mut state, &mut tasks);
+            render_frame(&ctx, &mut state, &mut tasks);
+
+            // Switch to Completed & render 2 passes
+            state.sub_tab = QueueSubTab::Completed;
+            render_frame(&ctx, &mut state, &mut tasks);
+            render_frame(&ctx, &mut state, &mut tasks);
+
+            // Switch back to Downloading
+            state.sub_tab = QueueSubTab::Downloading;
+            render_frame(&ctx, &mut state, &mut tasks);
+
+            // Remove second active task (tasks[2]) so active_2 shifts into active_1's exact slot
+            tasks.remove(2);
+            render_frame(&ctx, &mut state, &mut tasks);
+
+            // Remove first active task (tasks[0]) as well
+            tasks.remove(0);
+            render_frame(&ctx, &mut state, &mut tasks);
+        });
+
+        let id_warnings: Vec<String> = warnings
+            .into_iter()
+            .filter(|w| w.contains("changed id between passes"))
+            .collect();
+        assert!(
+            id_warnings.is_empty(),
+            "unexpected egui widget id warnings: {id_warnings:#?}"
+        );
     }
 }

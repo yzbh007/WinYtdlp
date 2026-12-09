@@ -137,7 +137,11 @@ pub fn apply_theme(ctx: &egui::Context, palette: Palette) {
 }
 
 /// Load Windows system CJK font (first available of Microsoft YaHei / DengXian / SimHei) plus
-/// Segoe UI Symbol as fallback fonts so Chinese UI renders crisply without loading ~37 MB of duplicates.
+/// Segoe UI Symbol without loading ~37 MB of duplicate CJK fonts.
+///
+/// The CJK font is placed first in `FontFamily::Proportional` so Chinese and Latin/numeric UI text
+/// share consistent weight and baseline metrics, while `FontFamily::Monospace` keeps egui's
+/// default monospace font primary and appends the CJK/symbol fonts as fallbacks.
 pub fn install_windows_cjk_fonts(ctx: &egui::Context) {
     let fonts_dir = std::env::var_os("WINDIR")
         .map(std::path::PathBuf::from)
@@ -145,7 +149,8 @@ pub fn install_windows_cjk_fonts(ctx: &egui::Context) {
         .join("Fonts");
 
     let mut fonts = FontDefinitions::default();
-    let mut fallback_names = Vec::new();
+    let mut cjk_primary: Option<String> = None;
+    let mut symbol_font: Option<String> = None;
 
     for cjk_file in ["msyh.ttc", "Deng.ttf", "simhei.ttf"] {
         if let Ok(bytes) = std::fs::read(fonts_dir.join(cjk_file)) {
@@ -153,7 +158,7 @@ pub fn install_windows_cjk_fonts(ctx: &egui::Context) {
             fonts
                 .font_data
                 .insert(name.clone(), Arc::new(FontData::from_owned(bytes)));
-            fallback_names.push(name);
+            cjk_primary = Some(name);
             break;
         }
     }
@@ -163,14 +168,24 @@ pub fn install_windows_cjk_fonts(ctx: &egui::Context) {
         fonts
             .font_data
             .insert(name.clone(), Arc::new(FontData::from_owned(bytes)));
-        fallback_names.push(name);
+        symbol_font = Some(name);
     }
 
-    if !fallback_names.is_empty() {
-        for family in [FontFamily::Proportional, FontFamily::Monospace] {
-            if let Some(list) = fonts.families.get_mut(&family) {
-                list.extend(fallback_names.iter().cloned());
-            }
+    if let Some(prop) = fonts.families.get_mut(&FontFamily::Proportional) {
+        if let Some(ref cjk) = cjk_primary {
+            prop.insert(0, cjk.clone());
+        }
+        if let Some(ref sym) = symbol_font {
+            prop.push(sym.clone());
+        }
+    }
+
+    if let Some(mono) = fonts.families.get_mut(&FontFamily::Monospace) {
+        if let Some(ref cjk) = cjk_primary {
+            mono.push(cjk.clone());
+        }
+        if let Some(ref sym) = symbol_font {
+            mono.push(sym.clone());
         }
     }
 
@@ -368,7 +383,7 @@ fn copy_icon_button(
                 .fill(palette.bg_card_elevated)
                 .stroke(Stroke::new(1.0_f32, palette.border))
                 .corner_radius(CornerRadius::same(5))
-                .inner_margin(egui::Margin::symmetric(7, 3))
+                .inner_margin(Margin::symmetric(7, 3))
                 .show(ui, |ui| {
                     ui.label(egui::RichText::new("已复制").size(11.5).color(palette.success));
                 });
@@ -649,4 +664,57 @@ pub fn speed_sparkline(ui: &mut egui::Ui, palette: Palette, samples: &VecDeque<f
         egui::FontId::proportional(10.5),
         palette.text_muted,
     );
+}
+
+#[cfg(test)]
+pub(crate) fn capture_egui_warnings(f: impl FnOnce()) -> Vec<String> {
+    use std::io;
+    use std::sync::{Mutex, OnceLock};
+    use tracing_subscriber::fmt::MakeWriter;
+
+    static TEST_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    static LOG_BUF: OnceLock<Mutex<Vec<u8>>> = OnceLock::new();
+    static INIT: std::sync::Once = std::sync::Once::new();
+
+    #[derive(Clone, Copy)]
+    struct BufMakeWriter;
+
+    struct BufWriter;
+
+    impl io::Write for BufWriter {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            LOG_BUF
+                .get_or_init(|| Mutex::new(Vec::new()))
+                .lock()
+                .unwrap()
+                .extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> MakeWriter<'a> for BufMakeWriter {
+        type Writer = BufWriter;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            BufWriter
+        }
+    }
+
+    let _guard = TEST_LOCK.get_or_init(|| Mutex::new(())).lock().unwrap();
+    INIT.call_once(|| {
+        let _ = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .with_ansi(false)
+            .with_writer(BufMakeWriter)
+            .try_init();
+    });
+
+    LOG_BUF.get_or_init(|| Mutex::new(Vec::new())).lock().unwrap().clear();
+    f();
+    let bytes = LOG_BUF.get_or_init(|| Mutex::new(Vec::new())).lock().unwrap().clone();
+    String::from_utf8_lossy(&bytes).lines().map(str::to_string).collect()
 }

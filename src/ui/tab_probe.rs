@@ -262,11 +262,8 @@ pub fn render_probe_tab(
                     state.show_stream_selector = false;
                     state.pending_batch_confirm = None;
                     state.probe_history.clear();
-                    *options = active_template_options(
-                        state.selected_preset_name.as_deref(),
-                        default_options,
-                        saved_presets,
-                    );
+                    *options =
+                        active_template_options(state.selected_preset_name.as_deref(), default_options, saved_presets);
                 }
             }
 
@@ -288,11 +285,8 @@ pub fn render_probe_tab(
                         "请输入有效的 http:// 或 https:// 链接".to_string(),
                     ));
                 } else {
-                    let template_opts = active_template_options(
-                        state.selected_preset_name.as_deref(),
-                        default_options,
-                        saved_presets,
-                    );
+                    let template_opts =
+                        active_template_options(state.selected_preset_name.as_deref(), default_options, saved_presets);
                     actions.push(ProbeAction::EnqueueSingle {
                         title: url.clone(),
                         url,
@@ -624,11 +618,9 @@ pub fn render_probe_tab(
                 );
                 ui.add(
                     egui::Label::new(
-                        RichText::new(
-                            "支持主流视频站与直链解析，支持单视频自定义音视频流、播放列表分集勾选",
-                        )
-                        .size(12.5)
-                        .color(palette.text_muted),
+                        RichText::new("支持主流视频站与直链解析，支持单视频自定义音视频流、播放列表分集勾选")
+                            .size(12.5)
+                            .color(palette.text_muted),
                     )
                     .wrap(),
                 );
@@ -1091,65 +1083,68 @@ fn render_probed_info(
                 .auto_shrink([false, true])
                 .id_salt("playlist_scroll")
                 .show_rows(ui, row_h, info.entries.len(), |ui, row_range| {
-                    for entry in &mut info.entries[row_range] {
-                        let can_expand = entry.is_playlist
-                            && (entry.url.starts_with("http://") || entry.url.starts_with("https://"));
-                        let row_resp = ui.horizontal(|ui| {
-                            ui.set_height(row_h);
-                            let cb_resp = square_checkbox(ui, &mut entry.selected, "");
-                            badge(ui, &format!("#{:02}", entry.index), palette.accent, palette.accent_soft);
-                            if entry.is_playlist {
-                                let warn_bg = egui::Color32::from_rgba_unmultiplied(
-                                    palette.warning.r(),
-                                    palette.warning.g(),
-                                    palette.warning.b(),
-                                    32,
-                                );
-                                badge(ui, "合集", palette.warning, warn_bg);
-                            }
-                            ui.add(
-                                egui::Label::new(RichText::new(&entry.title).size(13.0).color(palette.text_primary))
-                                    .selectable(false),
-                            );
-                            let mut expand_rect: Option<egui::Rect> = None;
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if can_expand {
-                                    let btn = egui::Button::new(
-                                        RichText::new("展开").size(11.5).color(palette.accent),
+                    for (slot_idx, entry) in info.entries[row_range].iter_mut().enumerate() {
+                        ui.push_id(slot_idx, |ui| {
+                            let can_expand = entry.is_playlist
+                                && (entry.url.starts_with("http://") || entry.url.starts_with("https://"));
+                            let row_resp = ui.horizontal(|ui| {
+                                ui.set_height(row_h);
+                                let cb_resp = square_checkbox(ui, &mut entry.selected, "");
+                                badge(ui, &format!("#{:02}", entry.index), palette.accent, palette.accent_soft);
+                                if entry.is_playlist {
+                                    let warn_bg = egui::Color32::from_rgba_unmultiplied(
+                                        palette.warning.r(),
+                                        palette.warning.g(),
+                                        palette.warning.b(),
+                                        32,
+                                    );
+                                    badge(ui, "合集", palette.warning, warn_bg);
+                                }
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&entry.title).size(13.0).color(palette.text_primary),
                                     )
-                                    .fill(palette.accent_soft)
-                                    .stroke(egui::Stroke::new(1.0_f32, palette.accent.gamma_multiply(0.35)))
-                                    .corner_radius(egui::CornerRadius::same(6))
-                                    .min_size(egui::vec2(44.0, 20.0));
-                                    let resp = ui.add(btn).on_hover_cursor(egui::CursorIcon::PointingHand);
-                                    expand_rect = Some(resp.rect);
-                                    if resp.clicked() {
-                                        actions.push(ProbeAction::DrillDown(entry.url.clone()));
+                                    .selectable(false),
+                                );
+                                let mut expand_rect: Option<egui::Rect> = None;
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    if can_expand {
+                                        let btn =
+                                            egui::Button::new(RichText::new("展开").size(11.5).color(palette.accent))
+                                                .fill(palette.accent_soft)
+                                                .stroke(egui::Stroke::new(1.0_f32, palette.accent.gamma_multiply(0.35)))
+                                                .corner_radius(egui::CornerRadius::same(6))
+                                                .min_size(egui::vec2(44.0, 20.0));
+                                        let resp = ui.add(btn).on_hover_cursor(egui::CursorIcon::PointingHand);
+                                        expand_rect = Some(resp.rect);
+                                        if resp.clicked() {
+                                            actions.push(ProbeAction::DrillDown(entry.url.clone()));
+                                        }
                                     }
-                                }
-                                if let Some(d) = entry.duration {
-                                    ui.label(RichText::new(format_duration(d)).size(12.0).color(palette.text_muted));
-                                }
+                                    if let Some(d) = entry.duration {
+                                        ui.label(
+                                            RichText::new(format_duration(d)).size(12.0).color(palette.text_muted),
+                                        );
+                                    }
+                                });
+                                (cb_resp.rect, expand_rect)
                             });
-                            (cb_resp.rect, expand_rect)
-                        });
-                        let (cb_rect, expand_rect) = row_resp.inner;
-                        let row_rect = row_resp.response.rect;
-                        let max_x = expand_rect
-                            .map(|r| r.left() - 4.0)
-                            .unwrap_or(row_rect.right());
-                        if max_x > cb_rect.right() {
-                            let rest_rect = egui::Rect::from_min_max(
-                                egui::pos2(cb_rect.right(), row_rect.top()),
-                                egui::pos2(max_x, row_rect.bottom()),
-                            );
-                            let click_resp = ui
-                                .interact(rest_rect, ui.id().with(("pl_row", entry.index)), egui::Sense::click())
-                                .on_hover_cursor(egui::CursorIcon::PointingHand);
-                            if click_resp.clicked() {
-                                entry.selected = !entry.selected;
+                            let (cb_rect, expand_rect) = row_resp.inner;
+                            let row_rect = row_resp.response.rect;
+                            let max_x = expand_rect.map(|r| r.left() - 4.0).unwrap_or(row_rect.right());
+                            if max_x > cb_rect.right() {
+                                let rest_rect = egui::Rect::from_min_max(
+                                    egui::pos2(cb_rect.right(), row_rect.top()),
+                                    egui::pos2(max_x, row_rect.bottom()),
+                                );
+                                let click_resp = ui
+                                    .interact(rest_rect, ui.id().with(("pl_row", slot_idx)), egui::Sense::click())
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand);
+                                if click_resp.clicked() {
+                                    entry.selected = !entry.selected;
+                                }
                             }
-                        }
+                        });
                     }
                 });
         });
@@ -1707,5 +1702,142 @@ mod tests {
         assert_eq!(opts.selected_video_format_id.as_deref(), Some("480p"));
         assert_eq!(opts.selected_audio_format_id, None);
         assert_eq!(opts.format_summary(), "音视频封装 480p");
+    }
+
+    fn make_playlist_info(prefix: &str, count: usize, with_collection: bool) -> VideoInfo {
+        use crate::models::{EngineKind, FormatInfo, PlaylistEntry};
+        let entries = (1..=count)
+            .map(|i| PlaylistEntry {
+                index: i, id: format!("v{i}"), uploader: None, thumbnail: None,
+                title: format!("{prefix} Entry {i}"),
+                url: format!("https://example.com/{prefix}/v{i}"),
+                duration: Some(125.0 + i as f64),
+                is_playlist: with_collection && (i % 2 == 1),
+                selected: true,
+            })
+            .collect();
+        VideoInfo {
+            id: format!("pl_{prefix}"),
+            title: format!("Playlist {prefix}"),
+            uploader: Some("Author".to_string()),
+            channel: None,
+            duration: None,
+            duration_string: None,
+            view_count: Some(1000),
+            like_count: None,
+            upload_date: None,
+            webpage_url: format!("https://example.com/{prefix}"),
+            extractor: Some("YoutubeTab".to_string()),
+            extractor_key: Some("YoutubeTab".to_string()),
+            thumbnail: None,
+            description: None,
+            is_live: false,
+            formats: vec![FormatInfo {
+                format_id: "22".to_string(),
+                ext: "mp4".to_string(),
+                resolution: Some("1280x720".to_string()),
+                width: Some(1280),
+                height: Some(720),
+                fps: Some(30.0),
+                vcodec: Some("avc1".to_string()),
+                acodec: Some("mp4a".to_string()),
+                vbr: None,
+                abr: None,
+                tbr: None,
+                filesize: None,
+                filesize_approx: None,
+                format_note: None,
+                protocol: None,
+                dynamic_range: None,
+                language: None,
+                url: None,
+            }],
+            subtitles: Default::default(),
+            automatic_captions: Default::default(),
+            entries,
+            is_playlist: true,
+            playlist_title: Some(format!("Playlist {prefix}")),
+            playlist_count: Some(count),
+            engine_hint: EngineKind::YtDlp,
+        }
+    }
+
+    #[test]
+    fn playlist_scrolling_switching_and_batch_toggle_emit_no_egui_id_warnings() {
+        let warnings = crate::ui::theme::capture_egui_warnings(|| {
+            let ctx = egui::Context::default();
+            let palette = Palette::from_dark(false);
+            crate::ui::theme::apply_theme(&ctx, palette);
+            let defaults = DownloadOptions::default();
+            let mut state = ProbeTabState {
+                url_input: "https://example.com/a".to_string(),
+                probed_info: Some(make_playlist_info("a", 40, true)),
+                ..Default::default()
+            };
+
+            let render = |ctx: &egui::Context, state: &mut ProbeTabState, scroll_delta_y: f32| {
+                let mut events = Vec::new();
+                if scroll_delta_y != 0.0 {
+                    events.push(egui::Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Point,
+                        delta: egui::vec2(0.0, scroll_delta_y),
+                        modifiers: egui::Modifiers::NONE, phase: egui::TouchPhase::Move,
+                    });
+                    events.push(egui::Event::PointerMoved(egui::pos2(600.0, 620.0)));
+                }
+                let _ = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1240.0, 820.0))),
+                        events,
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::CentralPanel::default().show_inside(ctx, |ui| {
+                            let _ = render_probe_tab(ui, palette, state, &defaults, &[], true);
+                        });
+                    },
+                );
+            };
+
+            // 1. Initial frames with playlist A
+            render(&ctx, &mut state, 0.0);
+            render(&ctx, &mut state, 0.0);
+
+            // 2. Scroll playlist by exact row step & another step
+            render(&ctx, &mut state, -40.0);
+            render(&ctx, &mut state, -40.0);
+
+            // 3. Toggle batch box open & closed
+            state.show_batch_box = true;
+            render(&ctx, &mut state, 0.0);
+            state.show_batch_box = false;
+            render(&ctx, &mut state, 0.0);
+
+            // 4. Switch to playlist B (simulating DrillDown / new probe)
+            state.url_input = "https://example.com/b".to_string();
+            state.probed_info = Some(make_playlist_info("b", 40, false));
+            render(&ctx, &mut state, 0.0);
+            render(&ctx, &mut state, 0.0);
+
+            // 5. Switch back to playlist A (simulating GoBack, both heights cached)
+            state.url_input = "https://example.com/a".to_string();
+            state.probed_info = Some(make_playlist_info("a", 40, true));
+            render(&ctx, &mut state, 0.0);
+            render(&ctx, &mut state, 0.0);
+
+            // 6. Switch back to cached playlist B (exact same metadata height)
+            state.url_input = "https://example.com/b".to_string();
+            state.probed_info = Some(make_playlist_info("b", 40, false));
+            render(&ctx, &mut state, 0.0);
+        });
+
+        let id_warnings: Vec<String> = warnings
+            .into_iter()
+            .filter(|w| w.contains("changed id between passes"))
+            .collect();
+        assert!(
+            id_warnings.is_empty(),
+            "unexpected egui widget id warnings in probe tab: {id_warnings:#?}"
+        );
     }
 }
