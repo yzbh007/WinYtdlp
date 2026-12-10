@@ -5,7 +5,7 @@ pub mod process_guard;
 
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::runtime::Runtime;
 use tokio::sync::{Notify, mpsc};
@@ -294,6 +294,35 @@ pub struct EngineHandle {
     validate_semaphore: Arc<tokio::sync::Semaphore>,
     active_probe_cancel: Arc<Mutex<Option<CancellationToken>>>,
     active_validate_cancel: Arc<Mutex<CancellationToken>>,
+    ytdlp_updating: Arc<AtomicBool>,
+    ytdlp_update_notify: Arc<Notify>,
+    active_ytdlp_ops: Arc<AtomicUsize>,
+    ytdlp_ops_notify: Arc<Notify>,
+}
+
+struct YtdlpOpGuard {
+    counter: Arc<AtomicUsize>,
+    notify: Arc<Notify>,
+}
+
+impl Drop for YtdlpOpGuard {
+    fn drop(&mut self) {
+        if self.counter.fetch_sub(1, Ordering::SeqCst) == 1 {
+            self.notify.notify_waiters();
+        }
+    }
+}
+
+struct YtdlpUpdateGuard {
+    flag: Arc<AtomicBool>,
+    notify: Arc<Notify>,
+}
+
+impl Drop for YtdlpUpdateGuard {
+    fn drop(&mut self) {
+        self.flag.store(false, Ordering::SeqCst);
+        self.notify.notify_waiters();
+    }
 }
 
 impl EngineHandle {
@@ -368,6 +397,10 @@ impl EngineHandle {
                 validate_semaphore: Arc::new(tokio::sync::Semaphore::new(3)),
                 active_probe_cancel: Arc::new(Mutex::new(None)),
                 active_validate_cancel: Arc::new(Mutex::new(CancellationToken::new())),
+                ytdlp_updating: Arc::new(AtomicBool::new(false)),
+                ytdlp_update_notify: Arc::new(Notify::new()),
+                active_ytdlp_ops: Arc::new(AtomicUsize::new(0)),
+                ytdlp_ops_notify: Arc::new(Notify::new()),
             },
             event_rx,
         ))
@@ -392,6 +425,60 @@ impl EngineHandle {
 
     /// Resolve a single-entry thumbnail in the background for playlist items whose
     /// `--flat-playlist` probe omitted per-entry artwork.
+    pub fn has_active_ytdlp_ops(&self) -> bool {
+        self.active_ytdlp_ops.load(Ordering::SeqCst) > 0
+    }
+
+    pub fn is_ytdlp_updating(&self) -> bool {
+        self.ytdlp_updating.load(Ordering::SeqCst)
+    }
+
+    async fn acquire_ytdlp_op(&self, cancel: Option<&CancellationToken>) -> Option<YtdlpOpGuard> {
+        loop {
+            let notified = self.ytdlp_update_notify.notified();
+            tokio::pin!(notified);
+            if cancel.is_some_and(CancellationToken::is_cancelled) {
+                return None;
+            }
+            if !self.ytdlp_updating.load(Ordering::SeqCst) {
+                self.active_ytdlp_ops.fetch_add(1, Ordering::SeqCst);
+                if !self.ytdlp_updating.load(Ordering::SeqCst) {
+                    return Some(YtdlpOpGuard {
+                        counter: self.active_ytdlp_ops.clone(),
+                        notify: self.ytdlp_ops_notify.clone(),
+                    });
+                }
+                if self.active_ytdlp_ops.fetch_sub(1, Ordering::SeqCst) == 1 {
+                    self.ytdlp_ops_notify.notify_waiters();
+                }
+                continue;
+            }
+            match cancel {
+                Some(tok) => {
+                    tokio::select! {
+                        _ = notified => {}
+                        _ = tok.cancelled() => return None,
+                    }
+                }
+                None => notified.await,
+            }
+        }
+    }
+
+    async fn wait_for_no_active_ytdlp_ops(&self, timeout: std::time::Duration) -> bool {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let notified = self.ytdlp_ops_notify.notified();
+            tokio::pin!(notified);
+            if self.active_ytdlp_ops.load(Ordering::SeqCst) == 0 {
+                return true;
+            }
+            if tokio::time::timeout_at(deadline, notified).await.is_err() {
+                return self.active_ytdlp_ops.load(Ordering::SeqCst) == 0;
+            }
+        }
+    }
+
     pub fn resolve_task_thumbnail(
         &self,
         task_id: Uuid,
@@ -406,6 +493,9 @@ impl EngineHandle {
         let semaphore = self.thumbnail_semaphore.clone();
         self.runtime.spawn(async move {
             let Ok(_permit) = semaphore.acquire_owned().await else {
+                return;
+            };
+            let Some(_op_guard) = this.acquire_ytdlp_op(None).await else {
                 return;
             };
             if let Some(thumb) = prober::fetch_single_video_thumbnail_via_ytdlp(&url, &exe, &options).await
@@ -608,19 +698,46 @@ impl EngineHandle {
     pub fn detect_binaries(&self, custom_ytdlp: Option<PathBuf>, custom_ffmpeg: Option<PathBuf>) {
         let this = self.clone();
         self.runtime.spawn(async move {
+            let _op_guard = this.acquire_ytdlp_op(None).await;
             let status = binary_mgr::detect_binaries(custom_ytdlp.as_deref(), custom_ffmpeg.as_deref()).await;
             this.emit(EngineEvent::BinariesDetected(status));
         });
     }
 
     pub fn install_or_update_ytdlp(&self, proxy: Option<String>) {
+        if self.ytdlp_updating.swap(true, Ordering::SeqCst) {
+            self.emit(EngineEvent::YtdlpInstallFinished(Err(
+                "已有 yt-dlp 更新任务正在进行中".to_string()
+            )));
+            return;
+        }
         let this = self.clone();
         self.runtime.spawn(async move {
-            let res = binary_mgr::install_or_update_ytdlp(proxy.as_deref(), |downloaded, total| {
+            let update_guard = YtdlpUpdateGuard {
+                flag: this.ytdlp_updating.clone(),
+                notify: this.ytdlp_update_notify.clone(),
+            };
+            let res = match binary_mgr::download_ytdlp_update_zip(proxy.as_deref(), |downloaded, total| {
                 this.emit(EngineEvent::YtdlpInstallProgress { downloaded, total });
             })
             .await
-            .map_err(|e| e.to_string());
+            {
+                Ok(zip_part) => {
+                    if !this
+                        .wait_for_no_active_ytdlp_ops(std::time::Duration::from_secs(20))
+                        .await
+                    {
+                        let _ = tokio::fs::remove_file(&zip_part).await;
+                        Err("当前仍有 yt-dlp 任务正在运行，已保留原内核文件，请等待任务结束后重试".to_string())
+                    } else {
+                        binary_mgr::finalize_ytdlp_update_zip(zip_part)
+                            .await
+                            .map_err(|e| e.to_string())
+                    }
+                }
+                Err(e) => Err(e.to_string()),
+            };
+            drop(update_guard);
             this.emit(EngineEvent::YtdlpInstallFinished(res));
         });
     }
@@ -659,6 +776,21 @@ impl EngineHandle {
         }
         let this = self.clone();
         self.runtime.spawn(async move {
+            let _op_guard = if ytdlp_path.is_some() {
+                match this.acquire_ytdlp_op(Some(&cancel_token)).await {
+                    Some(g) => Some(g),
+                    None => {
+                        this.emit(EngineEvent::ProbeFinished {
+                            seq,
+                            result: Box::new(Err("操作已取消".to_string())),
+                            used_firefox_fallback: false,
+                        });
+                        return;
+                    }
+                }
+            } else {
+                None
+            };
             let mut used_firefox_fallback = false;
             let mut result =
                 prober::probe_media_cancellable(&url, &options, ytdlp_path.as_deref(), Some(&cancel_token))
@@ -722,6 +854,21 @@ impl EngineHandle {
                     });
                     return;
                 }
+            };
+            let _op_guard = if ytdlp_path.is_some() {
+                match this.acquire_ytdlp_op(Some(&cancel_token)).await {
+                    Some(g) => Some(g),
+                    None => {
+                        this.emit(EngineEvent::EnqueueRejected {
+                            seq,
+                            url,
+                            reason: "操作已取消".to_string(),
+                        });
+                        return;
+                    }
+                }
+            } else {
+                None
             };
             let mut active_opts = options;
             let mut used_firefox_fallback = false;
@@ -914,6 +1061,32 @@ impl EngineHandle {
                 }
                 return;
             }
+
+            let _op_guard = if engine_kind == EngineKind::YtDlp {
+                match this.acquire_ytdlp_op(Some(&cancel_token)).await {
+                    Some(g) => Some(g),
+                    None => {
+                        let was_paused = pause_flag.load(Ordering::SeqCst);
+                        this.emit(EngineEvent::Worker(WorkerEvent::Finished {
+                            task_id,
+                            final_path: None,
+                            file_size: None,
+                            error: None,
+                            was_paused,
+                            was_cancelled: !was_paused,
+                        }));
+                        this.gate.release();
+                        if let Ok(mut map) = this.controls.lock()
+                            && map.get(&task_id).is_some_and(|c| c.run_id == run_id)
+                        {
+                            map.remove(&task_id);
+                        }
+                        return;
+                    }
+                }
+            } else {
+                None
+            };
 
             let (wtx, mut wrx) = mpsc::unbounded_channel();
             let relay_this = this.clone();
@@ -1416,5 +1589,44 @@ mod tests {
             h.await.unwrap();
         }
         assert_eq!(*order.lock().unwrap(), vec![1, 4, 2, 3]);
+    }
+
+    #[test]
+    fn ytdlp_update_and_op_guards_coordinate_mutual_exclusion() {
+        let (engine, _rx) = EngineHandle::new(2).unwrap();
+        engine.runtime.clone().block_on(async {
+            // Active op prevents wait_for_no_active_ytdlp_ops until dropped.
+            let op_guard = engine.acquire_ytdlp_op(None).await.expect("should acquire op");
+            assert!(engine.has_active_ytdlp_ops());
+            assert!(
+                !engine
+                    .wait_for_no_active_ytdlp_ops(std::time::Duration::from_millis(30))
+                    .await
+            );
+            drop(op_guard);
+            assert!(!engine.has_active_ytdlp_ops());
+            assert!(
+                engine
+                    .wait_for_no_active_ytdlp_ops(std::time::Duration::from_millis(50))
+                    .await
+            );
+
+            // While updating flag is set, cancelled op acquisition returns None immediately,
+            // and uncancelled waiter wakes as soon as update finishes.
+            engine.ytdlp_updating.store(true, Ordering::SeqCst);
+            let cancel = CancellationToken::new();
+            cancel.cancel();
+            assert!(engine.acquire_ytdlp_op(Some(&cancel)).await.is_none());
+
+            let eng_clone = engine.clone();
+            let waiter = tokio::spawn(async move {
+                let g = eng_clone.acquire_ytdlp_op(None).await;
+                g.is_some()
+            });
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            engine.ytdlp_updating.store(false, Ordering::SeqCst);
+            engine.ytdlp_update_notify.notify_waiters();
+            assert!(waiter.await.unwrap());
+        });
     }
 }

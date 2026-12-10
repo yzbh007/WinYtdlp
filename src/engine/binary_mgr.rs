@@ -183,13 +183,15 @@ fn format_sha256_hex(bytes: &[u8]) -> String {
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-/// Configure a `tokio::process::Command` so Windows never spawns a visible CMD window
+/// Configure a `tokio::process::Command` so Windows never spawns a visible CMD window,
+/// child processes are killed automatically if their handle/future is dropped,
 /// and subprocesses (like `ffmpeg.exe`) can never hang waiting for interactive `stdin`.
 pub fn configure_subprocess(cmd: &mut Command) {
     #[cfg(windows)]
     {
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
+    cmd.kill_on_drop(true);
     cmd.stdin(Stdio::null());
     cmd.env("PYTHONIOENCODING", "utf-8");
     cmd.env("PYTHONUTF8", "1");
@@ -210,8 +212,21 @@ pub fn managed_ytdlp_path() -> PathBuf {
     }
 }
 
+pub fn cleanup_stale_binary_backups(bin_dir: &Path) {
+    let old_internal = bin_dir.join("_internal.old");
+    if old_internal.exists() {
+        let _ = std::fs::remove_dir_all(&old_internal);
+    }
+    let old_exe = bin_dir.join("yt-dlp.exe.old");
+    if old_exe.exists() {
+        let _ = std::fs::remove_file(&old_exe);
+    }
+}
+
 /// Detect available `yt-dlp` and `ffmpeg` binaries and query their versions.
 pub async fn detect_binaries(custom_ytdlp: Option<&Path>, custom_ffmpeg: Option<&Path>) -> BinaryStatus {
+    cleanup_stale_binary_backups(&managed_bin_dir());
+
     let mut status = BinaryStatus {
         ytdlp_source: "未检测到".to_string(),
         ffmpeg_source: "未检测到".to_string(),
@@ -298,17 +313,15 @@ async fn read_version_output(bin: &Path, args: &[&str]) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-/// Download and extract the official Windows `--onedir` `yt-dlp_win.zip` release into
-/// `%LOCALAPPDATA%\WinYtdlp\bin` (`yt-dlp.exe` + `_internal/`), avoiding `--onefile`
-/// PyInstaller `_MEI*` temp extraction failures.
-pub async fn install_or_update_ytdlp<F>(proxy: Option<&str>, mut on_progress: F) -> anyhow::Result<(PathBuf, String)>
+/// Download and SHA-256 verify the official Windows `--onedir` `yt-dlp_win.zip` archive
+/// into a temporary `.part` file without touching the active binary directory yet.
+pub async fn download_ytdlp_update_zip<F>(proxy: Option<&str>, mut on_progress: F) -> anyhow::Result<PathBuf>
 where
     F: FnMut(u64, Option<u64>) + Send,
 {
     let bin_dir = managed_bin_dir();
     tokio::fs::create_dir_all(&bin_dir).await?;
 
-    let target_path = managed_ytdlp_path();
     let zip_part = bin_dir.join("yt-dlp_win.zip.part");
 
     let client = build_download_client(proxy)?;
@@ -345,17 +358,36 @@ where
         anyhow::bail!("yt-dlp_win.zip SHA-256 校验失败（预期 {expected_sha256}，实际 {actual_sha256}），已中止安装");
     }
 
+    Ok(zip_part)
+}
+
+/// Extract and atomically swap a verified `yt-dlp_win.zip` archive into `%LOCALAPPDATA%\WinYtdlp\bin`.
+pub async fn finalize_ytdlp_update_zip(zip_part: PathBuf) -> anyhow::Result<(PathBuf, String)> {
+    let bin_dir = managed_bin_dir();
+    let target_path = managed_ytdlp_path();
+
     let zip_clone = zip_part.clone();
     let bin_clone = bin_dir.clone();
-    tokio::task::spawn_blocking(move || extract_ytdlp_from_zip(&zip_clone, &bin_clone)).await??;
-
+    let extract_res = tokio::task::spawn_blocking(move || extract_ytdlp_from_zip(&zip_clone, &bin_clone)).await?;
     let _ = tokio::fs::remove_file(&zip_part).await;
+    extract_res?;
 
     let version = read_version_output(&target_path, &["--version"])
         .await
         .unwrap_or_else(|| "已安装".to_string());
 
     Ok((target_path, version))
+}
+
+/// Download and extract the official Windows `--onedir` `yt-dlp_win.zip` release into
+/// `%LOCALAPPDATA%\WinYtdlp\bin` (`yt-dlp.exe` + `_internal/`), avoiding `--onefile`
+/// PyInstaller `_MEI*` temp extraction failures.
+pub async fn install_or_update_ytdlp<F>(proxy: Option<&str>, on_progress: F) -> anyhow::Result<(PathBuf, String)>
+where
+    F: FnMut(u64, Option<u64>) + Send,
+{
+    let zip_part = download_ytdlp_update_zip(proxy, on_progress).await?;
+    finalize_ytdlp_update_zip(zip_part).await
 }
 
 fn extract_ytdlp_from_zip(zip_path: &Path, bin_dir: &Path) -> anyhow::Result<()> {
@@ -391,21 +423,75 @@ fn extract_ytdlp_from_zip(zip_path: &Path, bin_dir: &Path) -> anyhow::Result<()>
         if !staged_exe.is_file() {
             anyhow::bail!("yt-dlp_win.zip 中未包含 yt-dlp.exe");
         }
+        let staged_internal = staging.join("_internal");
 
         let live_internal = bin_dir.join("_internal");
-        if live_internal.exists() {
-            std::fs::remove_dir_all(&live_internal)?;
-        }
-        let staged_internal = staging.join("_internal");
-        if staged_internal.is_dir() {
-            std::fs::rename(&staged_internal, &live_internal)?;
+        let old_internal = bin_dir.join("_internal.old");
+        let live_exe = bin_dir.join("yt-dlp.exe");
+        let old_exe = bin_dir.join("yt-dlp.exe.old");
+
+        cleanup_stale_binary_backups(bin_dir);
+        if old_internal.exists() || old_exe.exists() {
+            anyhow::bail!("旧版本 yt-dlp 备份仍被占用，请先等待或停止正在运行的任务后重试");
         }
 
-        let live_exe = bin_dir.join("yt-dlp.exe");
-        if live_exe.exists() {
-            std::fs::remove_file(&live_exe)?;
+        // Step 1: Back up existing `_internal` via atomic rename (fails immediately without partial
+        // deletion if a running `yt-dlp.exe` holds any DLL/pyd handle).
+        let mut backed_up_internal = false;
+        if live_internal.exists() {
+            std::fs::rename(&live_internal, &old_internal)
+                .map_err(|e| anyhow::anyhow!("无法备份正在使用的 _internal 目录（可能有 yt-dlp 仍在运行）: {e}"))?;
+            backed_up_internal = true;
         }
-        std::fs::rename(&staged_exe, &live_exe)?;
+
+        // Step 2: Move new `_internal` into place; roll back Step 1 on error.
+        let mut installed_new_internal = false;
+        if staged_internal.is_dir() {
+            if let Err(e) = std::fs::rename(&staged_internal, &live_internal) {
+                if backed_up_internal {
+                    let _ = std::fs::rename(&old_internal, &live_internal);
+                }
+                anyhow::bail!("替换 _internal 目录失败，已自动回滚旧版本: {e}");
+            }
+            installed_new_internal = true;
+        }
+
+        // Step 3: Back up existing `yt-dlp.exe`; roll back Steps 1-2 on error.
+        let mut backed_up_exe = false;
+        if live_exe.exists() {
+            if let Err(e) = std::fs::rename(&live_exe, &old_exe) {
+                if installed_new_internal {
+                    let _ = std::fs::remove_dir_all(&live_internal);
+                }
+                if backed_up_internal {
+                    let _ = std::fs::rename(&old_internal, &live_internal);
+                }
+                anyhow::bail!("无法替换正在运行的 yt-dlp.exe，已自动回滚旧版本: {e}");
+            }
+            backed_up_exe = true;
+        }
+
+        // Step 4: Move new `yt-dlp.exe` into place; roll back Steps 1-3 on error.
+        if let Err(e) = std::fs::rename(&staged_exe, &live_exe) {
+            if backed_up_exe {
+                let _ = std::fs::rename(&old_exe, &live_exe);
+            }
+            if installed_new_internal {
+                let _ = std::fs::remove_dir_all(&live_internal);
+            }
+            if backed_up_internal {
+                let _ = std::fs::rename(&old_internal, &live_internal);
+            }
+            anyhow::bail!("写入新版本 yt-dlp.exe 失败，已自动回滚旧版本: {e}");
+        }
+
+        // Step 5: Best-effort removal of `.old` backups (any locked leftover will be cleaned on next launch).
+        if backed_up_internal {
+            let _ = std::fs::remove_dir_all(&old_internal);
+        }
+        if backed_up_exe {
+            let _ = std::fs::remove_file(&old_exe);
+        }
         Ok(())
     })();
 
@@ -606,6 +692,39 @@ ABCDEF0123456789abcdef0123456789abcdef0123456789abcdef0123456789 *yt-dlp_win.zip
             b"py314"
         );
         assert!(!bin_dir.join("_internal/stale.dll").exists());
+        assert!(!bin_dir.join("_internal.old").exists());
+        assert!(!bin_dir.join("yt-dlp.exe.old").exists());
+        assert!(!bin_dir.join(".ytdlp_staging").exists());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn extract_ytdlp_from_zip_preserves_existing_installation_on_invalid_archive() {
+        let root = std::env::temp_dir().join(format!("winytdlp_zip_rollback_{}", uuid::Uuid::new_v4().simple()));
+        let bin_dir = root.join("bin");
+        let existing_internal = bin_dir.join("_internal");
+        std::fs::create_dir_all(&existing_internal).unwrap();
+        std::fs::write(existing_internal.join("python314.dll"), b"keep-dll").unwrap();
+        std::fs::write(bin_dir.join("yt-dlp.exe"), b"keep-exe").unwrap();
+
+        let bad_zip = root.join("bad_yt-dlp_win.zip");
+        {
+            let file = std::fs::File::create(&bad_zip).unwrap();
+            let mut zw = zip::ZipWriter::new(file);
+            let opts = SimpleFileOptions::default();
+            zw.start_file("_internal/partial.dll", opts).unwrap();
+            zw.write_all(b"broken").unwrap();
+            zw.finish().unwrap();
+        }
+
+        assert!(extract_ytdlp_from_zip(&bad_zip, &bin_dir).is_err());
+        assert_eq!(std::fs::read(bin_dir.join("yt-dlp.exe")).unwrap(), b"keep-exe");
+        assert_eq!(
+            std::fs::read(bin_dir.join("_internal/python314.dll")).unwrap(),
+            b"keep-dll"
+        );
+        assert!(!bin_dir.join("_internal/partial.dll").exists());
         assert!(!bin_dir.join(".ytdlp_staging").exists());
 
         let _ = std::fs::remove_dir_all(&root);

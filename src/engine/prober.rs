@@ -16,6 +16,60 @@ use crate::engine::binary_mgr::{configure_subprocess, managed_bin_dir};
 use crate::models::{EngineKind, FormatInfo, VideoInfo};
 
 /// Execute a `yt-dlp` subprocess with a Job Object guard, timeout, and optional cancellation token.
+async fn run_subprocess_status_cancellable(
+    mut cmd: Command,
+    timeout_dur: Duration,
+    cancel: Option<&CancellationToken>,
+) -> anyhow::Result<std::process::ExitStatus> {
+    cmd.stdout(Stdio::null()).stderr(Stdio::null());
+    let mut child = cmd.spawn()?;
+    let mut job_guard = crate::engine::process_guard::attach_job_guard(&child);
+    let wait_fut = child.wait();
+
+    if let Some(token) = cancel {
+        tokio::select! {
+            res = tokio::time::timeout(timeout_dur, wait_fut) => {
+                if let Some(mut g) = job_guard.take() {
+                    let _ = g.terminate();
+                }
+                match res {
+                    Ok(status) => Ok(status?),
+                    Err(_) => {
+                        let _ = child.kill().await;
+                        let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+                        anyhow::bail!("子进程执行超时（超过 {} 秒）", timeout_dur.as_secs())
+                    }
+                }
+            }
+            _ = token.cancelled() => {
+                if let Some(mut g) = job_guard.take() {
+                    let _ = g.terminate();
+                }
+                let _ = child.kill().await;
+                let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+                anyhow::bail!("操作已取消")
+            }
+        }
+    } else {
+        match tokio::time::timeout(timeout_dur, wait_fut).await {
+            Ok(status) => {
+                if let Some(mut g) = job_guard.take() {
+                    let _ = g.terminate();
+                }
+                Ok(status?)
+            }
+            Err(_) => {
+                if let Some(mut g) = job_guard.take() {
+                    let _ = g.terminate();
+                }
+                let _ = child.kill().await;
+                let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+                anyhow::bail!("子进程执行超时（超过 {} 秒）", timeout_dur.as_secs())
+            }
+        }
+    }
+}
+
 pub async fn run_ytdlp_captured(
     mut cmd: Command,
     timeout_dur: Duration,
@@ -197,10 +251,11 @@ pub async fn probe_media_cancellable(
             if (looks_like_direct_media_url(trimmed) || info.extractor_key.as_deref() == Some("Generic"))
                 && info.duration.is_none()
             {
-                enrich_with_ffprobe(&mut info, trimmed, ytdlp_path, options).await;
+                enrich_with_ffprobe(&mut info, trimmed, ytdlp_path, options, cancel).await;
             }
             if info.thumbnail.is_none() && looks_like_direct_media_url(trimmed) {
-                info.thumbnail = extract_first_frame_thumbnail(trimmed, info.duration, ytdlp_path, options).await;
+                info.thumbnail =
+                    extract_first_frame_thumbnail(trimmed, info.duration, ytdlp_path, options, cancel).await;
             }
             if info.thumbnail.is_none() && is_bbc_extractor_or_url(info.extractor_key.as_deref(), &info.webpage_url) {
                 let target = if info.webpage_url.is_empty() {
@@ -217,9 +272,10 @@ pub async fn probe_media_cancellable(
         if looks_like_direct_media_url(trimmed)
             && let Ok(mut direct) = probe_direct_http(trimmed, options).await
         {
-            enrich_with_ffprobe(&mut direct, trimmed, ytdlp_path, options).await;
+            enrich_with_ffprobe(&mut direct, trimmed, ytdlp_path, options, cancel).await;
             if direct.thumbnail.is_none() {
-                direct.thumbnail = extract_first_frame_thumbnail(trimmed, direct.duration, ytdlp_path, options).await;
+                direct.thumbnail =
+                    extract_first_frame_thumbnail(trimmed, direct.duration, ytdlp_path, options, cancel).await;
             }
             return Ok(direct);
         }
@@ -231,9 +287,10 @@ pub async fn probe_media_cancellable(
 
     if looks_like_direct_media_url(trimmed) {
         let mut direct = probe_direct_http(trimmed, options).await?;
-        enrich_with_ffprobe(&mut direct, trimmed, ytdlp_path, options).await;
+        enrich_with_ffprobe(&mut direct, trimmed, ytdlp_path, options, cancel).await;
         if direct.thumbnail.is_none() {
-            direct.thumbnail = extract_first_frame_thumbnail(trimmed, direct.duration, ytdlp_path, options).await;
+            direct.thumbnail =
+                extract_first_frame_thumbnail(trimmed, direct.duration, ytdlp_path, options, cancel).await;
         }
         return Ok(direct);
     }
@@ -644,6 +701,7 @@ async fn extract_first_frame_thumbnail(
     duration: Option<f64>,
     ytdlp_path: Option<&Path>,
     options: &DownloadOptions,
+    cancel: Option<&CancellationToken>,
 ) -> Option<String> {
     use std::hash::{Hash, Hasher};
 
@@ -678,11 +736,10 @@ async fn extract_first_frame_thumbnail(
             "-q:v",
             "2",
         ])
-        .arg(&out_path)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
+        .arg(&out_path);
 
-        let Ok(Ok(status)) = tokio::time::timeout(std::time::Duration::from_secs(10), cmd.status()).await else {
+        let Ok(status) = run_subprocess_status_cancellable(cmd, std::time::Duration::from_secs(10), cancel).await
+        else {
             return None;
         };
         if !status.success() {
@@ -708,7 +765,13 @@ fn parse_ffprobe_fps(rate: &str) -> Option<f64> {
     rate.parse::<f64>().ok().filter(|v| *v > 0.0)
 }
 
-async fn enrich_with_ffprobe(info: &mut VideoInfo, url: &str, ytdlp_path: Option<&Path>, options: &DownloadOptions) {
+async fn enrich_with_ffprobe(
+    info: &mut VideoInfo,
+    url: &str,
+    ytdlp_path: Option<&Path>,
+    options: &DownloadOptions,
+    cancel: Option<&CancellationToken>,
+) {
     let ffprobe = find_ffmpeg_tool(ytdlp_path, "ffprobe.exe", "ffprobe");
 
     let mut cmd = Command::new(ffprobe);
@@ -717,9 +780,9 @@ async fn enrich_with_ffprobe(info: &mut VideoInfo, url: &str, ytdlp_path: Option
     if !options.proxy.trim().is_empty() {
         cmd.args(["-http_proxy", options.proxy.trim()]);
     }
-    cmd.arg(url).stdout(Stdio::piped()).stderr(Stdio::null());
+    cmd.arg(url);
 
-    let Ok(Ok(output)) = tokio::time::timeout(std::time::Duration::from_secs(10), cmd.output()).await else {
+    let Ok(output) = run_ytdlp_captured(cmd, std::time::Duration::from_secs(10), cancel).await else {
         return;
     };
     if !output.status.success() || output.stdout.is_empty() {
@@ -844,10 +907,8 @@ async fn fetch_bilibili_pagelist(bvid: &str, options: &DownloadOptions) -> Optio
     let mut builder = reqwest::Client::builder()
         .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
         .timeout(std::time::Duration::from_secs(8));
-    if !options.proxy.trim().is_empty()
-        && let Ok(proxy) = reqwest::Proxy::all(options.proxy.trim())
-    {
-        builder = builder.proxy(proxy);
+    if !options.proxy.trim().is_empty() {
+        builder = builder.proxy(reqwest::Proxy::all(options.proxy.trim()).ok()?);
     }
     let client = builder.build().ok()?;
     let api_url = format!("https://api.bilibili.com/x/player/pagelist?bvid={bvid}");
@@ -1182,10 +1243,8 @@ fn build_metadata_http_client(options: &DownloadOptions) -> Option<reqwest::Clie
     let mut builder = reqwest::Client::builder()
         .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
         .timeout(std::time::Duration::from_secs(8));
-    if !options.proxy.trim().is_empty()
-        && let Ok(proxy) = reqwest::Proxy::all(options.proxy.trim())
-    {
-        builder = builder.proxy(proxy);
+    if !options.proxy.trim().is_empty() {
+        builder = builder.proxy(reqwest::Proxy::all(options.proxy.trim()).ok()?);
     }
     builder.build().ok()
 }

@@ -233,6 +233,26 @@ pub fn render_probe_tab(
             resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))
         };
 
+        let push_direct_enqueue = |state: &ProbeTabState, actions: &mut Vec<ProbeAction>| {
+            let url = state.url_input.trim().to_string();
+            if !is_valid_http_url(&url) {
+                actions.push(ProbeAction::ShowToast(
+                    "请输入有效的 http:// 或 https:// 链接".to_string(),
+                ));
+            } else {
+                let template_opts =
+                    active_template_options(state.selected_preset_name.as_deref(), default_options, saved_presets);
+                actions.push(ProbeAction::EnqueueSingle {
+                    title: url.clone(),
+                    url,
+                    extractor: None,
+                    thumbnail: None,
+                    is_live: false,
+                    options: Box::new(template_opts),
+                });
+            }
+        };
+
         let render_url_buttons = |ui: &mut egui::Ui,
                                   state: &mut ProbeTabState,
                                   default_options: &DownloadOptions,
@@ -279,27 +299,18 @@ pub fn render_probe_tab(
                 "不解析直接下载".to_string()
             };
             if secondary_button_enabled(ui, palette, &direct_label, can_direct).clicked() {
-                let url = state.url_input.trim().to_string();
-                if !is_valid_http_url(&url) {
-                    actions.push(ProbeAction::ShowToast(
-                        "请输入有效的 http:// 或 https:// 链接".to_string(),
-                    ));
-                } else {
-                    let template_opts =
-                        active_template_options(state.selected_preset_name.as_deref(), default_options, saved_presets);
-                    actions.push(ProbeAction::EnqueueSingle {
-                        title: url.clone(),
-                        url,
-                        extractor: None,
-                        thumbnail: None,
-                        is_live: false,
-                        options: Box::new(template_opts),
-                    });
-                }
+                push_direct_enqueue(state, actions);
             }
 
-            let can_probe = !state.probing && state.pending_validations == 0 && !state.url_input.trim().is_empty();
-            if primary_button_enabled(ui, palette, "解析媒体", can_probe).clicked() {
+            let can_probe =
+                ytdlp_ready && !state.probing && state.pending_validations == 0 && !state.url_input.trim().is_empty();
+            let mut probe_resp = primary_button_enabled(ui, palette, "解析媒体", can_probe);
+            if !ytdlp_ready {
+                probe_resp = probe_resp.on_hover_text(
+                    "未检测到 yt-dlp.exe 内核，暂不可解析媒体；直链媒体可直接点击「不解析直接下载」或按回车",
+                );
+            }
+            if probe_resp.clicked() {
                 actions.push(ProbeAction::StartProbe(state.url_input.trim().to_string()));
             }
         };
@@ -325,7 +336,11 @@ pub fn render_probe_tab(
             });
         }
         if enter_pressed && !state.probing && state.pending_validations == 0 && !state.url_input.trim().is_empty() {
-            actions.push(ProbeAction::StartProbe(state.url_input.trim().to_string()));
+            if ytdlp_ready {
+                actions.push(ProbeAction::StartProbe(state.url_input.trim().to_string()));
+            } else if show_direct_enqueue {
+                push_direct_enqueue(state, &mut actions);
+            }
         }
 
         if state.show_batch_box {
@@ -428,6 +443,12 @@ pub fn render_probe_tab(
     let options = state.preset_options.get_or_insert_with(|| default_options.clone());
 
     // 2. Quality Preset Selector Cards
+    let is_native_probe = state
+        .probed_info
+        .as_ref()
+        .is_some_and(|i| i.engine_hint == EngineKind::NativeHttp);
+    let presets_disabled = !ytdlp_ready || is_native_probe;
+
     card_frame(palette).show(ui, |ui| {
         ui.horizontal_wrapped(|ui| {
             ui.label(
@@ -436,11 +457,18 @@ pub fn render_probe_tab(
                     .strong()
                     .color(palette.text_primary),
             );
-            ui.label(
-                RichText::new("默认自动匹配最佳音画，选中后即可直接下载，无需手动挑流")
-                    .size(12.0)
-                    .color(palette.text_muted),
-            );
+            let preset_hint = if !ytdlp_ready {
+                "未检测到 yt-dlp 内核，直链将原样下载（暂不支持画质或格式转换预设）"
+            } else if is_native_probe {
+                "当前为直链资源，将原样下载原文件（不支持切换清晰度或格式转换）"
+            } else {
+                "默认自动匹配最佳音画，选中后即可直接下载，无需手动挑流"
+            };
+            ui.label(RichText::new(preset_hint).size(12.0).color(if presets_disabled {
+                palette.warning
+            } else {
+                palette.text_muted
+            }));
         });
         ui.add_space(8.0);
 
@@ -461,7 +489,9 @@ pub fn render_probe_tab(
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = spacing;
                     for &preset in row_presets {
-                        let disabled = preset == QualityPreset::CustomFormat && is_playlist_without_expr;
+                        let playlist_disabled =
+                            !presets_disabled && preset == QualityPreset::CustomFormat && is_playlist_without_expr;
+                        let disabled = presets_disabled || playlist_disabled;
                         let selected = !disabled && options.quality_preset == preset;
                         let (rect, _) = ui.allocate_exact_size(Vec2::new(card_w, card_h), egui::Sense::empty());
                         let hovered = !disabled && ui.rect_contains_pointer(rect);
@@ -506,7 +536,7 @@ pub fn render_probe_tab(
                             .selectable(false),
                         );
                         let subtitle_label = egui::Label::new(
-                            RichText::new(if disabled {
+                            RichText::new(if playlist_disabled {
                                 "播放列表请在进阶配置填写 -f 表达式"
                             } else {
                                 preset.subtitle()
@@ -519,7 +549,7 @@ pub fn render_probe_tab(
                             }),
                         )
                         .selectable(false);
-                        child_ui.add(if disabled {
+                        child_ui.add(if playlist_disabled {
                             subtitle_label.truncate()
                         } else {
                             subtitle_label.wrap()
@@ -537,9 +567,12 @@ pub fn render_probe_tab(
                         if !disabled {
                             resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
                         } else {
-                            resp = resp
-                                .on_hover_cursor(egui::CursorIcon::NotAllowed)
-                                .on_hover_text("播放列表不支持单视频流选择器；如需自定义，请在进阶配置填写 -f 表达式");
+                            let hover = if presets_disabled {
+                                "直链或未安装 yt-dlp 内核模式下仅支持原样下载，暂不支持画质或格式预设"
+                            } else {
+                                "播放列表不支持单视频流选择器；如需自定义，请在进阶配置填写 -f 表达式"
+                            };
+                            resp = resp.on_hover_cursor(egui::CursorIcon::NotAllowed).on_hover_text(hover);
                         }
 
                         if !disabled && resp.clicked() {
@@ -607,23 +640,27 @@ pub fn render_probe_tab(
             ui.set_max_width(card_w);
             ui.vertical_centered(|ui| {
                 ui.add_space(12.0);
+                let (empty_title, empty_subtitle) = if ytdlp_ready {
+                    (
+                        "粘贴任意视频或播放列表链接，点击「解析媒体」查看全部可用流",
+                        "支持主流视频站与直链解析，支持单视频自定义音视频流、播放列表分集勾选",
+                    )
+                } else {
+                    (
+                        "未安装 yt-dlp.exe 内核，当前仅支持直链媒体直接下载",
+                        "粘贴 .mp4 / .mp3 / .mkv 等直链后按回车或点击「不解析直接下载」；如需解析视频站点请先安装内核",
+                    )
+                };
                 ui.add(
                     egui::Label::new(
-                        RichText::new("粘贴任意视频或播放列表链接，点击「解析媒体」查看全部可用流")
+                        RichText::new(empty_title)
                             .size(16.5)
                             .strong()
                             .color(palette.text_secondary),
                     )
                     .wrap(),
                 );
-                ui.add(
-                    egui::Label::new(
-                        RichText::new("支持主流视频站与直链解析，支持单视频自定义音视频流、播放列表分集勾选")
-                            .size(12.5)
-                            .color(palette.text_muted),
-                    )
-                    .wrap(),
-                );
+                ui.add(egui::Label::new(RichText::new(empty_subtitle).size(12.5).color(palette.text_muted)).wrap());
                 ui.add_space(12.0);
             });
         });
@@ -972,8 +1009,12 @@ fn render_probed_info(
                         {
                             effective_opts.output_template = "%(title)s.%(ext)s".to_string();
                         }
-                        if primary_button(ui, palette, &format!("立即下载 · {plan_summary}"))
-                            .clicked()
+                        let btn_label = if info.engine_hint == EngineKind::NativeHttp {
+                            "立即下载直链文件".to_string()
+                        } else {
+                            format!("立即下载 · {plan_summary}")
+                        };
+                        if primary_button(ui, palette, &btn_label).clicked()
                         {
                             actions.push(ProbeAction::EnqueueSingle {
                                 url: info.webpage_url.clone(),
@@ -1153,8 +1194,8 @@ fn render_probed_info(
         }
     }
 
-    // Stream format selector table (collapsed by default so presets stay primary)
-    if !info.formats.is_empty() {
+    // Stream format selector table (hidden for NativeHttp single-file direct links)
+    if !info.formats.is_empty() && info.engine_hint != EngineKind::NativeHttp {
         card_frame(palette).show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
                 let arrow = if *show_stream_selector { "▾" } else { "▸" };
@@ -1842,6 +1883,86 @@ mod tests {
         assert!(
             id_warnings.is_empty(),
             "unexpected egui widget id warnings in probe tab: {id_warnings:#?}"
+        );
+    }
+
+    #[test]
+    fn ytdlp_missing_enter_enqueues_direct_without_id_warnings() {
+        let mut emitted_actions = Vec::new();
+        let warnings = crate::ui::theme::capture_egui_warnings(|| {
+            let ctx = egui::Context::default();
+            let palette = Palette::from_dark(false);
+            crate::ui::theme::apply_theme(&ctx, palette);
+            let defaults = DownloadOptions::default();
+            let mut state = ProbeTabState {
+                url_input: "https://example.com/video.mp4".to_string(),
+                ..Default::default()
+            };
+
+            let run_frame =
+                |ctx: &egui::Context, state: &mut ProbeTabState, events: Vec<egui::Event>| -> Vec<ProbeAction> {
+                    let mut frame_actions = Vec::new();
+                    let _ = ctx.run_ui(
+                        egui::RawInput {
+                            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1240.0, 820.0))),
+                            events,
+                            ..Default::default()
+                        },
+                        |ctx| {
+                            egui::CentralPanel::default().show_inside(ctx, |ui| {
+                                frame_actions = render_probe_tab(ui, palette, state, &defaults, &[], false);
+                            });
+                        },
+                    );
+                    frame_actions
+                };
+
+            // First frame to lay out the TextEdit, then click inside it to grant focus.
+            let _ = run_frame(&ctx, &mut state, Vec::new());
+            let _ = run_frame(
+                &ctx,
+                &mut state,
+                vec![
+                    egui::Event::PointerMoved(egui::pos2(260.0, 86.0)),
+                    egui::Event::PointerButton {
+                        pos: egui::pos2(260.0, 86.0),
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                    egui::Event::PointerButton {
+                        pos: egui::pos2(260.0, 86.0),
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+            emitted_actions = run_frame(
+                &ctx,
+                &mut state,
+                vec![egui::Event::Key {
+                    key: egui::Key::Enter,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+            );
+        });
+
+        let id_warnings: Vec<String> = warnings
+            .into_iter()
+            .filter(|w| w.contains("changed id between passes"))
+            .collect();
+        assert!(id_warnings.is_empty(), "unexpected egui id warnings: {id_warnings:#?}");
+        assert!(
+            matches!(
+                emitted_actions.as_slice(),
+                [ProbeAction::EnqueueSingle { url, .. }] if url == "https://example.com/video.mp4"
+            ),
+            "expected Enter without yt-dlp to emit EnqueueSingle, got {} actions",
+            emitted_actions.len()
         );
     }
 }

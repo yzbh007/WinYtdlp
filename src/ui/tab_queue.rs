@@ -499,12 +499,12 @@ pub fn render_queue_tab(
                                 badge(ui, ext, palette.text_secondary, palette.bg_card_elevated);
                             }
 
-                            badge(
-                                ui,
-                                &task.options.format_summary(),
-                                palette.accent,
-                                palette.accent_soft,
-                            );
+                            let format_label = if task.engine_kind == EngineKind::NativeHttp {
+                                "直链原文件".to_string()
+                            } else {
+                                task.options.format_summary()
+                            };
+                            badge(ui, &format_label, palette.accent, palette.accent_soft);
                         });
 
                         ui.add_space(4.0);

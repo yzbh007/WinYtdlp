@@ -33,6 +33,10 @@ pub struct CliArgs {
     #[arg(long)]
     pub cpu_render: bool,
 
+    /// 指定下载引擎（auto / yt-dlp / native-http）
+    #[arg(long = "engine", value_enum)]
+    pub engine: Option<CliEngine>,
+
     /// 下载或更新官方 yt-dlp.exe 内核到本机托管目录
     #[arg(long)]
     pub install_ytdlp: bool,
@@ -150,8 +154,15 @@ pub struct CliArgs {
     pub playlist_items: Option<String>,
 
     /// 追加其他原生 yt-dlp 参数字符串
-    #[arg(long = "extra-args")]
+    #[arg(long = "extra-args", allow_hyphen_values = true)]
     pub extra_args: Option<String>,
+}
+
+#[derive(clap::ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CliEngine {
+    Auto,
+    YtDlp,
+    NativeHttp,
 }
 
 pub enum CliDecision {
@@ -338,14 +349,27 @@ pub fn run_cli_mode(cli: CliArgs) -> anyhow::Result<()> {
                 continue;
             }
 
-            let engine_kind = if binaries.ytdlp_path.is_some() {
-                EngineKind::YtDlp
-            } else if looks_like_direct_media_url(url) {
-                EngineKind::NativeHttp
-            } else {
-                anyhow::bail!(
-                    "未检测到 yt-dlp.exe。请运行 `win-ytdlp --install-ytdlp` 一键安装内核，或启动 GUI 界面安装。"
-                );
+            let engine_kind = match cli.engine.unwrap_or(CliEngine::Auto) {
+                CliEngine::Auto => {
+                    if binaries.ytdlp_path.is_some() {
+                        EngineKind::YtDlp
+                    } else if looks_like_direct_media_url(url) {
+                        EngineKind::NativeHttp
+                    } else {
+                        anyhow::bail!(
+                            "未检测到 yt-dlp.exe。请运行 `win-ytdlp --install-ytdlp` 一键安装内核，或启动 GUI 界面安装。"
+                        );
+                    }
+                }
+                CliEngine::YtDlp => {
+                    if binaries.ytdlp_path.is_none() {
+                        anyhow::bail!(
+                            "未检测到 yt-dlp.exe，无法使用 yt-dlp 引擎。请运行 `win-ytdlp --install-ytdlp` 安装内核。"
+                        );
+                    }
+                    EngineKind::YtDlp
+                }
+                CliEngine::NativeHttp => EngineKind::NativeHttp,
             };
 
             println!("[WinYtdlp] 开始任务 ({}) -> {}", engine_kind.label(), url);
@@ -489,5 +513,32 @@ mod tests {
         );
         assert_eq!(opts.cookie_browser, CookieBrowser::Edge);
         assert_eq!(opts.concurrent_fragments, 8);
+    }
+
+    #[test]
+    fn generated_win_ytdlp_cli_preview_args_parse_cleanly() {
+        let mut opts = DownloadOptions {
+            save_dir: PathBuf::from(r"C:\tmp\download"),
+            proxy: "http://127.0.0.1:7890".to_string(),
+            embed_subs: true,
+            sub_langs: "zh-Hans,en".to_string(),
+            embed_thumbnail: true,
+            concurrent_fragments: 4,
+            extra_args: "--referer https://example.com --no-mtime".to_string(),
+            ..Default::default()
+        };
+        opts.apply_preset(QualityPreset::BestMp4);
+
+        for kind in [EngineKind::NativeHttp, EngineKind::YtDlp] {
+            let cli_args = crate::command_builder::build_win_ytdlp_cli_args("https://youtu.be/abc", &opts, kind);
+            let mut argv = vec!["win-ytdlp".to_string()];
+            argv.extend(cli_args);
+            let parsed = CliArgs::try_parse_from(argv).expect("generated preview args must parse with CliArgs");
+            assert_eq!(parsed.urls, vec!["https://youtu.be/abc"]);
+            assert_eq!(parsed.save_dir, Some(PathBuf::from(r"C:\tmp\download")));
+            if kind == EngineKind::NativeHttp {
+                assert_eq!(parsed.engine, Some(CliEngine::NativeHttp));
+            }
+        }
     }
 }

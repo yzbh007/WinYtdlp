@@ -1,7 +1,7 @@
 use std::path::Path;
 
 use crate::config::{CookieBrowser, DownloadOptions, OverwriteMode, PlaylistMode, QualityPreset, SponsorBlockMode};
-use crate::models::{extract_current_video_id, has_list_param, is_rd_playlist_url};
+use crate::models::{EngineKind, extract_current_video_id, has_list_param, is_rd_playlist_url};
 
 /// Internal marker prefix used with `--progress-template` for structured telemetry parsing.
 pub const PROGRESS_MARKER: &str = "__WINYTDLP__";
@@ -503,25 +503,9 @@ fn append_output_args(args: &mut Vec<String>, options: &DownloadOptions, url: &s
         args.push(save_dir.to_string());
     }
 
-    let tpl = options.output_template.trim();
-    if !tpl.is_empty() {
-        let effective_tpl = if tpl == "%(title)s [%(id)s].%(ext)s" {
-            if crate::engine::prober::looks_like_direct_media_url(url) {
-                "%(title)s.%(ext)s".to_string()
-            } else {
-                match options.quality_preset {
-                    QualityPreset::CustomFormat => "%(title)s [%(id)s] [%(format_id)s].%(ext)s".to_string(),
-                    QualityPreset::BestMkv4K => "%(title)s [%(id)s] [4K].%(ext)s".to_string(),
-                    _ => tpl.to_string(),
-                }
-            }
-        } else {
-            sanitize_relative_output_template(tpl)
-        };
-        if !effective_tpl.is_empty() {
-            args.push("-o".to_string());
-            args.push(effective_tpl);
-        }
+    if let Some(effective_tpl) = resolve_effective_output_template(options, url) {
+        args.push("-o".to_string());
+        args.push(effective_tpl);
     }
 
     if options.windows_filenames {
@@ -671,6 +655,272 @@ fn append_network_auth_args(
             args.push(retries.to_string());
         }
     }
+}
+
+fn resolve_effective_output_template(options: &DownloadOptions, url: &str) -> Option<String> {
+    let tpl = options.output_template.trim();
+    if tpl.is_empty() {
+        return None;
+    }
+    let effective_tpl = if tpl == "%(title)s [%(id)s].%(ext)s" {
+        if crate::engine::prober::looks_like_direct_media_url(url) {
+            "%(title)s.%(ext)s".to_string()
+        } else {
+            match options.quality_preset {
+                QualityPreset::CustomFormat => "%(title)s [%(id)s] [%(format_id)s].%(ext)s".to_string(),
+                QualityPreset::BestMkv4K => "%(title)s [%(id)s] [4K].%(ext)s".to_string(),
+                _ => tpl.to_string(),
+            }
+        }
+    } else {
+        sanitize_relative_output_template(tpl)
+    };
+    (!effective_tpl.is_empty()).then_some(effective_tpl)
+}
+
+fn display_path_without_verbatim(path: &Path) -> String {
+    let s = path.to_string_lossy();
+    s.strip_prefix(r"\\?\").unwrap_or(&s).to_string()
+}
+
+/// Return the current `win-ytdlp` executable path for copyable CLI previews.
+pub fn current_win_ytdlp_exe_display() -> String {
+    std::env::current_exe()
+        .map(|p| display_path_without_verbatim(&p))
+        .unwrap_or_else(|_| "win-ytdlp".to_string())
+}
+
+/// Build `win-ytdlp` CLI arguments matching `CliArgs` for the selected engine.
+pub fn build_win_ytdlp_cli_args(url: &str, options: &DownloadOptions, engine_kind: EngineKind) -> Vec<String> {
+    let mut args = Vec::new();
+    if engine_kind == EngineKind::NativeHttp {
+        args.push("--engine".to_string());
+        args.push("native-http".to_string());
+        let save_dir = options.save_dir.to_string_lossy();
+        if !save_dir.trim().is_empty() {
+            args.push("-P".to_string());
+            args.push(save_dir.to_string());
+        }
+        if !options.proxy.trim().is_empty() {
+            args.push("--proxy".to_string());
+            args.push(mask_proxy_credentials(&options.proxy));
+        }
+        args.push(url.trim().to_string());
+        return args;
+    }
+
+    let normalized_url = normalize_url_for_ytdlp(url);
+    match options.quality_preset {
+        QualityPreset::BestMp4 => {
+            args.push("-f".to_string());
+            args.push(
+                "bv*[ext=mp4]+ba[ext=m4a]/bv*[ext=mp4]+ba[ext=mp4]/b[ext=mp4] / bv*[ext!=fmp4]+ba[ext!=fmp4]/b[ext!=fmp4]"
+                    .to_string(),
+            );
+            args.push("--merge-output-format".to_string());
+            args.push("mp4".to_string());
+        }
+        QualityPreset::BestMkv4K => {
+            args.push("-f".to_string());
+            args.push("bv*[ext!=fmp4]+ba[ext!=fmp4]/b[ext!=fmp4]".to_string());
+            args.push("--merge-output-format".to_string());
+            args.push("mkv".to_string());
+        }
+        QualityPreset::Compat1080p => {
+            args.push("-f".to_string());
+            args.push(compat_1080p_format_expr());
+            args.push("--merge-output-format".to_string());
+            args.push("mp4".to_string());
+        }
+        QualityPreset::AudioFlac => {
+            args.push("-x".to_string());
+            args.push("--audio-format".to_string());
+            args.push("flac".to_string());
+            args.push("--audio-quality".to_string());
+            args.push(options.audio_quality.clone());
+        }
+        QualityPreset::AudioMp3 => {
+            args.push("-x".to_string());
+            args.push("--audio-format".to_string());
+            args.push("mp3".to_string());
+            args.push("--audio-quality".to_string());
+            args.push(options.audio_quality.clone());
+        }
+        QualityPreset::AudioM4a => {
+            args.push("-x".to_string());
+            args.push("--audio-format".to_string());
+            args.push("m4a".to_string());
+            args.push("--audio-quality".to_string());
+            args.push(options.audio_quality.clone());
+        }
+        QualityPreset::CustomFormat => {
+            let expr = options.custom_format_expr.trim();
+            if !expr.is_empty() {
+                args.push("-f".to_string());
+                args.push(expr.to_string());
+            } else {
+                match (&options.selected_video_format_id, &options.selected_audio_format_id) {
+                    (Some(v), Some(a)) => {
+                        args.push("-f".to_string());
+                        args.push(format!("{v}+{a}"));
+                    }
+                    (Some(v), None) => {
+                        args.push("-f".to_string());
+                        args.push(v.clone());
+                    }
+                    (None, Some(a)) => {
+                        args.push("-f".to_string());
+                        args.push(a.clone());
+                    }
+                    (None, None) => {}
+                }
+            }
+            if options.audio_extract {
+                args.push("-x".to_string());
+                if !options.audio_format.trim().is_empty() {
+                    args.push("--audio-format".to_string());
+                    args.push(options.audio_format.trim().to_string());
+                }
+                args.push("--audio-quality".to_string());
+                args.push(options.audio_quality.clone());
+            } else if !options.merge_output_format.trim().is_empty() {
+                args.push("--merge-output-format".to_string());
+                args.push(options.merge_output_format.trim().to_string());
+            }
+        }
+    }
+
+    let save_dir = options.save_dir.to_string_lossy();
+    if !save_dir.trim().is_empty() {
+        args.push("-P".to_string());
+        args.push(save_dir.to_string());
+    }
+    if let Some(effective_tpl) = resolve_effective_output_template(options, &normalized_url) {
+        args.push("-o".to_string());
+        args.push(effective_tpl);
+    }
+
+    if options.write_subs {
+        args.push("--write-subs".to_string());
+    }
+    if options.write_auto_subs {
+        args.push("--write-auto-subs".to_string());
+    }
+    if (options.write_subs || options.write_auto_subs || options.embed_subs) && !options.sub_langs.trim().is_empty() {
+        args.push("--sub-langs".to_string());
+        args.push(options.sub_langs.trim().to_string());
+    }
+    if options.embed_subs {
+        args.push("--embed-subs".to_string());
+    }
+    if options.embed_thumbnail {
+        args.push("--embed-thumbnail".to_string());
+    }
+    if options.embed_metadata {
+        args.push("--embed-metadata".to_string());
+    }
+    if options.embed_chapters {
+        args.push("--embed-chapters".to_string());
+    }
+
+    append_sponsorblock_and_cut_args(&mut args, options);
+    // `CliArgs` does not expose `--split-chapters` / `--force-keyframes-at-cuts` as standalone flags.
+    args.retain(|a| a != "--split-chapters" && a != "--force-keyframes-at-cuts");
+
+    append_playlist_args(&mut args, options);
+    if options.playlist_mode == PlaylistMode::Auto
+        && has_list_param(&normalized_url)
+        && extract_current_video_id(&normalized_url).is_some()
+    {
+        args.push("--no-playlist".to_string());
+    }
+
+    if let Some(browser) = options.cookie_browser.as_cli_value() {
+        args.push("--cookies-from-browser".to_string());
+        args.push(browser.to_string());
+    }
+    if !options.cookies_file.trim().is_empty() {
+        args.push("--cookies".to_string());
+        args.push(options.cookies_file.trim().to_string());
+    }
+    if !options.proxy.trim().is_empty() {
+        args.push("--proxy".to_string());
+        args.push(mask_proxy_credentials(&options.proxy));
+    }
+    if options.concurrent_fragments > 1 {
+        args.push("-N".to_string());
+        args.push(options.concurrent_fragments.to_string());
+    }
+    if !options.rate_limit.trim().is_empty() {
+        args.push("-r".to_string());
+        args.push(options.rate_limit.trim().to_string());
+    }
+
+    if !options.extra_args.trim().is_empty() {
+        let sanitized = sanitize_extra_args(split_shell_args(&options.extra_args));
+        if !sanitized.is_empty() {
+            let joined = sanitized
+                .iter()
+                .map(|tok| {
+                    if tok.chars().any(char::is_whitespace) {
+                        format!("\"{}\"", tok.replace('"', "\\\""))
+                    } else {
+                        tok.clone()
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(" ");
+            args.push("--extra-args".to_string());
+            args.push(joined);
+        }
+    }
+
+    args.push(normalized_url);
+    args
+}
+
+/// Build the full copyable PowerShell-ready `win-ytdlp` CLI command preview using the current exe path.
+pub fn build_win_ytdlp_command_preview(url: &str, options: &DownloadOptions, engine_kind: EngineKind) -> String {
+    let exe = current_win_ytdlp_exe_display();
+    let args = build_win_ytdlp_cli_args(url, options, engine_kind);
+    format_powershell_command_preview(&exe, &args)
+}
+
+/// Build the copyable PowerShell-ready command preview matching the task actual execution engine:
+/// - `EngineKind::NativeHttp`: runs `win-ytdlp.exe --engine native-http ...`
+/// - `EngineKind::YtDlp`: runs the resolved `yt-dlp.exe` binary with exact `build_download_args`
+pub fn build_task_command_preview(
+    url: &str,
+    options: &DownloadOptions,
+    engine_kind: EngineKind,
+    ytdlp_path: Option<&Path>,
+    ffmpeg_path: Option<&Path>,
+) -> String {
+    match engine_kind {
+        EngineKind::NativeHttp => build_win_ytdlp_command_preview(url, options, EngineKind::NativeHttp),
+        EngineKind::YtDlp => {
+            let ytdlp_exe = ytdlp_path
+                .map(display_path_without_verbatim)
+                .unwrap_or_else(|| "yt-dlp.exe".to_string());
+            let args = build_download_args(url, options, ffmpeg_path, true);
+            format_powershell_command_preview(&ytdlp_exe, &args)
+        }
+    }
+}
+
+/// Format an executable + argument list as a PowerShell-copyable command string.
+pub fn format_powershell_command_preview(exe: &str, args: &[String]) -> String {
+    let mut parts = Vec::with_capacity(args.len() + 1);
+    let quoted_exe = quote_arg(exe);
+    if quoted_exe.starts_with('\'') {
+        parts.push(format!("& {quoted_exe}"));
+    } else {
+        parts.push(quoted_exe);
+    }
+    for arg in args {
+        parts.push(quote_arg(arg));
+    }
+    parts.join(" ")
 }
 
 /// Format an executable + argument list as a copyable shell command string.
@@ -1056,5 +1306,58 @@ mod tests {
         let exec_args = build_download_args("https://example.com/watch?v=1", &opts, None, false);
         let exec_proxy_pos = exec_args.iter().position(|a| a == "--proxy").expect("missing --proxy");
         assert_eq!(exec_args[exec_proxy_pos + 1], "http://alice:s3cr3t@127.0.0.1:7890");
+    }
+
+    #[test]
+    fn builds_win_ytdlp_cli_preview_for_native_http_and_ytdlp() {
+        let opts = DownloadOptions {
+            save_dir: PathBuf::from(r"C:\tmp\download"),
+            proxy: "http://user:pass@127.0.0.1:7890".to_string(),
+            embed_thumbnail: true,
+            ..Default::default()
+        };
+
+        let native_args = build_win_ytdlp_cli_args(
+            "https://code.visualstudio.com/assets/updates/1_147/release-highlights.mp4",
+            &opts,
+            EngineKind::NativeHttp,
+        );
+        assert_eq!(
+            native_args,
+            vec![
+                "--engine",
+                "native-http",
+                "-P",
+                r"C:\tmp\download",
+                "--proxy",
+                "http://user:***@127.0.0.1:7890/",
+                "https://code.visualstudio.com/assets/updates/1_147/release-highlights.mp4",
+            ]
+        );
+
+        let cmd_with_spaces =
+            format_powershell_command_preview(r"C:\Program Files\WinYtdlp\win-ytdlp.exe", &native_args);
+        assert!(cmd_with_spaces.starts_with(r"& 'C:\Program Files\WinYtdlp\win-ytdlp.exe' --engine native-http -P "));
+
+        let ytdlp_preview = build_task_command_preview(
+            "https://youtu.be/abc",
+            &opts,
+            EngineKind::YtDlp,
+            Some(Path::new(r"C:\Program Files\WinYtdlp\yt-dlp.exe")),
+            Some(Path::new(r"C:\WinYtdlp\bin\ffmpeg.exe")),
+        );
+        assert!(ytdlp_preview.starts_with(r"& 'C:\Program Files\WinYtdlp\yt-dlp.exe' --ffmpeg-location "));
+        assert!(ytdlp_preview.contains("--remux-video mp4"));
+        assert!(ytdlp_preview.contains("-o '%(title)s [%(id)s].%(ext)s'"));
+
+        let native_preview = build_task_command_preview(
+            "https://code.visualstudio.com/assets/updates/1_147/release-highlights.mp4",
+            &opts,
+            EngineKind::NativeHttp,
+            Some(Path::new(r"C:\WinYtdlp\bin\yt-dlp.exe")),
+            None,
+        );
+        assert!(native_preview.contains("--engine native-http"));
+        assert!(!native_preview.contains("yt-dlp.exe"));
     }
 }

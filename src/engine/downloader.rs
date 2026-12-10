@@ -862,10 +862,27 @@ async fn run_ytdlp_once(
                     desired_ext: desired_live_ext,
                     task_id: job.task_id,
                     tx,
+                    cancel_token: &job.cancel_token,
                 })
                 .await
                 {
                     detected_output_path = Some(merged);
+                }
+                if job.cancel_token.is_cancelled() {
+                    let paused_now = job.pause_flag.load(Ordering::SeqCst);
+                    let cancelled_now = !paused_now;
+                    if cancelled_now && using_temp_dir {
+                        cleanup_task_temp_dir(&options.save_dir, job.task_id);
+                    }
+                    let _ = tx.send(WorkerEvent::Finished {
+                        task_id: job.task_id,
+                        final_path: if cancelled_now { None } else { detected_output_path },
+                        file_size: None,
+                        error: None,
+                        was_paused: paused_now,
+                        was_cancelled: cancelled_now,
+                    });
+                    return YtdlpRunOutcome::Finished;
                 }
             }
 
@@ -899,7 +916,7 @@ async fn run_ytdlp_once(
             });
         }
         Ok(status) => {
-            if job.is_live && using_temp_dir {
+            if job.is_live && using_temp_dir && !job.cancel_token.is_cancelled() {
                 let mut rescue_segs = archived_live_segs;
                 let extra = archive_live_segments(&temp_dir).await;
                 rescue_segs.extend(extra);
@@ -924,6 +941,7 @@ async fn run_ytdlp_once(
                         desired_ext: desired_live_ext,
                         task_id: job.task_id,
                         tx,
+                        cancel_token: &job.cancel_token,
                     })
                     .await
                     {
@@ -936,6 +954,22 @@ async fn run_ytdlp_once(
                             error: None,
                             was_paused: false,
                             was_cancelled: false,
+                        });
+                        return YtdlpRunOutcome::Finished;
+                    }
+                    if job.cancel_token.is_cancelled() {
+                        let paused_now = job.pause_flag.load(Ordering::SeqCst);
+                        let cancelled_now = !paused_now;
+                        if cancelled_now {
+                            cleanup_task_temp_dir(&options.save_dir, job.task_id);
+                        }
+                        let _ = tx.send(WorkerEvent::Finished {
+                            task_id: job.task_id,
+                            final_path: None,
+                            file_size: None,
+                            error: None,
+                            was_paused: paused_now,
+                            was_cancelled: cancelled_now,
                         });
                         return YtdlpRunOutcome::Finished;
                     }
@@ -1090,6 +1124,15 @@ struct NativePartMeta {
     total_bytes: Option<u64>,
 }
 
+fn parse_native_http_max_retries(raw: &str) -> u32 {
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("infinite") {
+        10
+    } else {
+        trimmed.parse::<u32>().unwrap_or(3).min(20)
+    }
+}
+
 async fn run_native_http(job: &DownloadJob, tx: &mpsc::UnboundedSender<WorkerEvent>) {
     let filename = infer_filename_from_url(&job.url);
     let raw_target = job.options.save_dir.join(&filename);
@@ -1159,11 +1202,24 @@ async fn run_native_http(job: &DownloadJob, tx: &mpsc::UnboundedSender<WorkerEve
 
     let mut builder = reqwest::Client::builder()
         .user_agent("WinYtdlp/0.1 (Windows; Rust)")
-        .connect_timeout(Duration::from_secs(15));
-    if !job.options.proxy.trim().is_empty()
-        && let Ok(proxy) = reqwest::Proxy::all(job.options.proxy.trim())
-    {
-        builder = builder.proxy(proxy);
+        .connect_timeout(Duration::from_secs(15))
+        .read_timeout(Duration::from_secs(30));
+    let proxy_raw = job.options.proxy.trim();
+    if !proxy_raw.is_empty() {
+        match reqwest::Proxy::all(proxy_raw) {
+            Ok(proxy) => builder = builder.proxy(proxy),
+            Err(e) => {
+                let _ = tx.send(WorkerEvent::Finished {
+                    task_id: job.task_id,
+                    final_path: None,
+                    file_size: None,
+                    error: Some(format!("代理配置无效 ({proxy_raw}): {e}")),
+                    was_paused: false,
+                    was_cancelled: false,
+                });
+                return;
+            }
+        }
     }
 
     let client = match builder.build() {
@@ -1181,279 +1237,348 @@ async fn run_native_http(job: &DownloadJob, tx: &mpsc::UnboundedSender<WorkerEve
         }
     };
 
-    let saved_meta: Option<NativePartMeta> = tokio::fs::read_to_string(&meta_path)
-        .await
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok());
-    let meta_valid = saved_meta.as_ref().is_some_and(|m| m.url == job.url);
+    let max_retries = parse_native_http_max_retries(&job.options.retries);
+    let mut attempt: u32 = 0;
 
-    let mut existing_len = if matches!(
-        job.options.overwrite_mode,
-        OverwriteMode::AutoRename | OverwriteMode::SkipExisting
-    ) && meta_valid
-        && part_path.exists()
-    {
-        tokio::fs::metadata(&part_path).await.map(|m| m.len()).unwrap_or(0)
-    } else {
-        0
+    let emit_cancelled = |pause_flag: &AtomicBool| {
+        let was_paused = pause_flag.load(Ordering::SeqCst);
+        if !was_paused {
+            cleanup_task_temp_dir(&job.options.save_dir, job.task_id);
+        }
+        let _ = tx.send(WorkerEvent::Finished {
+            task_id: job.task_id,
+            final_path: None,
+            file_size: None,
+            error: None,
+            was_paused,
+            was_cancelled: !was_paused,
+        });
     };
 
-    let mut req = client.get(&job.url);
-    if existing_len > 0 {
-        req = req.header(RANGE, format!("bytes={existing_len}-"));
-        if let Some(ref meta) = saved_meta {
-            if let Some(ref etag) = meta.etag
-                && !etag.starts_with("W/")
-            {
-                req = req.header(IF_RANGE, etag);
-            } else if let Some(ref lm) = meta.last_modified {
-                req = req.header(IF_RANGE, lm);
+    let (final_downloaded, final_total_bytes) = 'attempt: loop {
+        let saved_meta: Option<NativePartMeta> = tokio::fs::read_to_string(&meta_path)
+            .await
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok());
+        let meta_valid = saved_meta.as_ref().is_some_and(|m| m.url == job.url);
+        let mut existing_len = if meta_valid && part_path.exists() {
+            tokio::fs::metadata(&part_path).await.map(|m| m.len()).unwrap_or(0)
+        } else {
+            0
+        };
+
+        let mut req = client.get(&job.url);
+        if existing_len > 0 {
+            req = req.header(RANGE, format!("bytes={existing_len}-"));
+            if let Some(ref meta) = saved_meta {
+                if let Some(ref etag) = meta.etag
+                    && !etag.starts_with("W/")
+                {
+                    req = req.header(IF_RANGE, etag);
+                } else if let Some(ref lm) = meta.last_modified {
+                    req = req.header(IF_RANGE, lm);
+                }
             }
         }
-    }
 
-    let mut resp = match req.send().await {
-        Ok(r) => r,
-        Err(e) => {
-            let _ = tx.send(WorkerEvent::Finished {
-                task_id: job.task_id,
-                final_path: None,
-                file_size: None,
-                error: Some(format!("HTTP 请求失败: {e}")),
-                was_paused: false,
-                was_cancelled: false,
-            });
-            return;
-        }
-    };
-
-    if resp.status() == reqwest::StatusCode::RANGE_NOT_SATISFIABLE && existing_len > 0 {
-        if let Some(ref meta) = saved_meta
-            && meta.total_bytes == Some(existing_len)
-        {
-            if final_path.exists() {
-                let _ = tokio::fs::remove_file(&final_path).await;
-            }
-            if tokio::fs::rename(&part_path, &final_path).await.is_ok() {
-                cleanup_task_temp_dir(&job.options.save_dir, job.task_id);
-                let _ = tx.send(WorkerEvent::Progress {
-                    task_id: job.task_id,
-                    progress: TaskProgress {
-                        percent: 100.0,
-                        downloaded_bytes: existing_len,
-                        total_bytes: Some(existing_len),
-                        speed_bytes_per_sec: None,
-                        eta_seconds: Some(0),
-                        fragment_index: None,
-                        fragment_count: None,
-                        stage_label: "下载完成".to_string(),
-                    },
-                });
-                let _ = tx.send(WorkerEvent::Finished {
-                    task_id: job.task_id,
-                    final_path: Some(final_path),
-                    file_size: Some(existing_len),
-                    error: None,
-                    was_paused: false,
-                    was_cancelled: false,
-                });
+        let send_res = tokio::select! {
+            _ = job.cancel_token.cancelled() => {
+                emit_cancelled(&job.pause_flag);
                 return;
             }
-        }
-        let _ = tokio::fs::remove_file(&part_path).await;
-        let _ = tokio::fs::remove_file(&meta_path).await;
-        existing_len = 0;
-        let _ = tx.send(WorkerEvent::LogLine {
-            task_id: job.task_id,
-            line: "[NativeHTTP] 远端返回 416 Range Not Satisfiable，已自动清理旧分片并重新全量下载".to_string(),
-        });
-        resp = match client.get(&job.url).send().await {
+            res = req.send() => res,
+        };
+
+        let mut resp = match send_res {
             Ok(r) => r,
             Err(e) => {
+                if (e.is_timeout() || e.is_connect()) && attempt < max_retries {
+                    attempt += 1;
+                    let _ = tx.send(WorkerEvent::LogLine {
+                        task_id: job.task_id,
+                        line: format!(
+                            "[NativeHTTP] HTTP 请求超时或连接失败 ({e})，正在第 {attempt}/{max_retries} 次自动重试..."
+                        ),
+                    });
+                    tokio::select! {
+                        _ = job.cancel_token.cancelled() => {
+                            emit_cancelled(&job.pause_flag);
+                            return;
+                        }
+                        _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+                    }
+                    continue 'attempt;
+                }
                 let _ = tx.send(WorkerEvent::Finished {
                     task_id: job.task_id,
                     final_path: None,
                     file_size: None,
-                    error: Some(format!("HTTP 重试请求失败: {e}")),
+                    error: Some(format!("HTTP 请求失败: {e}")),
                     was_paused: false,
                     was_cancelled: false,
                 });
                 return;
             }
         };
-    }
 
-    if !resp.status().is_success() {
-        let _ = tx.send(WorkerEvent::Finished {
-            task_id: job.task_id,
-            final_path: None,
-            file_size: None,
-            error: Some(format!("服务器返回 HTTP {}", resp.status())),
-            was_paused: false,
-            was_cancelled: false,
-        });
-        return;
-    }
+        if resp.status() == reqwest::StatusCode::RANGE_NOT_SATISFIABLE && existing_len > 0 {
+            if let Some(ref meta) = saved_meta
+                && meta.total_bytes == Some(existing_len)
+            {
+                break 'attempt (existing_len, Some(existing_len));
+            }
+            let _ = tokio::fs::remove_file(&part_path).await;
+            let _ = tokio::fs::remove_file(&meta_path).await;
+            existing_len = 0;
+            let _ = tx.send(WorkerEvent::LogLine {
+                task_id: job.task_id,
+                line: "[NativeHTTP] 远端返回 416 Range Not Satisfiable，已自动清理旧分片并重新全量下载".to_string(),
+            });
+            let retry_res = tokio::select! {
+                _ = job.cancel_token.cancelled() => {
+                    emit_cancelled(&job.pause_flag);
+                    return;
+                }
+                res = client.get(&job.url).send() => res,
+            };
+            resp = match retry_res {
+                Ok(r) => r,
+                Err(e) => {
+                    let _ = tx.send(WorkerEvent::Finished {
+                        task_id: job.task_id,
+                        final_path: None,
+                        file_size: None,
+                        error: Some(format!("HTTP 重试请求失败: {e}")),
+                        was_paused: false,
+                        was_cancelled: false,
+                    });
+                    return;
+                }
+            };
+        }
 
-    let resumed = resp.status() == reqwest::StatusCode::PARTIAL_CONTENT;
-    let total_bytes = if resumed {
-        resp.headers()
-            .get(CONTENT_RANGE)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.rsplit('/').next())
-            .and_then(|n| n.parse::<u64>().ok())
-            .or_else(|| {
-                resp.headers()
-                    .get(CONTENT_LENGTH)
-                    .and_then(|v| v.to_str().ok())
-                    .and_then(|s| s.parse::<u64>().ok())
-                    .map(|len| len + existing_len)
-            })
-    } else {
-        resp.content_length()
-    };
-
-    let new_meta = NativePartMeta {
-        url: job.url.clone(),
-        etag: resp
-            .headers()
-            .get(ETAG)
-            .and_then(|v| v.to_str().ok())
-            .map(str::to_string),
-        last_modified: resp
-            .headers()
-            .get(LAST_MODIFIED)
-            .and_then(|v| v.to_str().ok())
-            .map(str::to_string),
-        total_bytes,
-    };
-    if let Ok(json) = serde_json::to_string(&new_meta) {
-        let _ = tokio::fs::write(&meta_path, json).await;
-    }
-
-    let mut downloaded = if resumed { existing_len } else { 0 };
-    let mut file = match if resumed {
-        tokio::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&part_path)
-            .await
-    } else {
-        tokio::fs::File::create(&part_path).await
-    } {
-        Ok(f) => f,
-        Err(e) => {
+        if !resp.status().is_success() {
             let _ = tx.send(WorkerEvent::Finished {
                 task_id: job.task_id,
                 final_path: None,
                 file_size: None,
-                error: Some(format!("打开临时文件失败: {e}")),
+                error: Some(format!("服务器返回 HTTP {}", resp.status())),
                 was_paused: false,
                 was_cancelled: false,
             });
             return;
         }
-    };
 
-    let _ = tx.send(WorkerEvent::LogLine {
-        task_id: job.task_id,
-        line: format!(
-            "[NativeHTTP] 开始{}下载 -> {}",
-            if resumed { "断点续传" } else { "直链" },
-            final_path.display()
-        ),
-    });
+        let resumed = resp.status() == reqwest::StatusCode::PARTIAL_CONTENT;
+        let total_bytes = if resumed {
+            resp.headers()
+                .get(CONTENT_RANGE)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.rsplit('/').next())
+                .and_then(|n| n.parse::<u64>().ok())
+                .or_else(|| {
+                    resp.headers()
+                        .get(CONTENT_LENGTH)
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|s| s.parse::<u64>().ok())
+                        .map(|len| len + existing_len)
+                })
+        } else {
+            resp.content_length()
+        };
 
-    let mut stream = resp.bytes_stream();
-    let start_time = Instant::now();
-    let start_bytes = downloaded;
-    let mut last_emit = Instant::now();
+        let new_meta = NativePartMeta {
+            url: job.url.clone(),
+            etag: resp
+                .headers()
+                .get(ETAG)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string),
+            last_modified: resp
+                .headers()
+                .get(LAST_MODIFIED)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string),
+            total_bytes,
+        };
+        if let Ok(json) = serde_json::to_string(&new_meta) {
+            let _ = tokio::fs::write(&meta_path, json).await;
+        }
 
-    loop {
-        tokio::select! {
-            _ = job.cancel_token.cancelled() => {
-                let was_paused = job.pause_flag.load(Ordering::SeqCst);
-                if was_paused {
-                    let _ = file.flush().await;
-                }
-                drop(file);
-                if !was_paused {
-                    cleanup_task_temp_dir(&job.options.save_dir, job.task_id);
-                }
+        let mut downloaded = if resumed { existing_len } else { 0 };
+        let mut file = match if resumed {
+            tokio::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&part_path)
+                .await
+        } else {
+            tokio::fs::File::create(&part_path).await
+        } {
+            Ok(f) => f,
+            Err(e) => {
                 let _ = tx.send(WorkerEvent::Finished {
                     task_id: job.task_id,
                     final_path: None,
                     file_size: None,
-                    error: None,
-                    was_paused,
-                    was_cancelled: !was_paused,
+                    error: Some(format!("打开临时文件失败: {e}")),
+                    was_paused: false,
+                    was_cancelled: false,
                 });
                 return;
             }
-            next_chunk = stream.next() => {
-                match next_chunk {
-                    Some(Ok(bytes)) => {
-                        if let Err(e) = file.write_all(&bytes).await {
-                            let _ = tx.send(WorkerEvent::Finished {
-                                task_id: job.task_id,
-                                final_path: None,
-                                file_size: None,
-                                error: Some(format!("写入磁盘失败: {e}")),
-                                was_paused: false,
-                                was_cancelled: false,
-                            });
-                            return;
-                        }
-                        downloaded += bytes.len() as u64;
-                        if last_emit.elapsed().as_millis() >= 150 {
-                            last_emit = Instant::now();
-                            let elapsed = start_time.elapsed().as_secs_f64().max(0.05);
-                            let speed = (downloaded.saturating_sub(start_bytes)) as f64 / elapsed;
-                            let percent = total_bytes
-                                .map(|t| ((downloaded as f64 / t.max(1) as f64) * 100.0) as f32)
-                                .unwrap_or(0.0)
-                                .clamp(0.0, 100.0);
-                            let eta_seconds = total_bytes.and_then(|t| {
-                                if speed > 1.0 && t > downloaded {
-                                    Some(((t - downloaded) as f64 / speed) as u64)
-                                } else {
-                                    None
-                                }
-                            });
-                            let _ = tx.send(WorkerEvent::Progress {
-                                task_id: job.task_id,
-                                progress: TaskProgress {
-                                    percent,
-                                    downloaded_bytes: downloaded,
-                                    total_bytes,
-                                    speed_bytes_per_sec: Some(speed),
-                                    eta_seconds,
-                                    fragment_index: None,
-                                    fragment_count: None,
-                                    stage_label: "Rust 原生 HTTP 流式传输".to_string(),
-                                },
-                            });
-                        }
+        };
+
+        if attempt == 0 {
+            let _ = tx.send(WorkerEvent::LogLine {
+                task_id: job.task_id,
+                line: format!(
+                    "[NativeHTTP] 开始{}下载 -> {}",
+                    if resumed { "断点续传" } else { "直链" },
+                    final_path.display()
+                ),
+            });
+        }
+
+        let mut stream = resp.bytes_stream();
+        let start_time = Instant::now();
+        let start_bytes = downloaded;
+        let mut last_emit = Instant::now();
+        let mut stream_err: Option<String> = None;
+
+        loop {
+            tokio::select! {
+                _ = job.cancel_token.cancelled() => {
+                    let was_paused = job.pause_flag.load(Ordering::SeqCst);
+                    if was_paused {
+                        let _ = file.flush().await;
                     }
-                    Some(Err(e)) => {
-                        let _ = tx.send(WorkerEvent::Finished {
-                            task_id: job.task_id,
-                            final_path: None,
-                            file_size: None,
-                            error: Some(format!("流式读取中断: {e}")),
-                            was_paused: false,
-                            was_cancelled: false,
-                        });
-                        return;
+                    drop(file);
+                    emit_cancelled(&job.pause_flag);
+                    return;
+                }
+                next_chunk = stream.next() => {
+                    match next_chunk {
+                        Some(Ok(bytes)) => {
+                            if let Err(e) = file.write_all(&bytes).await {
+                                let _ = tx.send(WorkerEvent::Finished {
+                                    task_id: job.task_id,
+                                    final_path: None,
+                                    file_size: None,
+                                    error: Some(format!("写入磁盘失败: {e}")),
+                                    was_paused: false,
+                                    was_cancelled: false,
+                                });
+                                return;
+                            }
+                            downloaded += bytes.len() as u64;
+                            if last_emit.elapsed().as_millis() >= 150 {
+                                last_emit = Instant::now();
+                                let elapsed = start_time.elapsed().as_secs_f64().max(0.05);
+                                let speed = (downloaded.saturating_sub(start_bytes)) as f64 / elapsed;
+                                let percent = total_bytes
+                                    .map(|t| ((downloaded as f64 / t.max(1) as f64) * 100.0) as f32)
+                                    .unwrap_or(0.0)
+                                    .clamp(0.0, 100.0);
+                                let eta_seconds = total_bytes.and_then(|t| {
+                                    if speed > 1.0 && t > downloaded {
+                                        Some(((t - downloaded) as f64 / speed) as u64)
+                                    } else {
+                                        None
+                                    }
+                                });
+                                let _ = tx.send(WorkerEvent::Progress {
+                                    task_id: job.task_id,
+                                    progress: TaskProgress {
+                                        percent,
+                                        downloaded_bytes: downloaded,
+                                        total_bytes,
+                                        speed_bytes_per_sec: Some(speed),
+                                        eta_seconds,
+                                        fragment_index: None,
+                                        fragment_count: None,
+                                        stage_label: "Rust 原生 HTTP 流式传输".to_string(),
+                                    },
+                                });
+                            }
+                        }
+                        Some(Err(e)) => {
+                            stream_err = Some(e.to_string());
+                            break;
+                        }
+                        None => break,
                     }
-                    None => break,
                 }
             }
         }
-    }
 
-    let _ = file.flush().await;
-    drop(file);
+        let _ = file.flush().await;
+        drop(file);
+
+        if let Some(err_str) = stream_err {
+            if attempt < max_retries {
+                attempt += 1;
+                let _ = tx.send(WorkerEvent::LogLine {
+                    task_id: job.task_id,
+                    line: format!(
+                        "[NativeHTTP] 流式读取中断 ({err_str})，正在第 {attempt}/{max_retries} 次自动续传重试..."
+                    ),
+                });
+                tokio::select! {
+                    _ = job.cancel_token.cancelled() => {
+                        emit_cancelled(&job.pause_flag);
+                        return;
+                    }
+                    _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+                }
+                continue 'attempt;
+            }
+            let _ = tx.send(WorkerEvent::Finished {
+                task_id: job.task_id,
+                final_path: None,
+                file_size: None,
+                error: Some(format!("流式读取中断: {err_str}")),
+                was_paused: false,
+                was_cancelled: false,
+            });
+            return;
+        }
+
+        if let Some(total) = total_bytes
+            && downloaded < total
+        {
+            if attempt < max_retries {
+                attempt += 1;
+                let _ = tx.send(WorkerEvent::LogLine {
+                    task_id: job.task_id,
+                    line: format!(
+                        "[NativeHTTP] 连接提前断开（已下载 {downloaded} / {total} 字节），正在第 {attempt}/{max_retries} 次自动续传重试..."
+                    ),
+                });
+                tokio::select! {
+                    _ = job.cancel_token.cancelled() => {
+                        emit_cancelled(&job.pause_flag);
+                        return;
+                    }
+                    _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+                }
+                continue 'attempt;
+            }
+            let _ = tx.send(WorkerEvent::Finished {
+                task_id: job.task_id,
+                final_path: None,
+                file_size: None,
+                error: Some(format!(
+                    "下载未完成：服务器提前断开连接（已接收 {downloaded} / {total} 字节）"
+                )),
+                was_paused: false,
+                was_cancelled: false,
+            });
+            return;
+        }
+
+        break 'attempt (downloaded, total_bytes);
+    };
 
     if final_path.exists() {
         let _ = tokio::fs::remove_file(&final_path).await;
@@ -1475,8 +1600,8 @@ async fn run_native_http(job: &DownloadJob, tx: &mpsc::UnboundedSender<WorkerEve
         task_id: job.task_id,
         progress: TaskProgress {
             percent: 100.0,
-            downloaded_bytes: downloaded,
-            total_bytes: total_bytes.or(Some(downloaded)),
+            downloaded_bytes: final_downloaded,
+            total_bytes: final_total_bytes.or(Some(final_downloaded)),
             speed_bytes_per_sec: None,
             eta_seconds: Some(0),
             fragment_index: None,
@@ -1487,7 +1612,7 @@ async fn run_native_http(job: &DownloadJob, tx: &mpsc::UnboundedSender<WorkerEve
     let _ = tx.send(WorkerEvent::Finished {
         task_id: job.task_id,
         final_path: Some(final_path),
-        file_size: Some(downloaded),
+        file_size: Some(final_downloaded),
         error: None,
         was_paused: false,
         was_cancelled: false,
@@ -1595,6 +1720,31 @@ struct LiveFinalizeParams<'a> {
     desired_ext: Option<&'a str>,
     task_id: Uuid,
     tx: &'a mpsc::UnboundedSender<WorkerEvent>,
+    cancel_token: &'a CancellationToken,
+}
+
+async fn run_ffmpeg_cancellable(
+    mut cmd: Command,
+    cancel_token: &CancellationToken,
+) -> Option<std::process::ExitStatus> {
+    if cancel_token.is_cancelled() {
+        return None;
+    }
+    cmd.stdout(Stdio::null()).stderr(Stdio::null());
+    let mut child = cmd.spawn().ok()?;
+    let mut job_guard = attach_job_guard(&child);
+    tokio::select! {
+        _ = cancel_token.cancelled() => {
+            terminate_child_tree(&mut child, &mut job_guard).await;
+            None
+        }
+        res = child.wait() => {
+            if let Some(mut g) = job_guard.take() {
+                g.terminate();
+            }
+            res.ok()
+        }
+    }
 }
 
 async fn finalize_live_output(params: LiveFinalizeParams<'_>) -> Option<PathBuf> {
@@ -1607,6 +1757,7 @@ async fn finalize_live_output(params: LiveFinalizeParams<'_>) -> Option<PathBuf>
         desired_ext,
         task_id,
         tx,
+        cancel_token,
     } = params;
     let ffmpeg = ffmpeg_path
         .map(PathBuf::from)
@@ -1639,12 +1790,16 @@ async fn finalize_live_output(params: LiveFinalizeParams<'_>) -> Option<PathBuf>
                 "copy",
                 &target_out.to_string_lossy(),
             ]);
-            if let Ok(status) = cmd.status().await
+            if let Some(status) = run_ffmpeg_cancellable(cmd, cancel_token).await
                 && status.success()
                 && target_out.exists()
             {
                 let _ = tokio::fs::remove_file(out).await;
                 return Some(target_out);
+            }
+            if cancel_token.is_cancelled() {
+                let _ = tokio::fs::remove_file(&target_out).await;
+                return None;
             }
         }
         return Some(out.clone());
@@ -1702,7 +1857,9 @@ async fn finalize_live_output(params: LiveFinalizeParams<'_>) -> Option<PathBuf>
             "copy",
             &temp_merged.to_string_lossy(),
         ]);
-        cmd.status().await.is_ok_and(|s| s.success())
+        run_ffmpeg_cancellable(cmd, cancel_token)
+            .await
+            .is_some_and(|s| s.success())
     } else {
         let concat_file = temp_dir.join("concat.txt");
         let mut content = String::new();
@@ -1729,8 +1886,15 @@ async fn finalize_live_output(params: LiveFinalizeParams<'_>) -> Option<PathBuf>
             "copy",
             &temp_merged.to_string_lossy(),
         ]);
-        cmd.status().await.is_ok_and(|s| s.success())
+        run_ffmpeg_cancellable(cmd, cancel_token)
+            .await
+            .is_some_and(|s| s.success())
     };
+
+    if cancel_token.is_cancelled() {
+        let _ = tokio::fs::remove_file(&temp_merged).await;
+        return None;
+    }
 
     if ok && temp_merged.exists() {
         if let Some(ref old_final) = final_seg_existing {
@@ -2118,5 +2282,321 @@ mod tests {
 
         let tpl = build_relative_renamed_template(&root, &root.join("uploader").join("clip (1).mp4"));
         assert_eq!(tpl, "uploader/clip (1).%(ext)s");
+    }
+
+    #[tokio::test]
+    async fn native_http_rejects_invalid_proxy_without_connecting() {
+        let root = std::env::temp_dir().join(format!("winytdlp_bad_proxy_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let opts = DownloadOptions {
+            save_dir: root.clone(),
+            proxy: "://not-a-valid-proxy".to_string(),
+            retries: "0".to_string(),
+            ..Default::default()
+        };
+        let job = DownloadJob {
+            task_id: Uuid::new_v4(),
+            url: "http://127.0.0.1:1/demo.mp4".to_string(),
+            options: opts,
+            engine_kind: EngineKind::NativeHttp,
+            ytdlp_path: None,
+            ffmpeg_path: None,
+            is_live: false,
+            cancel_token: CancellationToken::new(),
+            pause_flag: Arc::new(AtomicBool::new(false)),
+        };
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        run_native_http(&job, &tx).await;
+        drop(tx);
+
+        let mut err_msg = None;
+        while let Some(ev) = rx.recv().await {
+            if let WorkerEvent::Finished { error, .. } = ev {
+                err_msg = error;
+            }
+        }
+        assert!(err_msg.as_deref().is_some_and(|m| m.contains("代理配置无效")));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn native_http_detects_premature_eof_and_resumes_on_retry() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let payload: Vec<u8> = (0..100u8).collect();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let payload_clone = payload.clone();
+        let server = tokio::spawn(async move {
+            for conn_idx in 0..2 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut req_buf = [0u8; 1024];
+                let n = sock.read(&mut req_buf).await.unwrap();
+                let req_str = String::from_utf8_lossy(&req_buf[..n]);
+                if conn_idx == 0 {
+                    let hdr = "HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\n";
+                    sock.write_all(hdr.as_bytes()).await.unwrap();
+                    sock.write_all(&payload_clone[..30]).await.unwrap();
+                    let _ = sock.shutdown().await;
+                } else {
+                    assert!(req_str.to_ascii_lowercase().contains("range: bytes=30-"));
+                    let hdr = "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 30-99/100\r\nContent-Length: 70\r\nConnection: close\r\n\r\n";
+                    sock.write_all(hdr.as_bytes()).await.unwrap();
+                    sock.write_all(&payload_clone[30..]).await.unwrap();
+                    let _ = sock.shutdown().await;
+                }
+            }
+        });
+
+        let root = std::env::temp_dir().join(format!("winytdlp_trunc_resume_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let task_id = Uuid::new_v4();
+        let opts = DownloadOptions {
+            save_dir: root.clone(),
+            retries: "2".to_string(),
+            ..Default::default()
+        };
+        let job = DownloadJob {
+            task_id,
+            url: format!("http://{addr}/video.mp4"),
+            options: opts,
+            engine_kind: EngineKind::NativeHttp,
+            ytdlp_path: None,
+            ffmpeg_path: None,
+            is_live: false,
+            cancel_token: CancellationToken::new(),
+            pause_flag: Arc::new(AtomicBool::new(false)),
+        };
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        run_native_http(&job, &tx).await;
+        drop(tx);
+        server.await.unwrap();
+
+        let mut finished = None;
+        while let Some(ev) = rx.recv().await {
+            if let WorkerEvent::Finished {
+                final_path,
+                file_size,
+                error,
+                ..
+            } = ev
+            {
+                finished = Some((final_path, file_size, error));
+            }
+        }
+        let (final_path, file_size, error) = finished.expect("finished event");
+        assert!(error.is_none(), "unexpected error: {error:?}");
+        assert_eq!(file_size, Some(100));
+        let out_file = final_path.unwrap();
+        assert_eq!(std::fs::read(&out_file).unwrap(), payload);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn native_http_fails_and_keeps_part_when_truncated_with_zero_retries() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut req_buf = [0u8; 1024];
+            let _ = sock.read(&mut req_buf).await.unwrap();
+            let hdr = "HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\n";
+            sock.write_all(hdr.as_bytes()).await.unwrap();
+            sock.write_all(b"0123456789").await.unwrap();
+            let _ = sock.shutdown().await;
+        });
+
+        let root = std::env::temp_dir().join(format!("winytdlp_trunc_fail_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let task_id = Uuid::new_v4();
+        let opts = DownloadOptions {
+            save_dir: root.clone(),
+            retries: "0".to_string(),
+            ..Default::default()
+        };
+        let job = DownloadJob {
+            task_id,
+            url: format!("http://{addr}/clip.mp4"),
+            options: opts,
+            engine_kind: EngineKind::NativeHttp,
+            ytdlp_path: None,
+            ffmpeg_path: None,
+            is_live: false,
+            cancel_token: CancellationToken::new(),
+            pause_flag: Arc::new(AtomicBool::new(false)),
+        };
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        run_native_http(&job, &tx).await;
+        drop(tx);
+        server.await.unwrap();
+
+        let mut finished = None;
+        while let Some(ev) = rx.recv().await {
+            if let WorkerEvent::Finished { final_path, error, .. } = ev {
+                finished = Some((final_path, error));
+            }
+        }
+        let (final_path, error) = finished.expect("finished event");
+        assert!(final_path.is_none());
+        assert!(error.is_some());
+        assert!(!root.join("clip.mp4").exists());
+        assert!(task_temp_dir(&root, task_id).join("clip.mp4.part").exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn native_http_force_overwrite_resumes_part_and_overwrites_final_file() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let payload: Vec<u8> = (0..100u8).collect();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let payload_clone = payload.clone();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut req_buf = [0u8; 1024];
+            let n = sock.read(&mut req_buf).await.unwrap();
+            let req_str = String::from_utf8_lossy(&req_buf[..n]);
+            assert!(
+                req_str.to_ascii_lowercase().contains("range: bytes=40-"),
+                "expected Range resume request, got: {req_str}"
+            );
+            let hdr = "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 40-99/100\r\nContent-Length: 60\r\nConnection: close\r\n\r\n";
+            sock.write_all(hdr.as_bytes()).await.unwrap();
+            sock.write_all(&payload_clone[40..]).await.unwrap();
+            let _ = sock.shutdown().await;
+        });
+
+        let root = std::env::temp_dir().join(format!("winytdlp_force_resume_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("clip.mp4"), b"STALE_EXISTING_CONTENT").unwrap();
+
+        let task_id = Uuid::new_v4();
+        let url = format!("http://{addr}/clip.mp4");
+        let tmp_dir = task_temp_dir(&root, task_id);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        std::fs::write(tmp_dir.join("clip.mp4.part"), &payload[..40]).unwrap();
+        let meta = NativePartMeta {
+            url: url.clone(),
+            etag: None,
+            last_modified: None,
+            total_bytes: Some(100),
+        };
+        std::fs::write(tmp_dir.join("part.meta.json"), serde_json::to_string(&meta).unwrap()).unwrap();
+
+        let opts = DownloadOptions {
+            save_dir: root.clone(),
+            overwrite_mode: OverwriteMode::ForceOverwrite,
+            retries: "0".to_string(),
+            ..Default::default()
+        };
+        let job = DownloadJob {
+            task_id,
+            url,
+            options: opts,
+            engine_kind: EngineKind::NativeHttp,
+            ytdlp_path: None,
+            ffmpeg_path: None,
+            is_live: false,
+            cancel_token: CancellationToken::new(),
+            pause_flag: Arc::new(AtomicBool::new(false)),
+        };
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        run_native_http(&job, &tx).await;
+        drop(tx);
+        server.await.unwrap();
+
+        let mut finished = None;
+        while let Some(ev) = rx.recv().await {
+            if let WorkerEvent::Finished { final_path, error, .. } = ev {
+                finished = Some((final_path, error));
+            }
+        }
+        let (final_path, error) = finished.expect("finished event");
+        assert!(error.is_none(), "unexpected error: {error:?}");
+        assert_eq!(final_path.as_deref(), Some(root.join("clip.mp4").as_path()));
+        assert_eq!(std::fs::read(root.join("clip.mp4")).unwrap(), payload);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn native_http_restarts_from_zero_when_temp_part_deleted_before_resume() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let payload: Vec<u8> = (0..80u8).collect();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let payload_clone = payload.clone();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut req_buf = [0u8; 1024];
+            let n = sock.read(&mut req_buf).await.unwrap();
+            let req_str = String::from_utf8_lossy(&req_buf[..n]);
+            assert!(
+                !req_str.to_ascii_lowercase().contains("range:"),
+                "did not expect Range header when .part was deleted, got: {req_str}"
+            );
+            let hdr = "HTTP/1.1 200 OK\r\nContent-Length: 80\r\nConnection: close\r\n\r\n";
+            sock.write_all(hdr.as_bytes()).await.unwrap();
+            sock.write_all(&payload_clone).await.unwrap();
+            let _ = sock.shutdown().await;
+        });
+
+        let root = std::env::temp_dir().join(format!("winytdlp_deleted_part_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let task_id = Uuid::new_v4();
+        let url = format!("http://{addr}/clip.mp4");
+        let tmp_dir = task_temp_dir(&root, task_id);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        // Simulate stale metadata left behind after user deleted clip.mp4.part (or deleted whole temp dir).
+        let meta = NativePartMeta {
+            url: url.clone(),
+            etag: None,
+            last_modified: None,
+            total_bytes: Some(80),
+        };
+        std::fs::write(tmp_dir.join("part.meta.json"), serde_json::to_string(&meta).unwrap()).unwrap();
+
+        let opts = DownloadOptions {
+            save_dir: root.clone(),
+            overwrite_mode: OverwriteMode::ForceOverwrite,
+            retries: "0".to_string(),
+            ..Default::default()
+        };
+        let job = DownloadJob {
+            task_id,
+            url,
+            options: opts,
+            engine_kind: EngineKind::NativeHttp,
+            ytdlp_path: None,
+            ffmpeg_path: None,
+            is_live: false,
+            cancel_token: CancellationToken::new(),
+            pause_flag: Arc::new(AtomicBool::new(false)),
+        };
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        run_native_http(&job, &tx).await;
+        drop(tx);
+        server.await.unwrap();
+
+        let mut finished = None;
+        while let Some(ev) = rx.recv().await {
+            if let WorkerEvent::Finished { final_path, error, .. } = ev {
+                finished = Some((final_path, error));
+            }
+        }
+        let (final_path, error) = finished.expect("finished event");
+        assert!(error.is_none(), "unexpected error: {error:?}");
+        assert_eq!(std::fs::read(final_path.unwrap()).unwrap(), payload);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

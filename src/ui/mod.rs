@@ -14,8 +14,8 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
 use crate::command_builder::{
-    build_download_args, can_auto_retry_with_firefox_cookies, format_command_preview, has_firefox_cookie_db,
-    is_instagram_url, is_vimeo_url,
+    build_task_command_preview, can_auto_retry_with_firefox_cookies, has_firefox_cookie_db, is_instagram_url,
+    is_vimeo_url,
 };
 use crate::config::{AppConfig, CookieBrowser, DownloadOptions, QualityPreset, SavedPreset};
 use crate::engine::downloader::{WorkerEvent, cleanup_task_temp_dir, find_next_available_path};
@@ -235,6 +235,10 @@ impl WinYtdlpApp {
         if kind == EngineKind::YtDlp {
             if !self.binaries_checked {
                 self.show_toast_kind(ToastKind::Warn, "正在检测内核环境，请稍候片刻再继续");
+                return false;
+            }
+            if self.toolbox_state.installing_ytdlp || self.engine.is_ytdlp_updating() {
+                self.show_toast_kind(ToastKind::Warn, "正在更新 yt-dlp 内核，请稍候完成后再继续");
                 return false;
             }
             if self.binaries.ytdlp_path.is_none() {
@@ -485,9 +489,25 @@ impl WinYtdlpApp {
                         .is_some_and(|i| i.webpage_url == url);
                     if !self.probe_state.probing && !already_in_input && !already_probed {
                         self.probe_state.url_input = url.clone();
-                        self.start_probe(url);
                         self.tab = AppTab::Probe;
-                        self.show_toast_kind(ToastKind::Info, "已捕获剪贴板链接并开始解析");
+                        if !self.binaries_checked {
+                            self.show_toast_kind(ToastKind::Info, "已捕获剪贴板链接，正在检测内核环境...");
+                        } else if self.binaries.ytdlp_path.is_none() {
+                            if looks_like_direct_media_url(&url) {
+                                self.show_toast_kind(
+                                    ToastKind::Info,
+                                    "已捕获剪贴板直链，未安装 yt-dlp，可直接按回车或点击「不解析直接下载」",
+                                );
+                            } else {
+                                self.show_toast_kind(
+                                    ToastKind::Warn,
+                                    "已捕获剪贴板链接，需先安装 yt-dlp.exe 后才可解析",
+                                );
+                            }
+                        } else {
+                            self.start_probe(url);
+                            self.show_toast_kind(ToastKind::Info, "已捕获剪贴板链接并开始解析");
+                        }
                     }
                 }
                 EngineEvent::TaskThumbnailUpdated { task_id, thumbnail } => {
@@ -571,19 +591,13 @@ impl WinYtdlpApp {
                             && has_firefox_cookie_db()
                         {
                             task.options.cookie_browser = CookieBrowser::Firefox;
-                            let ytdlp_exe = self
-                                .binaries
-                                .ytdlp_path
-                                .as_ref()
-                                .map(|p| p.to_string_lossy().to_string())
-                                .unwrap_or_else(|| "yt-dlp".to_string());
-                            let preview_args = build_download_args(
+                            task.command_preview = build_task_command_preview(
                                 &task.url,
                                 &task.options,
+                                task.engine_kind,
+                                self.binaries.ytdlp_path.as_deref(),
                                 self.binaries.ffmpeg_path.as_deref(),
-                                true,
                             );
-                            task.command_preview = format_command_preview(&ytdlp_exe, &preview_args);
                             task.status = TaskStatus::Queued;
                             task.progress.stage_label = "使用 Firefox Cookie 重试中...".to_string();
                             let retry_reason = if is_vimeo_url(&task.url) {
@@ -692,6 +706,17 @@ impl WinYtdlpApp {
             self.show_toast_kind(ToastKind::Warn, "正在检测内核环境，请稍候片刻再解析");
             return;
         }
+        if self.toolbox_state.installing_ytdlp || self.engine.is_ytdlp_updating() {
+            self.show_toast_kind(ToastKind::Warn, "正在更新 yt-dlp 内核，请稍候完成后再解析");
+            return;
+        }
+        if self.binaries.ytdlp_path.is_none() {
+            self.show_toast_kind(
+                ToastKind::Warn,
+                "未检测到 yt-dlp.exe，请先前往「内核与环境」安装，或使用「不解析直接下载」",
+            );
+            return;
+        }
         let is_new_url = self
             .probe_state
             .probed_info
@@ -748,14 +773,13 @@ impl WinYtdlpApp {
             return None;
         };
 
-        let exe_name = self
-            .binaries
-            .ytdlp_path
-            .as_ref()
-            .map(|p| p.to_string_lossy().to_string())
-            .unwrap_or_else(|| "yt-dlp".to_string());
-        let preview_args = build_download_args(&url, &options, self.binaries.ffmpeg_path.as_deref(), true);
-        let cmd_preview = format_command_preview(&exe_name, &preview_args);
+        let cmd_preview = build_task_command_preview(
+            &url,
+            &options,
+            engine_kind,
+            self.binaries.ytdlp_path.as_deref(),
+            self.binaries.ffmpeg_path.as_deref(),
+        );
 
         let task = DownloadTask::new(
             url.clone(),
@@ -1147,6 +1171,10 @@ impl WinYtdlpApp {
                     if title == url {
                         if !self.binaries_checked {
                             self.show_toast_kind(ToastKind::Warn, "正在检测内核环境，请稍候片刻再加入队列");
+                        } else if (self.toolbox_state.installing_ytdlp || self.engine.is_ytdlp_updating())
+                            && !looks_like_direct_media_url(&url)
+                        {
+                            self.show_toast_kind(ToastKind::Warn, "正在更新 yt-dlp 内核，请稍候完成后再加入队列");
                         } else if self.binaries.ytdlp_path.is_none() && !looks_like_direct_media_url(&url) {
                             self.show_toast_kind(ToastKind::Warn, "未检测到 yt-dlp.exe，请前往「内核与环境」一键安装");
                             self.tab = AppTab::Toolbox;
@@ -1210,6 +1238,12 @@ impl WinYtdlpApp {
                     }
                     if !self.binaries_checked {
                         self.show_toast_kind(ToastKind::Warn, "正在检测内核环境，请稍候片刻再加入队列");
+                        continue;
+                    }
+                    if (self.toolbox_state.installing_ytdlp || self.engine.is_ytdlp_updating())
+                        && urls.iter().any(|u| !looks_like_direct_media_url(u))
+                    {
+                        self.show_toast_kind(ToastKind::Warn, "正在更新 yt-dlp 内核，请稍候完成后再加入队列");
                         continue;
                     }
                     let mut to_validate = Vec::with_capacity(urls.len());
@@ -1743,10 +1777,10 @@ impl WinYtdlpApp {
     fn is_ytdlp_in_use(&self) -> bool {
         self.probe_state.probing
             || self.probe_state.is_validating()
-            || self
-                .tasks
-                .iter()
-                .any(|t| t.status.is_active() && t.engine_kind == EngineKind::YtDlp)
+            || self.engine.has_active_ytdlp_ops()
+            || self.tasks.iter().any(|t| {
+                t.engine_kind == EngineKind::YtDlp && (t.status.is_active() || matches!(t.status, TaskStatus::Queued))
+            })
     }
 
     fn is_ffmpeg_in_use(&self) -> bool {
@@ -1764,6 +1798,10 @@ impl WinYtdlpApp {
                     self.show_toast_kind(ToastKind::Info, "正在重新扫描内核路径...");
                 }
                 ToolboxAction::InstallOrUpdateYtdlp => {
+                    if self.toolbox_state.installing_ytdlp || self.engine.is_ytdlp_updating() {
+                        self.show_toast_kind(ToastKind::Info, "yt-dlp 正在更新中，请稍候");
+                        continue;
+                    }
                     if self.is_ytdlp_in_use() {
                         self.show_toast_kind(ToastKind::Warn, "请先等待解析或下载任务完成后再更新 yt-dlp");
                         continue;
