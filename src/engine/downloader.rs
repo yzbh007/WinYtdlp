@@ -261,9 +261,7 @@ pub fn resolve_probe_output_path(
 
     let title = crate::models::sanitize_windows_filename(info.title.trim());
     let id = crate::models::sanitize_windows_filename(info.id.trim());
-    let mut base = effective_tpl
-        .replace("%(title)s", &title)
-        .replace("%(id)s", &id);
+    let mut base = effective_tpl.replace("%(title)s", &title).replace("%(id)s", &id);
     if let Some(uploader) = info.uploader.as_deref() {
         base = base.replace(
             "%(uploader)s",
@@ -271,10 +269,7 @@ pub fn resolve_probe_output_path(
         );
     }
     if let Some(channel) = info.channel.as_deref() {
-        base = base.replace(
-            "%(channel)s",
-            &crate::models::sanitize_windows_filename(channel.trim()),
-        );
+        base = base.replace("%(channel)s", &crate::models::sanitize_windows_filename(channel.trim()));
     }
 
     let mut first_candidate: Option<PathBuf> = None;
@@ -1972,7 +1967,10 @@ mod tests {
             ..Default::default()
         };
         let first_target = resolve_probe_output_path(&info, &mut first_opts, &[]).expect("first target");
-        assert_eq!(first_target, dir.join("Pet Shop Boys - Go West (Lyrics) [KbI-PCrmHoM].mp4"));
+        assert_eq!(
+            first_target,
+            dir.join("Pet Shop Boys - Go West (Lyrics) [KbI-PCrmHoM].mp4")
+        );
 
         // Even before the first file exists on disk, a concurrent second task must auto-rename.
         let mut second_opts = DownloadOptions {
@@ -1981,9 +1979,8 @@ mod tests {
             overwrite_mode: OverwriteMode::AutoRename,
             ..Default::default()
         };
-        let second_target =
-            resolve_probe_output_path(&info, &mut second_opts, std::slice::from_ref(&first_target))
-                .expect("second target");
+        let second_target = resolve_probe_output_path(&info, &mut second_opts, std::slice::from_ref(&first_target))
+            .expect("second target");
         assert_eq!(
             second_target,
             dir.join("Pet Shop Boys - Go West (Lyrics) [KbI-PCrmHoM] (1).mp4")
@@ -2059,14 +2056,9 @@ mod tests {
         ));
         assert!(!is_thumbnail_convert_error("ERROR: Unable to download webpage"));
 
-        let rescued = rescue_remux_failed_source(
-            &src_mov,
-            Some(&empty_mp4),
-            Some(&temp_dir),
-            &opts,
-        )
-        .await
-        .expect("should rescue original mov");
+        let rescued = rescue_remux_failed_source(&src_mov, Some(&empty_mp4), Some(&temp_dir), &opts)
+            .await
+            .expect("should rescue original mov");
 
         assert_eq!(rescued, root.join("sample [1172290245].mov"));
         assert!(rescued.exists());

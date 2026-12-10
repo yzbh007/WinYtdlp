@@ -129,9 +129,7 @@ pub async fn probe_media_cancellable(
                         .extractor_key
                         .as_deref()
                         .is_some_and(|k| k.to_ascii_lowercase().contains("vimeo")));
-            if is_vimeo_playlist
-                && (info.thumbnail.is_none() || info.entries.iter().any(|e| e.thumbnail.is_none()))
-            {
+            if is_vimeo_playlist && (info.thumbnail.is_none() || info.entries.iter().any(|e| e.thumbnail.is_none())) {
                 enrich_vimeo_playlist(&mut info, &normalized, exe, options).await;
             }
             let is_dailymotion_playlist = info.is_playlist
@@ -1065,14 +1063,7 @@ fn collect_bilibili_bangumi_episodes(
             .filter(|s| !s.is_empty())
             .map(normalize_https_url);
 
-        episodes.insert(
-            ep_id,
-            BilibiliBangumiEpisodeMeta {
-                title,
-                duration,
-                cover,
-            },
-        );
+        episodes.insert(ep_id, BilibiliBangumiEpisodeMeta { title, duration, cover });
     }
 }
 
@@ -1220,7 +1211,15 @@ fn vimeo_playlist_rss_url(url: &str) -> Option<String> {
                 && !user_slug.bytes().all(|b| b.is_ascii_digit())
                 && !matches!(
                     user_slug.to_ascii_lowercase().as_str(),
-                    "album" | "showcase" | "video" | "videos" | "watch" | "search" | "home" | "groups" | "channels"
+                    "album"
+                        | "showcase"
+                        | "video"
+                        | "videos"
+                        | "watch"
+                        | "search"
+                        | "home"
+                        | "groups"
+                        | "channels"
                         | "categories"
                 ) =>
         {
@@ -1245,9 +1244,8 @@ fn parse_vimeo_rss_metadata(xml: &str) -> HashMap<String, VimeoFeedEntryMeta> {
     let guid_id_re = GUID_ID_RE.get_or_init(|| regex::Regex::new(r":clip(\d+)<").unwrap());
     let link_id_re = LINK_ID_RE.get_or_init(|| regex::Regex::new(r"vimeo\.com/(?:[^<\s]*/)?(\d+)").unwrap());
     let thumb_re = THUMB_RE.get_or_init(|| regex::Regex::new(r#"<media:thumbnail\b[^>]*\burl="([^"]+)""#).unwrap());
-    let duration_re = DURATION_RE.get_or_init(|| {
-        regex::Regex::new(r#"<media:content\b[^>]*\bduration="(\d+(?:\.\d+)?)""#).unwrap()
-    });
+    let duration_re =
+        DURATION_RE.get_or_init(|| regex::Regex::new(r#"<media:content\b[^>]*\bduration="(\d+(?:\.\d+)?)""#).unwrap());
 
     let mut out = HashMap::new();
     for cap in item_re.captures_iter(xml) {
@@ -1320,8 +1318,9 @@ fn parse_vimeo_html_thumbnails(html: &str) -> (HashMap<String, String>, Option<S
 
     let clip_li_re =
         CLIP_LI_RE.get_or_init(|| regex::Regex::new(r#"(?s)<li\b[^>]*\bid="clip_(\d+)"[^>]*>(.*?)</li>"#).unwrap());
-    let srcset_2x_re = SRCSET_2X_RE
-        .get_or_init(|| regex::Regex::new(r#"\bsrcset="[^"]*?(https://i\.vimeocdn\.com/video/[^\s",]+)\s+2x"#).unwrap());
+    let srcset_2x_re = SRCSET_2X_RE.get_or_init(|| {
+        regex::Regex::new(r#"\bsrcset="[^"]*?(https://i\.vimeocdn\.com/video/[^\s",]+)\s+2x"#).unwrap()
+    });
     let img_src_re =
         IMG_SRC_RE.get_or_init(|| regex::Regex::new(r#"\bsrc="(https://i\.vimeocdn\.com/video/[^"]+)""#).unwrap());
 
@@ -1497,7 +1496,10 @@ fn parse_dailymotion_playlist_videos(json: &serde_json::Value) -> (HashMap<Strin
     (out, has_more)
 }
 
-fn apply_dailymotion_video_meta(entries: &mut [crate::models::PlaylistEntry], meta_map: &HashMap<String, DailymotionVideoMeta>) {
+fn apply_dailymotion_video_meta(
+    entries: &mut [crate::models::PlaylistEntry],
+    meta_map: &HashMap<String, DailymotionVideoMeta>,
+) {
     for entry in entries {
         let vid = if !entry.id.trim().is_empty() {
             entry.id.trim()
@@ -1781,10 +1783,7 @@ fn soundcloud_slug_to_title(url: &str) -> Option<String> {
 
 type SoundcloudTrackMeta = (Option<String>, Option<f64>, Option<String>);
 
-fn collect_soundcloud_track_meta(
-    tracks: &[serde_json::Value],
-    out: &mut HashMap<String, SoundcloudTrackMeta>,
-) {
+fn collect_soundcloud_track_meta(tracks: &[serde_json::Value], out: &mut HashMap<String, SoundcloudTrackMeta>) {
     for track in tracks {
         let id = match track.get("id") {
             Some(v) if v.is_u64() => v.as_u64().map(|n| n.to_string()),
@@ -1840,9 +1839,8 @@ fn apply_soundcloud_playlist_html(info: &mut VideoInfo, html: &str) {
     }
 
     static SC_HYDRATION_RE: OnceLock<regex::Regex> = OnceLock::new();
-    let re = SC_HYDRATION_RE.get_or_init(|| {
-        regex::Regex::new(r#"(?s)__sc_hydration\s*=\s*(\[.*?\]);\s*</script>"#).unwrap()
-    });
+    let re = SC_HYDRATION_RE
+        .get_or_init(|| regex::Regex::new(r#"(?s)__sc_hydration\s*=\s*(\[.*?\]);\s*</script>"#).unwrap());
     if let Some(cap) = re.captures(html)
         && let Ok(items) = serde_json::from_str::<Vec<serde_json::Value>>(&cap[1])
     {
@@ -1931,12 +1929,7 @@ async fn is_image_url_dead(client: &reqwest::Client, url: &str) -> bool {
 
 /// Populate `info.thumbnail` and missing entry titles/durations/artwork for SoundCloud
 /// user/set playlists whose `--flat-playlist` output omits cover artwork or per-track metadata.
-async fn enrich_soundcloud_playlist(
-    info: &mut VideoInfo,
-    url: &str,
-    ytdlp_exe: &Path,
-    options: &DownloadOptions,
-) {
+async fn enrich_soundcloud_playlist(info: &mut VideoInfo, url: &str, ytdlp_exe: &Path, options: &DownloadOptions) {
     let client = build_metadata_http_client(options);
     if let Some(ref client) = client
         && let Ok(resp) = client.get(url).send().await
@@ -2098,12 +2091,7 @@ fn apply_bandcamp_playlist_html(info: &mut VideoInfo, html: &str) {
 
 /// Populate `info.thumbnail`, track durations, and album artwork for Bandcamp
 /// album/artist playlists whose `--flat-playlist` output omits cover artwork.
-async fn enrich_bandcamp_playlist(
-    info: &mut VideoInfo,
-    url: &str,
-    ytdlp_exe: &Path,
-    options: &DownloadOptions,
-) {
+async fn enrich_bandcamp_playlist(info: &mut VideoInfo, url: &str, ytdlp_exe: &Path, options: &DownloadOptions) {
     let client = build_metadata_http_client(options);
     if let Some(ref client) = client
         && let Ok(resp) = client.get(url).send().await
@@ -2213,8 +2201,7 @@ You might want to use a VPN or a proxy server (with --proxy) to workaround.\n";
 
     #[test]
     fn formats_geo_ip_block_and_unavailable_errors_concisely_across_sites() {
-        let tiktok_ip_err =
-            "ERROR: [TikTok] 7206382937372134662: Your IP address is blocked from accessing this post";
+        let tiktok_ip_err = "ERROR: [TikTok] 7206382937372134662: Your IP address is blocked from accessing this post";
         let yt_geo =
             "ERROR: [youtube] abc: Video unavailable. The uploader has not made this video available in your country.";
         for raw in [tiktok_ip_err, yt_geo] {
@@ -2233,7 +2220,6 @@ You might want to use a VPN or a proxy server (with --proxy) to workaround.\n";
             assert!(!formatted.contains("yt-dlp"));
         }
     }
-
 
     #[test]
     fn formats_vimeo_and_youtube_login_errors_with_chinese_prefix_line() {
@@ -2286,7 +2272,10 @@ You might want to use a VPN or a proxy server (with --proxy) to workaround.\n";
             Some("https://vimeo.com/channels/staffpicks/videos/rss".to_string())
         );
         assert_eq!(vimeo_playlist_rss_url("https://vimeo.com/76979871"), None);
-        assert_eq!(vimeo_playlist_rss_url("https://www.youtube.com/playlist?list=PL1"), None);
+        assert_eq!(
+            vimeo_playlist_rss_url("https://www.youtube.com/playlist?list=PL1"),
+            None
+        );
 
         let rss = r#"<?xml version="1.0" encoding="UTF-8"?>
 <rss version="2.0" xmlns:media="http://search.yahoo.com/mrss/">
@@ -2409,12 +2398,18 @@ You might want to use a VPN or a proxy server (with --proxy) to workaround.\n";
         )
         .unwrap();
         apply_ted_playlist_html(&mut info, html);
-        assert_eq!(info.thumbnail.as_deref(), Some("https://pi.tedcdn.com/r/robots-1200x627.jpg"));
+        assert_eq!(
+            info.thumbnail.as_deref(),
+            Some("https://pi.tedcdn.com/r/robots-1200x627.jpg")
+        );
         assert_eq!(info.entries[0].id, "172996");
         assert_eq!(info.entries[0].title, "My year living with a robot");
         assert_eq!(info.entries[0].duration, Some(612.0));
         assert_eq!(info.entries[0].uploader.as_deref(), Some("Emily Kate Genatowski"));
-        assert_eq!(info.entries[0].thumbnail.as_deref(), Some("https://pi.tedcdn.com/r/embed.jpg"));
+        assert_eq!(
+            info.entries[0].thumbnail.as_deref(),
+            Some("https://pi.tedcdn.com/r/embed.jpg")
+        );
     }
 
     #[test]
@@ -2560,11 +2555,8 @@ You might want to use a VPN or a proxy server (with --proxy) to workaround.\n";
                 }
             ]
         });
-        let mut info = VideoInfo::from_ytdlp_json(
-            &ytdlp_json,
-            "https://soundcloud.com/yzbh007/sets/good-english-song",
-        )
-        .expect("should parse soundcloud set json");
+        let mut info = VideoInfo::from_ytdlp_json(&ytdlp_json, "https://soundcloud.com/yzbh007/sets/good-english-song")
+            .expect("should parse soundcloud set json");
 
         apply_soundcloud_playlist_html(&mut info, html);
         if (info.entries[1].title == "未命名条目" || info.entries[1].title.trim().is_empty())
@@ -2583,10 +2575,7 @@ You might want to use a VPN or a proxy server (with --proxy) to workaround.\n";
             info.entries[0].thumbnail.as_deref(),
             Some("https://i1.sndcdn.com/artworks-001-large.jpg")
         );
-        assert_eq!(
-            info.entries[1].title,
-            "electric city cowboys calling your name"
-        );
+        assert_eq!(info.entries[1].title, "electric city cowboys calling your name");
         assert_eq!(
             soundcloud_slug_to_title("https://api-v2.soundcloud.com/tracks/727431628"),
             None
@@ -2612,11 +2601,8 @@ You might want to use a VPN or a proxy server (with --proxy) to workaround.\n";
                 }
             ]
         });
-        let mut info = VideoInfo::from_ytdlp_json(
-            &ytdlp_json,
-            "https://leslouanges.bandcamp.com/album/alouette",
-        )
-        .expect("should parse bandcamp album json");
+        let mut info = VideoInfo::from_ytdlp_json(&ytdlp_json, "https://leslouanges.bandcamp.com/album/alouette")
+            .expect("should parse bandcamp album json");
 
         apply_bandcamp_playlist_html(&mut info, html);
 
@@ -2640,7 +2626,9 @@ You might want to use a VPN or a proxy server (with --proxy) to workaround.\n";
         let html = r#"<html><head><meta data-rh="true" property="og:image" content="https://ichef.bbci.co.uk/ace/branded_sport/1200/cpsprodpb/b75f/live/551fc150-f261-11f1-99b6-a35a62fa4264.jpg"/></head></html>"#;
         assert_eq!(
             extract_og_image_url(html).as_deref(),
-            Some("https://ichef.bbci.co.uk/ace/branded_sport/1200/cpsprodpb/b75f/live/551fc150-f261-11f1-99b6-a35a62fa4264.jpg")
+            Some(
+                "https://ichef.bbci.co.uk/ace/branded_sport/1200/cpsprodpb/b75f/live/551fc150-f261-11f1-99b6-a35a62fa4264.jpg"
+            )
         );
         assert!(is_bbc_extractor_or_url(
             Some("BBC"),

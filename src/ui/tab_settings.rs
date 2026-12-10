@@ -462,11 +462,9 @@ fn render_subtitles_panel(ui: &mut egui::Ui, palette: Palette, options: &mut Dow
         ui.add_space(4.0);
         let embed_hint = "开启后下载完成时将调用 ffmpeg 写入文件，超大视频会增加后处理耗时";
         ui.horizontal_wrapped(|ui| {
-            square_checkbox(ui, &mut options.embed_thumbnail, "内嵌封面 (--embed-thumbnail)")
-                .on_hover_text(embed_hint);
+            square_checkbox(ui, &mut options.embed_thumbnail, "内嵌封面 (--embed-thumbnail)").on_hover_text(embed_hint);
             square_checkbox(ui, &mut options.write_thumbnail, "另存封面图 (--write-thumbnail)");
-            square_checkbox(ui, &mut options.embed_metadata, "写入元数据 (--embed-metadata)")
-                .on_hover_text(embed_hint);
+            square_checkbox(ui, &mut options.embed_metadata, "写入元数据 (--embed-metadata)").on_hover_text(embed_hint);
             square_checkbox(ui, &mut options.embed_chapters, "写入章节信息 (--embed-chapters)")
                 .on_hover_text(embed_hint);
         });

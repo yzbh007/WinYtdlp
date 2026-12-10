@@ -685,9 +685,9 @@ pub fn format_command_preview(exe: &str, args: &[String]) -> String {
 
 fn quote_arg(arg: &str) -> String {
     if arg.is_empty()
-        || arg.chars().any(|c| {
-            c.is_whitespace() || matches!(c, '"' | '\'' | '&' | '|' | '<' | '>' | '^' | '*' | '%' | '$' | '`')
-        })
+        || arg
+            .chars()
+            .any(|c| c.is_whitespace() || matches!(c, '"' | '\'' | '&' | '|' | '<' | '>' | '^' | '*' | '%' | '$' | '`'))
     {
         let escaped = arg.replace('\'', "''");
         format!("'{escaped}'")
@@ -1025,18 +1025,31 @@ mod tests {
     #[test]
     fn sanitizes_extra_args_and_output_template_and_masks_proxy_in_preview() {
         let opts = DownloadOptions {
-            extra_args: "--exec \"calc.exe\" --exec-before-download=whoami -P C:\\evil --add-headers Referer:https://a.com".to_string(),
+            extra_args:
+                "--exec \"calc.exe\" --exec-before-download=whoami -P C:\\evil --add-headers Referer:https://a.com"
+                    .to_string(),
             output_template: r"C:\Windows\..\..\evil/%(title)s.%(ext)s".to_string(),
             proxy: "http://alice:s3cr3t@127.0.0.1:7890".to_string(),
             ..Default::default()
         };
 
         let display_args = build_download_args("https://example.com/watch?v=1", &opts, None, true);
-        assert!(!display_args.iter().any(|a| a.contains("exec") || a.contains("calc") || a.contains("whoami")));
-        assert!(display_args.windows(2).any(|w| w == ["--add-headers", "Referer:https://a.com"]));
+        assert!(
+            !display_args
+                .iter()
+                .any(|a| a.contains("exec") || a.contains("calc") || a.contains("whoami"))
+        );
+        assert!(
+            display_args
+                .windows(2)
+                .any(|w| w == ["--add-headers", "Referer:https://a.com"])
+        );
         let out_pos = display_args.iter().position(|a| a == "-o").expect("missing -o");
         assert_eq!(display_args[out_pos + 1], "Windows/_/_/evil/%(title)s.%(ext)s");
-        let proxy_pos = display_args.iter().position(|a| a == "--proxy").expect("missing --proxy");
+        let proxy_pos = display_args
+            .iter()
+            .position(|a| a == "--proxy")
+            .expect("missing --proxy");
         assert!(!display_args[proxy_pos + 1].contains("s3cr3t"));
         assert!(display_args[proxy_pos + 1].contains("***"));
 

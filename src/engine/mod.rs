@@ -650,13 +650,7 @@ impl EngineHandle {
         });
     }
 
-    pub fn probe(
-        &self,
-        seq: u64,
-        url: String,
-        options: DownloadOptions,
-        ytdlp_path: Option<PathBuf>,
-    ) {
+    pub fn probe(&self, seq: u64, url: String, options: DownloadOptions, ytdlp_path: Option<PathBuf>) {
         let cancel_token = CancellationToken::new();
         if let Ok(mut slot) = self.active_probe_cancel.lock()
             && let Some(prev) = slot.replace(cancel_token.clone())
@@ -666,9 +660,10 @@ impl EngineHandle {
         let this = self.clone();
         self.runtime.spawn(async move {
             let mut used_firefox_fallback = false;
-            let mut result = prober::probe_media_cancellable(&url, &options, ytdlp_path.as_deref(), Some(&cancel_token))
-                .await
-                .map_err(|e| e.to_string());
+            let mut result =
+                prober::probe_media_cancellable(&url, &options, ytdlp_path.as_deref(), Some(&cancel_token))
+                    .await
+                    .map_err(|e| e.to_string());
             if !cancel_token.is_cancelled()
                 && let Err(ref first_err) = result
                 && can_auto_retry_with_firefox_cookies(&url, first_err, &options)
@@ -1279,9 +1274,7 @@ mod tests {
             "https://www.pinterest.com/ideas/home-decor/935249274030/"
         ));
         assert!(!is_supported_clipboard_media_url("https://pin.it/"));
-        assert!(!is_supported_clipboard_media_url(
-            "https://notpinterest.com/pin/123"
-        ));
+        assert!(!is_supported_clipboard_media_url("https://notpinterest.com/pin/123"));
         assert!(is_supported_clipboard_media_url(
             "https://www.bbc.com/news/videos/cx1l0r2mq906o"
         ));

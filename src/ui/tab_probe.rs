@@ -1708,7 +1708,10 @@ mod tests {
         use crate::models::{EngineKind, FormatInfo, PlaylistEntry};
         let entries = (1..=count)
             .map(|i| PlaylistEntry {
-                index: i, id: format!("v{i}"), uploader: None, thumbnail: None,
+                index: i,
+                id: format!("v{i}"),
+                uploader: None,
+                thumbnail: None,
                 title: format!("{prefix} Entry {i}"),
                 url: format!("https://example.com/{prefix}/v{i}"),
                 duration: Some(125.0 + i as f64),
@@ -1781,7 +1784,8 @@ mod tests {
                     events.push(egui::Event::MouseWheel {
                         unit: egui::MouseWheelUnit::Point,
                         delta: egui::vec2(0.0, scroll_delta_y),
-                        modifiers: egui::Modifiers::NONE, phase: egui::TouchPhase::Move,
+                        modifiers: egui::Modifiers::NONE,
+                        phase: egui::TouchPhase::Move,
                     });
                     events.push(egui::Event::PointerMoved(egui::pos2(600.0, 620.0)));
                 }

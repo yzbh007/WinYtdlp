@@ -33,7 +33,6 @@ use crate::ui::tab_toolbox::{ToolboxAction, ToolboxTabState, render_toolbox_tab}
 use crate::ui::theme::{Palette, apply_theme, secondary_button};
 use crate::ui::toast::{ToastHost, ToastKind, ToastTheme};
 
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AppTab {
     Probe,
@@ -115,7 +114,10 @@ impl ValidationBatchState {
                 format!("批量导入完成：成功 {} 条，失败 {} 条", self.succeeded, self.failed),
             )
         } else {
-            (ToastKind::Error, format!("批量导入完成：成功 0 条，失败 {} 条", self.failed))
+            (
+                ToastKind::Error,
+                format!("批量导入完成：成功 0 条，失败 {} 条", self.failed),
+            )
         }
     }
 }
@@ -812,12 +814,8 @@ impl WinYtdlpApp {
                 None,
             );
             if needs_entry_thumb && let Some(task_id) = task_id {
-                self.engine.resolve_task_thumbnail(
-                    task_id,
-                    entry_url,
-                    entry_opts,
-                    self.binaries.ytdlp_path.clone(),
-                );
+                self.engine
+                    .resolve_task_thumbnail(task_id, entry_url, entry_opts, self.binaries.ytdlp_path.clone());
             }
         }
         self.tab = AppTab::Queue;
@@ -1233,11 +1231,7 @@ impl WinYtdlpApp {
                     self.probe_state.validation_seq = self.probe_state.validation_seq.wrapping_add(1);
                     let seq = self.probe_state.validation_seq;
                     self.probe_state.pending_validations = to_validate.len();
-                    self.validation_batch = Some(ValidationBatchState::new_batch(
-                        seq,
-                        total,
-                        missing_ytdlp_count,
-                    ));
+                    self.validation_batch = Some(ValidationBatchState::new_batch(seq, total, missing_ytdlp_count));
                     for url in to_validate {
                         self.engine.validate_and_prepare_enqueue(
                             seq,
@@ -1838,7 +1832,11 @@ fn collect_extra_temp_paths(task: &DownloadTask) -> Vec<std::path::PathBuf> {
     }
     if task.engine_kind == EngineKind::NativeHttp {
         if let Some(out) = task.output_path.as_deref() {
-            if out.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("part")) {
+            if out
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("part"))
+            {
                 extras.push(out.to_path_buf());
             } else {
                 extras.push(std::path::PathBuf::from(format!("{}.part", out.to_string_lossy())));

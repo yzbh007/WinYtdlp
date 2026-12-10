@@ -1,7 +1,7 @@
+use crate::models::TaskProgress;
 use regex::Regex;
 use std::path::PathBuf;
 use std::sync::OnceLock;
-use crate::models::TaskProgress;
 
 /// Parsed event produced from a single stdout/stderr line of `yt-dlp`.
 #[derive(Debug, Clone, PartialEq)]

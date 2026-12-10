@@ -465,10 +465,7 @@ impl AppConfig {
                 let ts = chrono::Local::now().format("%Y%m%d_%H%M%S");
                 let bak = path.with_file_name(format!("config.json.corrupt.{ts}.bak"));
                 let _ = std::fs::copy(&path, &bak);
-                let warn = format!(
-                    "配置文件解析失败 ({e})，已备份至 {} 并恢复默认配置",
-                    bak.display()
-                );
+                let warn = format!("配置文件解析失败 ({e})，已备份至 {} 并恢复默认配置", bak.display());
                 tracing::warn!("{warn}");
                 (Self::default(), Some(warn))
             }

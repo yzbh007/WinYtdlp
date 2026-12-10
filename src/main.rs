@@ -83,7 +83,8 @@ fn focus_existing_winytdlp_window() {
 fn acquire_gui_single_instance_or_focus() -> Option<SingleInstanceGuard> {
     #[link(name = "kernel32")]
     unsafe extern "system" {
-        fn CreateMutexW(lp_mutex_attributes: *mut std::ffi::c_void, b_initial_owner: i32, lp_name: *const u16) -> isize;
+        fn CreateMutexW(lp_mutex_attributes: *mut std::ffi::c_void, b_initial_owner: i32, lp_name: *const u16)
+        -> isize;
         fn GetLastError() -> u32;
         fn CloseHandle(h_object: isize) -> i32;
     }

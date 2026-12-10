@@ -277,7 +277,10 @@ impl VideoInfo {
         let entries_raw = obj.get("entries").and_then(|v| v.as_array());
         let has_list = has_list_param(fallback_url);
         if !has_list
-            && obj.get("formats").and_then(|v| v.as_array()).is_none_or(|f| f.is_empty())
+            && obj
+                .get("formats")
+                .and_then(|v| v.as_array())
+                .is_none_or(|f| f.is_empty())
             && let Some(arr) = entries_raw
         {
             let mut non_null = arr.iter().filter(|item| !item.is_null());
@@ -651,10 +654,7 @@ fn is_avif_thumbnail_url(url: &str) -> bool {
 }
 
 fn extract_thumbnail(val: &Value) -> Option<String> {
-    let top = val
-        .get("thumbnail")
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.is_empty());
+    let top = val.get("thumbnail").and_then(|v| v.as_str()).filter(|s| !s.is_empty());
     if let Some(s) = top
         && !is_avif_thumbnail_url(s)
     {
@@ -1098,10 +1098,7 @@ fn is_nested_playlist_entry(item: &Value, entry_url: &str, duration: Option<f64>
 
     if duration.is_none() {
         let lower_url = entry_url.to_ascii_lowercase();
-        if lower_url.contains("/sets/")
-            || lower_url.contains("/playlists/")
-            || lower_url.contains("/playlist?")
-        {
+        if lower_url.contains("/sets/") || lower_url.contains("/playlists/") || lower_url.contains("/playlist?") {
             return true;
         }
     }
@@ -1321,10 +1318,7 @@ mod tests {
         let url = "https://www.dailymotion.com/video/x85nytw?playlist=x758o6";
         assert!(has_list_param(url));
         assert_eq!(extract_current_video_id(url).as_deref(), Some("x85nytw"));
-        assert_eq!(
-            strip_playlist_params(url),
-            "https://www.dailymotion.com/video/x85nytw"
-        );
+        assert_eq!(strip_playlist_params(url), "https://www.dailymotion.com/video/x85nytw");
 
         let payload = json!({
             "_type": "playlist",
@@ -1368,11 +1362,8 @@ mod tests {
             ]
         });
 
-        let info = VideoInfo::from_ytdlp_json(
-            &payload,
-            "https://www.bbc.com/sport/football/videos/cmx20ee59njpo",
-        )
-        .unwrap();
+        let info =
+            VideoInfo::from_ytdlp_json(&payload, "https://www.bbc.com/sport/football/videos/cmx20ee59njpo").unwrap();
         assert!(!info.is_playlist);
         assert!(info.entries.is_empty());
         assert_eq!(info.formats.len(), 1);
