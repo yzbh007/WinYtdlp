@@ -793,6 +793,12 @@ fn render_network_panel(ui: &mut egui::Ui, palette: Palette, options: &mut Downl
             extra_w,
             "例如 --live-from-start --sleep-interval 2",
         );
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new("提示：高危命令执行与路径重定向参数会被自动过滤；请勿粘贴来源不明的参数。")
+                .size(11.5)
+                .color(palette.text_muted),
+        );
     });
 }
 

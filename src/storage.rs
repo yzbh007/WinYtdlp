@@ -1,10 +1,14 @@
 use chrono::{DateTime, Utc};
-use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
+use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
 use sqlx::{Row, SqlitePool};
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 #[cfg(test)]
 use std::str::FromStr;
+use std::sync::Arc;
+#[cfg(test)]
+use std::sync::atomic::{AtomicUsize, Ordering};
 use uuid::Uuid;
 
 use crate::config::{AppConfig, DownloadOptions};
@@ -12,13 +16,52 @@ use crate::config::{AppConfig, DownloadOptions};
 use crate::models::HistoryRecord;
 use crate::models::{DownloadTask, EngineKind, QueueTaskSnapshot, TaskProgress, TaskStatus};
 
+fn queue_snapshot_fingerprint(task: &QueueTaskSnapshot) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    task.url.hash(&mut hasher);
+    task.title.hash(&mut hasher);
+    task.extractor.hash(&mut hasher);
+    task.thumbnail.hash(&mut hasher);
+    task.options.hash(&mut hasher);
+    task.command_preview.hash(&mut hasher);
+    task.engine_kind.hash(&mut hasher);
+    task.status.hash(&mut hasher);
+    task.progress.percent.to_bits().hash(&mut hasher);
+    task.progress.downloaded_bytes.hash(&mut hasher);
+    task.progress.total_bytes.hash(&mut hasher);
+    task.progress.speed_bytes_per_sec.map(f64::to_bits).hash(&mut hasher);
+    task.progress.eta_seconds.hash(&mut hasher);
+    task.progress.fragment_index.hash(&mut hasher);
+    task.progress.fragment_count.hash(&mut hasher);
+    task.progress.stage_label.hash(&mut hasher);
+    task.output_path.hash(&mut hasher);
+    task.created_at.hash(&mut hasher);
+    task.completed_at.hash(&mut hasher);
+    task.is_live.hash(&mut hasher);
+    hasher.finish()
+}
+
 /// SQLite-backed download archive, history, and persistent queue store.
+type SyncFingerprintCache = Arc<tokio::sync::Mutex<Option<HashMap<Uuid, (i64, u64)>>>>;
+
 #[derive(Clone)]
 pub struct HistoryStore {
     pool: SqlitePool,
+    sync_state: SyncFingerprintCache,
+    #[cfg(test)]
+    last_sync_upsert_count: Arc<AtomicUsize>,
 }
 
 impl HistoryStore {
+    fn from_pool(pool: SqlitePool) -> Self {
+        Self {
+            pool,
+            sync_state: Arc::new(tokio::sync::Mutex::new(None)),
+            #[cfg(test)]
+            last_sync_upsert_count: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
     /// Open or create the default SQLite database inside `%LOCALAPPDATA%\WinYtdlp`.
     pub async fn open_default() -> anyhow::Result<Self> {
         let dir = AppConfig::app_data_dir();
@@ -31,11 +74,12 @@ impl HistoryStore {
         let opts = SqliteConnectOptions::new()
             .filename(path)
             .create_if_missing(true)
-            .journal_mode(SqliteJournalMode::Wal);
+            .journal_mode(SqliteJournalMode::Wal)
+            .synchronous(SqliteSynchronous::Normal);
 
         let pool = SqlitePoolOptions::new().max_connections(4).connect_with(opts).await?;
 
-        let store = Self { pool };
+        let store = Self::from_pool(pool);
         store.migrate().await?;
         Ok(store)
     }
@@ -44,7 +88,7 @@ impl HistoryStore {
     pub async fn open_in_memory() -> anyhow::Result<Self> {
         let opts = SqliteConnectOptions::from_str("sqlite::memory:")?;
         let pool = SqlitePoolOptions::new().max_connections(1).connect_with(opts).await?;
-        let store = Self { pool };
+        let store = Self::from_pool(pool);
         store.migrate().await?;
         Ok(store)
     }
@@ -222,16 +266,39 @@ impl HistoryStore {
 
     /// Incrementally upsert the persisted download queue snapshot and delete removed IDs.
     pub async fn sync_queue_tasks(&self, tasks: &[QueueTaskSnapshot]) -> anyhow::Result<()> {
+        let mut synced_guard = self.sync_state.lock().await;
         let mut tx = self.pool.begin().await?;
         if tasks.is_empty() {
             sqlx::query("DELETE FROM queue_tasks").execute(&mut *tx).await?;
+            sqlx::query("DELETE FROM queue_task_logs").execute(&mut *tx).await?;
             tx.commit().await?;
+            *synced_guard = Some(HashMap::new());
+            #[cfg(test)]
+            self.last_sync_upsert_count.store(0, Ordering::SeqCst);
             return Ok(());
         }
 
         let mut keep_ids = HashSet::with_capacity(tasks.len());
+        let mut next_state = HashMap::with_capacity(tasks.len());
+        #[cfg(test)]
+        let mut upserts = 0usize;
         for (idx, task) in tasks.iter().enumerate() {
+            let sort_order = idx as i64;
+            let fp = queue_snapshot_fingerprint(task);
+            next_state.insert(task.id, (sort_order, fp));
             let id_str = task.id.to_string();
+            if synced_guard
+                .as_ref()
+                .is_some_and(|prev| prev.get(&task.id) == Some(&(sort_order, fp)))
+            {
+                keep_ids.insert(id_str);
+                continue;
+            }
+
+            #[cfg(test)]
+            {
+                upserts += 1;
+            }
             let options_json = serde_json::to_string(&task.options)?;
             let engine_kind = serde_json::to_string(&task.engine_kind)?;
             let status_json = serde_json::to_string(&task.status)?;
@@ -251,18 +318,22 @@ impl HistoryStore {
                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
                 ON CONFLICT(id) DO UPDATE SET
                     sort_order = excluded.sort_order,
+                    url = excluded.url,
                     title = excluded.title,
+                    extractor = excluded.extractor,
                     thumbnail = excluded.thumbnail,
                     options_json = excluded.options_json,
                     command_preview = excluded.command_preview,
+                    engine_kind = excluded.engine_kind,
                     status_json = excluded.status_json,
                     progress_json = excluded.progress_json,
                     output_path = excluded.output_path,
-                    completed_at = excluded.completed_at
+                    completed_at = excluded.completed_at,
+                    is_live = excluded.is_live
                 "#,
             )
             .bind(&id_str)
-            .bind(idx as i64)
+            .bind(sort_order)
             .bind(&task.url)
             .bind(&task.title)
             .bind(&task.extractor)
@@ -281,18 +352,40 @@ impl HistoryStore {
             keep_ids.insert(id_str);
         }
 
-        let existing_rows = sqlx::query("SELECT id FROM queue_tasks").fetch_all(&mut *tx).await?;
-        for row in existing_rows {
-            let existing_id: String = row.try_get("id")?;
-            if !keep_ids.contains(&existing_id) {
-                sqlx::query("DELETE FROM queue_tasks WHERE id = ?1")
-                    .bind(&existing_id)
-                    .execute(&mut *tx)
-                    .await?;
+        if let Some(prev) = synced_guard.as_ref() {
+            for old_id in prev.keys() {
+                if !next_state.contains_key(old_id) {
+                    let old_id_str = old_id.to_string();
+                    sqlx::query("DELETE FROM queue_tasks WHERE id = ?1")
+                        .bind(&old_id_str)
+                        .execute(&mut *tx)
+                        .await?;
+                    sqlx::query("DELETE FROM queue_task_logs WHERE task_id = ?1")
+                        .bind(&old_id_str)
+                        .execute(&mut *tx)
+                        .await?;
+                }
             }
+        } else {
+            let existing_rows = sqlx::query("SELECT id FROM queue_tasks").fetch_all(&mut *tx).await?;
+            for row in existing_rows {
+                let existing_id: String = row.try_get("id")?;
+                if !keep_ids.contains(&existing_id) {
+                    sqlx::query("DELETE FROM queue_tasks WHERE id = ?1")
+                        .bind(&existing_id)
+                        .execute(&mut *tx)
+                        .await?;
+                }
+            }
+            sqlx::query("DELETE FROM queue_task_logs WHERE task_id NOT IN (SELECT id FROM queue_tasks)")
+                .execute(&mut *tx)
+                .await?;
         }
 
         tx.commit().await?;
+        *synced_guard = Some(next_state);
+        #[cfg(test)]
+        self.last_sync_upsert_count.store(upserts, Ordering::SeqCst);
         Ok(())
     }
 
@@ -384,6 +477,7 @@ impl HistoryStore {
             });
         }
         if !skipped_ids.is_empty() {
+            *self.sync_state.lock().await = None;
             let _ = self.delete_task_logs(&skipped_ids).await;
             let _ = self.replace_queue_tasks(&tasks).await;
         }
@@ -787,5 +881,84 @@ mod tests {
         assert_eq!(loaded.len(), 2);
         assert_eq!(loaded[0].id, id1);
         assert_eq!(loaded[1].id, id2);
+    }
+
+    #[tokio::test]
+    async fn sync_queue_tasks_skips_unchanged_updates_metadata_and_cleans_orphan_logs() {
+        let store = HistoryStore::open_in_memory().await.unwrap();
+
+        let mut completed = DownloadTask::new(
+            "https://example.com/done.mp4".to_string(),
+            "Completed Archive".to_string(),
+            Some("NativeHTTP".to_string()),
+            None,
+            DownloadOptions::default(),
+            "cmd".to_string(),
+            EngineKind::NativeHttp,
+        );
+        completed.status = TaskStatus::Completed;
+        completed.push_log("done log");
+
+        let mut active = DownloadTask::new(
+            "https://youtu.be/old".to_string(),
+            "Active Download".to_string(),
+            Some("youtube".to_string()),
+            None,
+            DownloadOptions::default(),
+            "yt-dlp".to_string(),
+            EngineKind::YtDlp,
+        );
+        active.status = TaskStatus::Downloading;
+        active.push_log("active log");
+
+        store
+            .replace_queue_tasks(&[completed.clone(), active.clone()])
+            .await
+            .unwrap();
+        assert_eq!(store.last_sync_upsert_count.load(Ordering::SeqCst), 2);
+        store.save_task_logs(completed.id, &completed.logs).await.unwrap();
+        store.save_task_logs(active.id, &active.logs).await.unwrap();
+
+        // Next sync with only `active` progress changed should skip `completed` completely.
+        active.progress.percent = 45.0;
+        active.progress.downloaded_bytes = 4_500;
+        store
+            .replace_queue_tasks(&[completed.clone(), active.clone()])
+            .await
+            .unwrap();
+        assert_eq!(store.last_sync_upsert_count.load(Ordering::SeqCst), 1);
+
+        // Mutating url / extractor / engine_kind / is_live must also persist on conflict (2.2).
+        active.url = "https://youtu.be/updated".to_string();
+        active.extractor = Some("YoutubeLive".to_string());
+        active.engine_kind = EngineKind::NativeHttp;
+        active.is_live = true;
+        store
+            .replace_queue_tasks(&[completed.clone(), active.clone()])
+            .await
+            .unwrap();
+        assert_eq!(store.last_sync_upsert_count.load(Ordering::SeqCst), 1);
+
+        let loaded = store.load_queue_tasks().await.unwrap();
+        assert_eq!(loaded[1].url, "https://youtu.be/updated");
+        assert_eq!(loaded[1].extractor.as_deref(), Some("YoutubeLive"));
+        assert_eq!(loaded[1].engine_kind, EngineKind::NativeHttp);
+        assert!(loaded[1].is_live);
+
+        // Removing `active` from queue must clean its orphan log row in `queue_task_logs` (2.3).
+        store.replace_queue_tasks(&[completed.clone()]).await.unwrap();
+        let remaining_logs: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM queue_task_logs")
+            .fetch_one(&store.pool)
+            .await
+            .unwrap();
+        assert_eq!(remaining_logs, 1);
+
+        // Clearing entire queue cleans remaining log rows too (2.3).
+        store.replace_queue_tasks(&[]).await.unwrap();
+        let logs_after_clear: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM queue_task_logs")
+            .fetch_one(&store.pool)
+            .await
+            .unwrap();
+        assert_eq!(logs_after_clear, 0);
     }
 }

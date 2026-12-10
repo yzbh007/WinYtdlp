@@ -331,6 +331,8 @@ pub fn run_cli_mode(cli: CliArgs) -> anyhow::Result<()> {
         )
         .await;
 
+        let mut failed_count: usize = 0;
+
         for url in &cli.urls {
             if cli.print_command {
                 let exe_label = binaries
@@ -394,6 +396,7 @@ pub fn run_cli_mode(cli: CliArgs) -> anyhow::Result<()> {
             });
 
             let mut interrupted = false;
+            let mut saw_finished = false;
             loop {
                 tokio::select! {
                     _ = tokio::signal::ctrl_c(), if !interrupted => {
@@ -429,16 +432,23 @@ pub fn run_cli_mode(cli: CliArgs) -> anyhow::Result<()> {
                                 println!("\n[输出] {}", path.display());
                             }
                             WorkerEvent::Finished { error: Some(err), .. } => {
+                                saw_finished = true;
+                                failed_count += 1;
                                 eprintln!("\n[错误] {err}");
                             }
                             WorkerEvent::Finished {
                                 final_path,
                                 error: None,
                                 was_paused,
+                                was_cancelled,
                                 ..
                             } => {
+                                saw_finished = true;
                                 if was_paused {
                                     println!("\n[已暂停] 再次运行相同命令可继续断点续传");
+                                } else if was_cancelled {
+                                    failed_count += 1;
+                                    eprintln!("\n[已取消] 下载任务未完成");
                                 } else {
                                     println!(
                                         "\n[完成] {}",
@@ -454,13 +464,23 @@ pub fn run_cli_mode(cli: CliArgs) -> anyhow::Result<()> {
                 }
             }
             let _ = handle.await;
+            if !saw_finished && !interrupted {
+                failed_count += 1;
+            }
             if interrupted {
                 break;
             }
         }
 
-        Ok(())
+        finalize_cli_exit(failed_count)
     })
+}
+
+fn finalize_cli_exit(failed_count: usize) -> anyhow::Result<()> {
+    if failed_count > 0 {
+        anyhow::bail!("{failed_count} 个下载任务失败");
+    }
+    Ok(())
 }
 
 fn deterministic_cli_task_id(url: &str, options: &DownloadOptions) -> Uuid {
@@ -540,5 +560,12 @@ mod tests {
                 assert_eq!(parsed.engine, Some(CliEngine::NativeHttp));
             }
         }
+    }
+
+    #[test]
+    fn cli_exit_returns_error_when_any_download_fails() {
+        assert!(finalize_cli_exit(0).is_ok());
+        let err = finalize_cli_exit(2).unwrap_err();
+        assert!(err.to_string().contains("2"));
     }
 }

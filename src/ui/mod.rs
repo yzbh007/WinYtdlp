@@ -292,6 +292,28 @@ impl WinYtdlpApp {
     }
 
     fn drain_engine_events(&mut self) {
+        let log_updates = self.engine.drain_log_updates();
+        for (task_id, lines) in log_updates {
+            if let Some(task) = self.tasks.iter_mut().find(|t| t.id == task_id) {
+                for line in lines {
+                    task.push_log(line);
+                }
+            }
+        }
+
+        let progress_updates = self.engine.drain_progress_updates();
+        for (task_id, progress) in progress_updates {
+            if let Some(task) = self.tasks.iter_mut().find(|t| t.id == task_id)
+                && matches!(
+                    task.status,
+                    TaskStatus::Queued | TaskStatus::Probing | TaskStatus::Downloading
+                )
+            {
+                task.progress = progress;
+                self.queue_progress_dirty = true;
+            }
+        }
+
         while let Ok(ev) = self.event_rx.try_recv() {
             match ev {
                 EngineEvent::BinariesDetected(status) => {

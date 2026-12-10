@@ -15,7 +15,7 @@ use uuid::Uuid;
 use crate::command_builder::{can_auto_retry_with_firefox_cookies, has_firefox_cookie_db};
 use crate::config::{CookieBrowser, DownloadOptions};
 use crate::engine::downloader::{DownloadJob, WorkerEvent, run_download_job};
-use crate::models::{BinaryStatus, DownloadTask, EngineKind, QueueTaskSnapshot, VideoInfo};
+use crate::models::{BinaryStatus, DownloadTask, EngineKind, QueueTaskSnapshot, TaskProgress, TaskStatus, VideoInfo};
 use crate::storage::HistoryStore;
 
 /// Events delivered from the background Tokio engine to the GUI thread.
@@ -278,6 +278,8 @@ impl ClipboardWatcherState {
 pub struct EngineHandle {
     runtime: Arc<Runtime>,
     event_tx: mpsc::UnboundedSender<EngineEvent>,
+    latest_progress: Arc<Mutex<HashMap<Uuid, TaskProgress>>>,
+    pending_logs: Arc<Mutex<HashMap<Uuid, VecDeque<String>>>>,
     repaint_ctx: Arc<Mutex<Option<egui::Context>>>,
     controls: Arc<Mutex<HashMap<Uuid, ActiveControl>>>,
     task_locks: Arc<Mutex<HashMap<Uuid, Arc<tokio::sync::Mutex<()>>>>>,
@@ -381,6 +383,8 @@ impl EngineHandle {
             Self {
                 runtime,
                 event_tx,
+                latest_progress: Arc::new(Mutex::new(HashMap::new())),
+                pending_logs: Arc::new(Mutex::new(HashMap::new())),
                 repaint_ctx: Arc::new(Mutex::new(None)),
                 controls: Arc::new(Mutex::new(HashMap::new())),
                 task_locks: Arc::new(Mutex::new(HashMap::new())),
@@ -590,14 +594,7 @@ impl EngineHandle {
         self.gate.set_limit(max_concurrent);
     }
 
-    fn emit(&self, ev: EngineEvent) {
-        let throttle = matches!(
-            ev,
-            EngineEvent::Worker(WorkerEvent::Progress { .. } | WorkerEvent::LogLine { .. })
-                | EngineEvent::YtdlpInstallProgress { .. }
-                | EngineEvent::FfmpegInstallProgress { .. }
-        );
-        let _ = self.event_tx.send(ev);
+    fn request_repaint(&self, throttle: bool) {
         if let Ok(guard) = self.repaint_ctx.lock()
             && let Some(ctx) = guard.as_ref()
         {
@@ -605,6 +602,60 @@ impl EngineHandle {
                 ctx.request_repaint_after(std::time::Duration::from_millis(80));
             } else {
                 ctx.request_repaint();
+            }
+        }
+    }
+
+    pub fn drain_progress_updates(&self) -> HashMap<Uuid, TaskProgress> {
+        self.latest_progress
+            .lock()
+            .map(|mut map| std::mem::take(&mut *map))
+            .unwrap_or_default()
+    }
+
+    pub fn drain_log_updates(&self) -> HashMap<Uuid, VecDeque<String>> {
+        self.pending_logs
+            .lock()
+            .map(|mut map| std::mem::take(&mut *map))
+            .unwrap_or_default()
+    }
+
+    fn emit(&self, ev: EngineEvent) {
+        match ev {
+            EngineEvent::Worker(WorkerEvent::Progress { task_id, progress }) => {
+                if let Ok(mut map) = self.latest_progress.lock() {
+                    map.insert(task_id, progress);
+                }
+                self.request_repaint(true);
+            }
+            EngineEvent::Worker(WorkerEvent::LogLine { task_id, line }) => {
+                if let Ok(mut map) = self.pending_logs.lock() {
+                    let buf = map.entry(task_id).or_insert_with(|| VecDeque::with_capacity(64));
+                    if buf.len() >= 400 {
+                        buf.pop_front();
+                    }
+                    buf.push_back(line);
+                }
+                self.request_repaint(true);
+            }
+            other => {
+                if let EngineEvent::Worker(
+                    WorkerEvent::Finished { task_id, .. }
+                    | WorkerEvent::StatusChanged {
+                        task_id,
+                        status: TaskStatus::PostProcessing(_),
+                    },
+                ) = &other
+                    && let Ok(mut map) = self.latest_progress.lock()
+                {
+                    map.remove(task_id);
+                }
+                let throttle = matches!(
+                    other,
+                    EngineEvent::YtdlpInstallProgress { .. } | EngineEvent::FfmpegInstallProgress { .. }
+                );
+                let _ = self.event_tx.send(other);
+                self.request_repaint(throttle);
             }
         }
     }
@@ -1151,6 +1202,12 @@ impl EngineHandle {
 
     pub fn remove_task_and_cleanup(&self, task_id: Uuid, save_dir: PathBuf, extra_temp_paths: Vec<PathBuf>) {
         self.cancel_task(task_id);
+        if let Ok(mut map) = self.latest_progress.lock() {
+            map.remove(&task_id);
+        }
+        if let Ok(mut map) = self.pending_logs.lock() {
+            map.remove(&task_id);
+        }
         let task_lock = self.task_locks.lock().ok().and_then(|mut map| map.remove(&task_id));
         self.runtime.spawn(async move {
             if let Some(lock) = task_lock {
@@ -1628,5 +1685,41 @@ mod tests {
             engine.ytdlp_update_notify.notify_waiters();
             assert!(waiter.await.unwrap());
         });
+    }
+
+    #[test]
+    fn coalesces_progress_and_caps_pending_logs_outside_event_channel() {
+        let (engine, mut rx) = EngineHandle::new(2).unwrap();
+        let task_id = Uuid::new_v4();
+
+        for pct in 1..=50 {
+            engine.emit(EngineEvent::Worker(WorkerEvent::Progress {
+                task_id,
+                progress: TaskProgress {
+                    percent: pct as f32,
+                    downloaded_bytes: pct * 100,
+                    ..Default::default()
+                },
+            }));
+        }
+        for i in 0..450 {
+            engine.emit(EngineEvent::Worker(WorkerEvent::LogLine {
+                task_id,
+                line: format!("line-{i}"),
+            }));
+        }
+
+        // Neither Progress nor LogLine should bloat the unbounded event channel.
+        assert!(rx.try_recv().is_err());
+
+        let progress_map = engine.drain_progress_updates();
+        assert_eq!(progress_map.len(), 1);
+        assert_eq!(progress_map[&task_id].percent, 50.0);
+        assert!(engine.drain_progress_updates().is_empty());
+
+        let log_map = engine.drain_log_updates();
+        assert_eq!(log_map[&task_id].len(), 400);
+        assert_eq!(log_map[&task_id].front().map(String::as_str), Some("line-50"));
+        assert_eq!(log_map[&task_id].back().map(String::as_str), Some("line-449"));
     }
 }

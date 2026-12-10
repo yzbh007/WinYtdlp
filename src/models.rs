@@ -8,7 +8,7 @@ use uuid::Uuid;
 use crate::config::DownloadOptions;
 
 /// Supported download execution backends.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum EngineKind {
     YtDlp,
     NativeHttp,
@@ -24,7 +24,7 @@ impl EngineKind {
 }
 
 /// Lifecycle state of a download task.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum TaskStatus {
     Queued,
     Probing,

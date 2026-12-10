@@ -288,24 +288,44 @@ const DANGEROUS_EXTRA_FLAGS: &[&str] = &[
     "--output",
     "-o",
     "--progress-template",
+    "--netrc-cmd",
+    "--alias",
+    "--downloader",
+    "--external-downloader",
+    "--downloader-args",
+    "--external-downloader-args",
+    "--ffmpeg-location",
+    "--use-postprocessor",
+    "--print-to-file",
+    "--cache-dir",
 ];
+
+fn is_attached_dangerous_short_flag(tok: &str) -> bool {
+    !tok.starts_with("--") && tok.len() > 2 && (tok.starts_with("-o") || tok.starts_with("-P") || tok.starts_with("-a"))
+}
 
 /// Strip high-risk command execution, external config, path redirection, and internal telemetry flags
 /// from user-supplied `extra_args`.
 pub fn sanitize_extra_args(tokens: Vec<String>) -> Vec<String> {
     let mut out = Vec::with_capacity(tokens.len());
-    let mut skip_next = false;
+    let mut skip_remaining: usize = 0;
     for tok in tokens {
-        if skip_next {
-            skip_next = false;
+        if skip_remaining > 0 {
+            skip_remaining -= 1;
+            continue;
+        }
+        if is_attached_dangerous_short_flag(&tok) {
+            tracing::warn!("blocked unsafe attached extra_arg in yt-dlp invocation: {}", &tok[..2]);
             continue;
         }
         let flag = tok.split('=').next().unwrap_or(&tok);
         if DANGEROUS_EXTRA_FLAGS.contains(&flag) {
             tracing::warn!("blocked unsafe extra_arg in yt-dlp invocation: {flag}");
-            if !tok.contains('=') {
-                skip_next = true;
-            }
+            let arity = match flag {
+                "--alias" | "--print-to-file" => 2,
+                _ => 1,
+            };
+            skip_remaining = if tok.contains('=') { arity - 1 } else { arity };
             continue;
         }
         out.push(tok);
@@ -1359,5 +1379,14 @@ mod tests {
         );
         assert!(native_preview.contains("--engine native-http"));
         assert!(!native_preview.contains("yt-dlp.exe"));
+    }
+
+    #[test]
+    fn sanitize_extra_args_blocks_attached_short_flags_and_newly_blocked_flags() {
+        let raw = split_shell_args(
+            r#"-oC:\evil\out.mp4 -PC:\evil -aurls.txt --netrc-cmd="whoami" --alias evil "--exec whoami" --downloader aria2c --external-downloader curl --downloader-args "-x 4" --ffmpeg-location C:\bin --use-postprocessor CustomPP --print-to-file title out.txt --cache-dir C:\tmp --live-from-start --sleep-interval 2"#,
+        );
+        let sanitized = sanitize_extra_args(raw);
+        assert_eq!(sanitized, vec!["--live-from-start", "--sleep-interval", "2"]);
     }
 }

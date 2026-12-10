@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
 /// Curated one-click download quality presets aligned with yt-dlp best practices.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum QualityPreset {
     BestMp4,
     BestMkv4K,
@@ -49,7 +49,7 @@ impl QualityPreset {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum OverwriteMode {
     AutoRename,
     #[serde(alias = "ContinueOrSkip", alias = "NoClobber")]
@@ -73,7 +73,7 @@ impl OverwriteMode {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum CookieBrowser {
     None,
     Edge,
@@ -124,7 +124,7 @@ impl CookieBrowser {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum SponsorBlockMode {
     Off,
     Mark,
@@ -143,7 +143,7 @@ impl SponsorBlockMode {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum PlaylistMode {
     Auto,
     SingleVideo,
@@ -220,7 +220,7 @@ pub const SPONSORBLOCK_CATEGORIES: &[(&str, &str)] = &[
 ];
 
 /// Complete set of yt-dlp options configured via UI or CLI.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct DownloadOptions {
     pub save_dir: PathBuf,
     pub output_template: String,

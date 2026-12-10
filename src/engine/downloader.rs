@@ -500,7 +500,7 @@ async fn run_ytdlp_once(
 
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
-    let (line_tx, mut line_rx) = mpsc::unbounded_channel::<(bool, String)>();
+    let (line_tx, mut line_rx) = mpsc::channel::<(bool, String)>(1024);
 
     if let Some(out) = stdout {
         let ltx = line_tx.clone();
@@ -513,8 +513,8 @@ async fn run_ytdlp_once(
                     Ok(0) | Err(_) => break,
                     Ok(_) => {
                         let line = String::from_utf8_lossy(&buf).trim_end().to_string();
-                        if !line.is_empty() {
-                            let _ = ltx.send((false, line));
+                        if !line.is_empty() && ltx.send((false, line)).await.is_err() {
+                            break;
                         }
                     }
                 }
@@ -533,8 +533,8 @@ async fn run_ytdlp_once(
                     Ok(0) | Err(_) => break,
                     Ok(_) => {
                         let line = String::from_utf8_lossy(&buf).trim_end().to_string();
-                        if !line.is_empty() {
-                            let _ = ltx.send((true, line));
+                        if !line.is_empty() && ltx.send((true, line)).await.is_err() {
+                            break;
                         }
                     }
                 }
@@ -560,6 +560,7 @@ async fn run_ytdlp_once(
     let entered_postprocessing = std::sync::atomic::AtomicBool::new(false);
     let mut stream_max_percent: f32 = 0.0;
     let stream_max_downloaded = std::sync::atomic::AtomicU64::new(0);
+    let mut last_progress_emit: Option<Instant> = None;
     let mut exit_status: Option<std::io::Result<std::process::ExitStatus>> = None;
 
     let mut handle_line = |is_err: bool, line: String| {
@@ -610,10 +611,15 @@ async fn run_ytdlp_once(
                 {
                     progress.total_bytes = Some(progress.downloaded_bytes);
                 }
-                let _ = tx.send(WorkerEvent::Progress {
-                    task_id: job.task_id,
-                    progress,
-                });
+                if progress.percent >= 99.9
+                    || last_progress_emit.is_none_or(|t| t.elapsed() >= Duration::from_millis(80))
+                {
+                    last_progress_emit = Some(Instant::now());
+                    let _ = tx.send(WorkerEvent::Progress {
+                        task_id: job.task_id,
+                        progress,
+                    });
+                }
             }
             ParsedLine::Stage(stage_label) => {
                 let _ = tx.send(WorkerEvent::Progress {
@@ -649,6 +655,7 @@ async fn run_ytdlp_once(
                 // Starting a new output stream (e.g. audio after video): reset per-stream high-water marks.
                 stream_max_percent = 0.0;
                 stream_max_downloaded.store(0, Ordering::Relaxed);
+                last_progress_emit = None;
                 current_dest_is_sidecar = is_auxiliary_sidecar_path(&path);
                 if !current_dest_is_sidecar {
                     last_media_dest_path = Some(path.clone());
