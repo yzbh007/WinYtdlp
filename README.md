@@ -104,12 +104,46 @@ win-ytdlp "https://www.youtube.com/watch?v=dQw4w9WgXcQ" -f "bv*[height<=1080]+ba
 ### 本地开发与测试
 
 ```powershell
+# 代码格式化（遵循 rustfmt.toml 中的 max_width = 120）
+cargo fmt
+cargo fmt --check
+
+# 静态代码检查（Clippy）
+cargo clippy --all-targets
+
 # 运行全部单元测试
 cargo test --locked
 
 # 启动桌面 GUI（Release 模式）
 cargo run --release
 ```
+
+<details>
+<summary>展开查看项目目录结构</summary>
+
+```text
+WinYtdlp/
+├── .cargo/config.toml              # Windows MSVC 静态链接 CRT (+crt-static) 配置
+├── .github/workflows/release.yml   # GitHub Actions 自动测试、打包与 Release 工作流
+├── assets/                         # 窗口、侧边栏图标及 PE 内嵌多分辨率 app.ico
+├── installer/                      # Inno Setup 安装脚本 (WinYtdlp.iss) 与简体中文语言包
+├── scripts/build-release.ps1       # 本地一键打包脚本（生成 .exe 安装包、便携 .zip 与校验）
+├── build.rs                        # 通过 winresource 向 exe 注入图标与版本元数据
+├── Cargo.toml / Cargo.lock         # 依赖清单与精确锁定版本
+├── rustfmt.toml / rust-toolchain.toml
+└── src/
+    ├── main.rs                     # 入口、单实例互斥锁、渲染后端选择与崩溃日志
+    ├── cli.rs                      # clap 命令行参数解析与 CLI 执行模式
+    ├── config.rs                   # 全局配置、下载参数、预设模板与配置备份恢复
+    ├── command_builder.rs          # yt-dlp 参数拼装、命令预览与站点兼容策略
+    ├── models.rs                   # 音视频流、播放列表、任务状态与进度数据模型
+    ├── progress_parser.rs          # yt-dlp / FFmpeg 输出解析与进度提取
+    ├── storage.rs                  # SQLx (SQLite WAL) 队列与日志持久化
+    ├── engine/                     # 异步调度引擎（内核管理、探测、下载、Windows Job Object）
+    └── ui/                         # egui 桌面界面（探测/队列/设置/工具箱标签页、主题与 Toast）
+```
+
+</details>
 
 ### 自动化发布（GitHub Actions）
 

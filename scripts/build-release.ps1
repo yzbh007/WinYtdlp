@@ -49,14 +49,29 @@ try {
         if (-not $iscc) {
             $candidates = @(
                 'C:\Program Files (x86)\Inno Setup 6\ISCC.exe',
-                'C:\Program Files\Inno Setup 6\ISCC.exe'
+                'C:\Program Files\Inno Setup 6\ISCC.exe',
+                (Join-Path $env:LOCALAPPDATA 'Programs\Inno Setup 6\ISCC.exe')
             )
             $found = $candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
             if ($found) { $iscc = Get-Command $found }
         }
         if ($iscc) {
-            & $iscc.Source "/DAppVersion=$Version" 'installer\WinYtdlp.iss'
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            # Compile to a fresh temp folder first so Windows Explorer / AV watching `dist\`
+            # cannot lock the output .exe during Inno Setup's EndUpdateResource step.
+            $isccStage = Join-Path $env:TEMP ("winytdlp_iscc_" + [guid]::NewGuid().ToString('N'))
+            New-Item -ItemType Directory -Force -Path $isccStage | Out-Null
+            try {
+                & $iscc.Source "/DAppVersion=$Version" "/O$isccStage" 'installer\WinYtdlp.iss'
+                if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+                Get-ChildItem -Path $isccStage -Filter '*.exe' | ForEach-Object {
+                    Move-Item -Path $_.FullName -Destination (Join-Path $distDir $_.Name) -Force
+                }
+            }
+            finally {
+                if (Test-Path $isccStage) {
+                    Remove-Item -Path $isccStage -Recurse -Force -ErrorAction SilentlyContinue
+                }
+            }
         } else {
             Write-Warning 'ISCC.exe (Inno Setup 6) not found locally; skipped .exe installer generation.'
             Write-Host 'Install Inno Setup 6 (winget install JRSoftware.InnoSetup) or push a v* tag for GitHub Actions.' -ForegroundColor DarkGray
