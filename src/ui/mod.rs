@@ -1720,10 +1720,10 @@ impl WinYtdlpApp {
                     self.show_toast_kind(ToastKind::Info, "已取消未保存的更改");
                 }
                 SettingsAction::ResetDefaults => {
-                    self.config.default_options = DownloadOptions::default();
+                    apply_default_settings(&mut self.config);
+                    self.engine.set_clipboard_monitor(self.config.clipboard_monitor);
                     if self.config.save().is_ok() {
                         self.saved_config = self.config.clone();
-                        self.engine.set_clipboard_monitor(self.saved_config.clipboard_monitor);
                     }
                     self.reset_probe_options_to_template();
                     self.show_toast_kind(ToastKind::Success, "已恢复默认下载参数");
@@ -1823,6 +1823,12 @@ impl WinYtdlpApp {
             }
         }
     }
+}
+
+fn apply_default_settings(config: &mut AppConfig) {
+    let defaults = AppConfig::default();
+    config.default_options = defaults.default_options;
+    config.clipboard_monitor = defaults.clipboard_monitor;
 }
 
 fn collect_extra_temp_paths(task: &DownloadTask) -> Vec<std::path::PathBuf> {
@@ -2115,5 +2121,23 @@ mod tests {
         let mut single = ValidationBatchState::new_single(4);
         assert_eq!(single.record_success(AppTab::Probe), (true, None));
         assert!(single.is_finished());
+    }
+
+    #[test]
+    fn default_settings_disable_clipboard_monitor_and_reset_restores_it() {
+        let mut cfg = AppConfig {
+            clipboard_monitor: true,
+            saved_presets: vec![SavedPreset {
+                name: "测试模板".to_string(),
+                options: DownloadOptions::default(),
+            }],
+            ..AppConfig::default()
+        };
+        assert!(!AppConfig::default().clipboard_monitor);
+
+        apply_default_settings(&mut cfg);
+        assert!(!cfg.clipboard_monitor);
+        assert_eq!(cfg.default_options, DownloadOptions::default());
+        assert_eq!(cfg.saved_presets.len(), 1);
     }
 }

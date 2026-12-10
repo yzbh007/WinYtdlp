@@ -30,6 +30,7 @@ pub struct SettingsTabState {
     pub new_preset_name: String,
     pub editing_preset_name: Option<String>,
     pub pending_switch_preset: Option<Option<String>>,
+    pub pending_delete_preset: Option<String>,
     pub renaming_preset_idx: Option<usize>,
     pub rename_preset_buf: String,
     pub busy: bool,
@@ -44,6 +45,28 @@ fn request_preset_switch(state: &mut SettingsTabState, target: Option<String>, i
     } else {
         state.editing_preset_name = target;
     }
+}
+
+fn request_preset_delete(state: &mut SettingsTabState, name: String) {
+    state.pending_delete_preset = Some(name);
+}
+
+fn confirm_preset_delete(state: &mut SettingsTabState, config: &mut AppConfig, actions: &mut Vec<SettingsAction>) {
+    let Some(preset_name) = state.pending_delete_preset.take() else {
+        return;
+    };
+    let Some(idx) = config.saved_presets.iter().position(|p| p.name == preset_name) else {
+        return;
+    };
+    let removed = config.saved_presets.remove(idx);
+    state.renaming_preset_idx = None;
+    state.rename_preset_buf.clear();
+    if state.editing_preset_name.as_deref() == Some(removed.name.as_str()) {
+        state.editing_preset_name = None;
+    }
+    state.busy = true;
+    actions.push(SettingsAction::SaveGlobalConfig);
+    actions.push(SettingsAction::ShowToast(format!("已删除模板: {}", removed.name)));
 }
 
 fn split_active_options<'a>(
@@ -279,6 +302,112 @@ pub fn render_settings_tab(
                         });
                     });
             });
+    }
+
+    if let Some(preset_name) = state.pending_delete_preset.clone() {
+        if !config.saved_presets.iter().any(|p| p.name == preset_name) {
+            state.pending_delete_preset = None;
+        } else {
+            let is_editing = state.editing_preset_name.as_deref() == Some(preset_name.as_str());
+            let prompt_text = if is_editing {
+                format!("确认删除当前正在编辑的模板「{preset_name}」吗？删除后将无法恢复，并自动切回「通用默认配置」。")
+            } else {
+                format!("确认删除模板「{preset_name}」吗？删除后将无法恢复。")
+            };
+
+            let ctx = ui.ctx().clone();
+            let screen_rect = ctx.input(|i| i.viewport_rect());
+
+            egui::Area::new(egui::Id::new("preset_delete_backdrop"))
+                .fixed_pos(screen_rect.min)
+                .order(egui::Order::Foreground)
+                .show(&ctx, |ui| {
+                    let resp = ui.allocate_rect(screen_rect, egui::Sense::click());
+                    ui.painter()
+                        .rect_filled(screen_rect, CornerRadius::ZERO, egui::Color32::from_black_alpha(110));
+                    if resp.clicked() || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                        state.pending_delete_preset = None;
+                    }
+                });
+
+            egui::Area::new(egui::Id::new("preset_delete_modal"))
+                .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+                .order(egui::Order::Tooltip)
+                .show(&ctx, |ui| {
+                    egui::Frame::NONE
+                        .fill(palette.bg_card)
+                        .stroke(egui::Stroke::new(1.2_f32, palette.border))
+                        .corner_radius(CornerRadius::same(12))
+                        .inner_margin(Margin::ZERO)
+                        .shadow(egui::Shadow {
+                            offset: [0, 8],
+                            blur: 24,
+                            spread: 0,
+                            color: egui::Color32::from_black_alpha(70),
+                        })
+                        .show(ui, |ui| {
+                            const MODAL_W: f32 = 440.0;
+                            ui.set_width(MODAL_W);
+                            ui.spacing_mut().item_spacing.y = 0.0;
+
+                            egui::Frame::NONE
+                                .inner_margin(Margin::symmetric(20, 18))
+                                .show(ui, |ui| {
+                                    ui.set_width(MODAL_W - 40.0);
+                                    ui.label(
+                                        RichText::new("删除模板确认")
+                                            .size(16.5)
+                                            .strong()
+                                            .color(palette.text_primary),
+                                    );
+                                    ui.add_space(10.0);
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(&prompt_text).size(14.0).color(palette.text_secondary),
+                                        )
+                                        .wrap(),
+                                    );
+                                });
+
+                            let (sep_rect, _) = ui.allocate_exact_size(egui::vec2(MODAL_W, 1.0), egui::Sense::hover());
+                            ui.painter().hline(
+                                sep_rect.x_range(),
+                                sep_rect.center().y,
+                                egui::Stroke::new(1.0_f32, palette.border),
+                            );
+
+                            egui::Frame::NONE
+                                .inner_margin(Margin::symmetric(20, 12))
+                                .show(ui, |ui| {
+                                    ui.set_width(MODAL_W - 40.0);
+                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                        ui.spacing_mut().interact_size.y = ROW_HEIGHT;
+                                        let can_act = !state.busy;
+                                        let confirm_btn = egui::Button::new(
+                                            RichText::new("确认删除").strong().color(egui::Color32::WHITE),
+                                        )
+                                        .fill(palette.danger)
+                                        .stroke(egui::Stroke::NONE)
+                                        .corner_radius(CornerRadius::same(8))
+                                        .min_size(egui::Vec2::new(0.0, ROW_HEIGHT));
+                                        let confirm_resp = ui.add_enabled(can_act, confirm_btn);
+                                        let confirm_resp = if can_act {
+                                            confirm_resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+                                        } else {
+                                            confirm_resp
+                                        };
+                                        if confirm_resp.clicked() {
+                                            confirm_preset_delete(state, config, &mut actions);
+                                        }
+
+                                        if secondary_button(ui, palette, "取消").clicked() {
+                                            state.pending_delete_preset = None;
+                                        }
+                                    });
+                                });
+                        });
+                });
+        }
     }
 
     actions
@@ -732,7 +861,7 @@ fn render_presets_panel(
         }
 
         let mut to_edit: Option<String> = None;
-        let mut to_delete: Option<usize> = None;
+        let mut to_confirm_delete: Option<String> = None;
         let mut to_start_rename: Option<(usize, String)> = None;
         let mut to_commit_rename: Option<(usize, String)> = None;
         let mut to_cancel_rename = false;
@@ -759,7 +888,7 @@ fn render_presets_panel(
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.spacing_mut().interact_size.y = ROW_HEIGHT;
                         if danger_button_enabled(ui, palette, "删除", can_act).clicked() {
-                            to_delete = Some(idx);
+                            to_confirm_delete = Some(preset.name.clone());
                         }
                         if secondary_button_enabled(ui, palette, "重命名", can_act).clicked() {
                             to_start_rename = Some((idx, preset.name.clone()));
@@ -812,16 +941,8 @@ fn render_presets_panel(
         if let Some(name) = to_edit {
             request_preset_switch(state, Some(name), is_dirty);
         }
-        if let Some(idx) = to_delete {
-            let removed = config.saved_presets.remove(idx);
-            state.renaming_preset_idx = None;
-            state.rename_preset_buf.clear();
-            if state.editing_preset_name.as_deref() == Some(removed.name.as_str()) {
-                state.editing_preset_name = None;
-            }
-            state.busy = true;
-            actions.push(SettingsAction::SaveGlobalConfig);
-            actions.push(SettingsAction::ShowToast(format!("已删除模板: {}", removed.name)));
+        if let Some(name) = to_confirm_delete {
+            request_preset_delete(state, name);
         }
     });
 }
@@ -853,6 +974,7 @@ fn format_sub_langs_summary(raw: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::SavedPreset;
 
     #[test]
     fn formats_subtitle_language_summary_readably() {
@@ -874,5 +996,70 @@ mod tests {
             legacy,
             "zh-Hans(-[A-Za-z0-9_-]{11})?,zh-Hant(-[A-Za-z0-9_-]{11})?,en(-[A-Za-z0-9_-]{11})?,ja(-[A-Za-z0-9_-]{11})?,live_chat"
         );
+    }
+
+    #[test]
+    fn delete_preset_requires_confirmation_and_resets_editing_state() {
+        let mut config = AppConfig {
+            saved_presets: vec![
+                SavedPreset {
+                    name: "B站".to_string(),
+                    options: DownloadOptions::default(),
+                },
+                SavedPreset {
+                    name: "油管".to_string(),
+                    options: DownloadOptions::default(),
+                },
+            ],
+            ..AppConfig::default()
+        };
+        let mut state = SettingsTabState {
+            editing_preset_name: Some("B站".to_string()),
+            renaming_preset_idx: Some(1),
+            rename_preset_buf: "旧名字".to_string(),
+            ..SettingsTabState::default()
+        };
+        let mut actions = Vec::new();
+
+        request_preset_delete(&mut state, "B站".to_string());
+        assert_eq!(state.pending_delete_preset.as_deref(), Some("B站"));
+        assert_eq!(config.saved_presets.len(), 2);
+
+        confirm_preset_delete(&mut state, &mut config, &mut actions);
+        assert!(state.pending_delete_preset.is_none());
+        assert!(state.editing_preset_name.is_none());
+        assert!(state.renaming_preset_idx.is_none());
+        assert!(state.rename_preset_buf.is_empty());
+        assert!(state.busy);
+        assert_eq!(config.saved_presets.len(), 1);
+        assert_eq!(config.saved_presets[0].name, "油管");
+        assert!(matches!(actions.as_slice(), [
+            SettingsAction::SaveGlobalConfig,
+            SettingsAction::ShowToast(msg)
+        ] if msg == "已删除模板: B站"));
+    }
+
+    #[test]
+    fn confirm_preset_delete_ignores_missing_preset() {
+        let mut config = AppConfig {
+            saved_presets: vec![SavedPreset {
+                name: "油管".to_string(),
+                options: DownloadOptions::default(),
+            }],
+            ..AppConfig::default()
+        };
+        let mut state = SettingsTabState {
+            editing_preset_name: Some("油管".to_string()),
+            pending_delete_preset: Some("不存在".to_string()),
+            ..SettingsTabState::default()
+        };
+        let mut actions = Vec::new();
+
+        confirm_preset_delete(&mut state, &mut config, &mut actions);
+        assert!(state.pending_delete_preset.is_none());
+        assert_eq!(state.editing_preset_name.as_deref(), Some("油管"));
+        assert!(!state.busy);
+        assert_eq!(config.saved_presets.len(), 1);
+        assert!(actions.is_empty());
     }
 }
