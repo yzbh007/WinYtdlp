@@ -22,8 +22,8 @@ use crate::engine::downloader::{WorkerEvent, cleanup_task_temp_dir, find_next_av
 use crate::engine::prober::{infer_filename_from_url, looks_like_direct_media_url};
 use crate::engine::{EngineEvent, EngineHandle};
 use crate::models::{
-    BinaryStatus, DownloadTask, EngineKind, QueueTaskSnapshot, TaskStatus, VideoInfo, parse_file_lock_error,
-    sanitize_windows_filename,
+    BinaryStatus, CompletionOutcome, DownloadTask, EngineKind, QueueTaskSnapshot, TaskStatus, VideoInfo,
+    parse_file_lock_error, sanitize_windows_filename,
 };
 use crate::storage::normalize_restored_task;
 use crate::ui::tab_probe::{ProbeAction, ProbeTabState, render_probe_tab};
@@ -127,6 +127,7 @@ pub struct WinYtdlpApp {
     render_mode: &'static str,
     config: AppConfig,
     saved_config: AppConfig,
+    config_read_blocked: bool,
     binaries: BinaryStatus,
     binaries_checked: bool,
     engine: EngineHandle,
@@ -193,6 +194,9 @@ impl WinYtdlpApp {
             speed_history.push_back(0.0);
         }
 
+        let config_read_blocked = config_warning
+            .as_deref()
+            .is_some_and(|w| w.starts_with("读取配置文件失败"));
         let mut toasts = ToastHost::new().with_max_visible(1);
         if let Some(warn) = config_warning {
             toasts.push(ToastKind::Warn, warn);
@@ -204,6 +208,7 @@ impl WinYtdlpApp {
             render_mode,
             config,
             saved_config,
+            config_read_blocked,
             binaries: BinaryStatus::default(),
             binaries_checked: false,
             engine,
@@ -538,6 +543,41 @@ impl WinYtdlpApp {
                         self.persist_queue_now();
                     }
                 }
+                EngineEvent::LockedFileResolved {
+                    task_id,
+                    target_path,
+                    temp_path,
+                    stage_label,
+                    result,
+                } => match result {
+                    Ok(sz) => {
+                        if let Some(task) = self.tasks.iter_mut().find(|t| t.id == task_id) {
+                            task.output_path = Some(target_path.clone());
+                            task.status = TaskStatus::Completed;
+                            task.completed_at = Some(Utc::now());
+                            task.progress.percent = 100.0;
+                            task.progress.downloaded_bytes = sz;
+                            task.progress.total_bytes = Some(sz);
+                            task.progress.stage_label = stage_label.clone();
+                        }
+                        self.persist_queue_now();
+                        let name = target_path
+                            .file_name()
+                            .map(|s| s.to_string_lossy().to_string())
+                            .unwrap_or_else(|| target_path.display().to_string());
+                        self.show_toast_kind(ToastKind::Success, format!("{stage_label}: {name}"));
+                    }
+                    Err(err) => {
+                        if let Some(task) = self.tasks.iter_mut().find(|t| t.id == task_id) {
+                            task.status = TaskStatus::FileLocked {
+                                target_path,
+                                temp_path: Some(temp_path),
+                            };
+                            task.progress.stage_label = "目标文件被占用，等待处理".to_string();
+                        }
+                        self.show_toast_kind(ToastKind::Warn, format!("保存文件失败（可能仍被占用）: {err}"));
+                    }
+                },
                 EngineEvent::Worker(wev) => {
                     self.handle_worker_event(wev);
                 }
@@ -665,9 +705,7 @@ impl WinYtdlpApp {
                         task.progress.percent = 100.0;
                         task.progress.speed_bytes_per_sec = None;
                         task.progress.eta_seconds = Some(0);
-                        let is_skipped = task.progress.stage_label.contains("已跳过");
-                        let is_preserved_master = task.progress.stage_label.contains("已保留原始母版");
-                        if !is_skipped && !is_preserved_master {
+                        if task.progress.effective_outcome() == CompletionOutcome::Normal {
                             if let Some(expected_ext) = task.options.expected_video_container_ext()
                                 && let Some(actual_ext) = task
                                     .output_path
@@ -676,6 +714,7 @@ impl WinYtdlpApp {
                                     .and_then(|e| e.to_str())
                                 && !actual_ext.eq_ignore_ascii_case(expected_ext)
                             {
+                                task.progress.outcome_kind = CompletionOutcome::PreservedMaster;
                                 task.progress.stage_label = format!(
                                     "未封装为 {}，已保留原始母版 (.{})",
                                     expected_ext.to_ascii_uppercase(),
@@ -1079,7 +1118,9 @@ impl WinYtdlpApp {
                             self.config.dark_mode = !self.config.dark_mode;
                             let new_pal = Palette::from_dark(self.config.dark_mode);
                             apply_theme(&ctx, new_pal);
-                            let _ = self.config.save();
+                            if !self.config_read_blocked {
+                                let _ = self.config.save();
+                            }
                         }
                     });
             });
@@ -1351,34 +1392,12 @@ impl WinYtdlpApp {
                     };
 
                     if let Some(tmp) = temp_opt.filter(|p| p.exists()) {
-                        if target_path.exists()
-                            && let Err(e) = std::fs::remove_file(&target_path)
-                        {
-                            self.show_toast_kind(
-                                ToastKind::Warn,
-                                format!("目标文件仍被其他程序占用，请先关闭占用程序: {e}"),
-                            );
-                            continue;
+                        if let Some(task) = self.tasks.iter_mut().find(|t| t.id == id) {
+                            task.status = TaskStatus::PostProcessing("正在覆盖保存目标文件...".to_string());
+                            task.progress.stage_label = "正在后台覆盖保存...".to_string();
                         }
-                        match move_temp_file(&tmp, &target_path) {
-                            Ok(sz) => {
-                                cleanup_task_temp_dir(&save_dir, id);
-                                if let Some(task) = self.tasks.iter_mut().find(|t| t.id == id) {
-                                    task.output_path = Some(target_path);
-                                    task.status = TaskStatus::Completed;
-                                    task.completed_at = Some(Utc::now());
-                                    task.progress.percent = 100.0;
-                                    task.progress.downloaded_bytes = sz;
-                                    task.progress.total_bytes = Some(sz);
-                                    task.progress.stage_label = "已覆盖保存".to_string();
-                                }
-                                self.persist_queue_now();
-                                self.show_toast_kind(ToastKind::Success, "已成功覆盖保存目标文件");
-                            }
-                            Err(e) => {
-                                self.show_toast_kind(ToastKind::Error, format!("覆盖保存失败: {e}"));
-                            }
-                        }
+                        self.engine
+                            .resolve_locked_file(id, tmp, target_path, save_dir, true, "已覆盖保存");
                         continue;
                     }
 
@@ -1654,7 +1673,9 @@ impl WinYtdlpApp {
                 QueueAction::ConcurrencyChanged(limit) => {
                     self.engine.set_max_concurrent(limit);
                     self.saved_config.max_concurrent_downloads = limit;
-                    let _ = self.config.save();
+                    if !self.config_read_blocked {
+                        let _ = self.config.save();
+                    }
                 }
             }
         }
@@ -1691,33 +1712,12 @@ impl WinYtdlpApp {
             find_next_available_path(&target_path)
         };
 
-        match move_temp_file(&temp_path, &dest) {
-            Ok(file_size) => {
-                cleanup_task_temp_dir(&save_dir, id);
-                let mut updated = false;
-                if let Some(task) = self.tasks.iter_mut().find(|t| t.id == id) {
-                    updated = true;
-                    task.output_path = Some(dest.clone());
-                    task.status = TaskStatus::Completed;
-                    task.completed_at = Some(Utc::now());
-                    task.progress.percent = 100.0;
-                    task.progress.downloaded_bytes = file_size;
-                    task.progress.total_bytes = Some(file_size);
-                    task.progress.stage_label = "已另存为新文件".to_string();
-                }
-                if updated {
-                    self.persist_queue_now();
-                }
-                let name = dest
-                    .file_name()
-                    .map(|s| s.to_string_lossy().to_string())
-                    .unwrap_or_else(|| dest.display().to_string());
-                self.show_toast_kind(ToastKind::Success, format!("已另存为: {name}"));
-            }
-            Err(e) => {
-                self.show_toast_kind(ToastKind::Error, format!("另存为失败: {e}"));
-            }
+        if let Some(task) = self.tasks.iter_mut().find(|t| t.id == id) {
+            task.status = TaskStatus::PostProcessing("正在另存为目标文件...".to_string());
+            task.progress.stage_label = "正在后台写入目标文件...".to_string();
         }
+        self.engine
+            .resolve_locked_file(id, temp_path, dest, save_dir, false, "已另存为新文件");
     }
 
     fn has_unsaved_settings(&self) -> bool {
@@ -1738,6 +1738,7 @@ impl WinYtdlpApp {
             match act {
                 SettingsAction::SaveGlobalConfig => match self.config.save() {
                     Ok(()) => {
+                        self.config_read_blocked = false;
                         self.saved_config = self.config.clone();
                         self.engine.set_clipboard_monitor(self.saved_config.clipboard_monitor);
                         self.reset_probe_options_to_template();
@@ -1854,7 +1855,9 @@ impl WinYtdlpApp {
                 }
                 ToolboxAction::UpdateCustomYtdlp(path) => {
                     self.config.custom_ytdlp_path = path;
-                    let _ = self.config.save();
+                    if !self.config_read_blocked {
+                        let _ = self.config.save();
+                    }
                     self.engine.detect_binaries(
                         self.config.custom_ytdlp_path.clone(),
                         self.config.custom_ffmpeg_path.clone(),
@@ -1862,7 +1865,9 @@ impl WinYtdlpApp {
                 }
                 ToolboxAction::UpdateCustomFfmpeg(path) => {
                     self.config.custom_ffmpeg_path = path;
-                    let _ = self.config.save();
+                    if !self.config_read_blocked {
+                        let _ = self.config.save();
+                    }
                     self.engine.detect_binaries(
                         self.config.custom_ytdlp_path.clone(),
                         self.config.custom_ffmpeg_path.clone(),
@@ -1929,17 +1934,6 @@ fn update_title_from_output_path(task: &mut DownloadTask, path: &Path) {
     {
         task.title = stem.trim().to_string();
     }
-}
-
-fn move_temp_file(src: &Path, dst: &Path) -> std::io::Result<u64> {
-    if let Some(parent) = dst.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    if std::fs::rename(src, dst).is_err() {
-        std::fs::copy(src, dst)?;
-        let _ = std::fs::remove_file(src);
-    }
-    Ok(std::fs::metadata(dst)?.len())
 }
 
 fn reveal_in_explorer(path: &Path) {

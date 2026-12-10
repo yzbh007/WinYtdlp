@@ -1,5 +1,7 @@
 pub mod binary_mgr;
 pub mod downloader;
+pub(crate) mod enrich;
+pub(crate) mod http_client;
 pub mod prober;
 pub mod process_guard;
 
@@ -58,6 +60,13 @@ pub enum EngineEvent {
     TaskThumbnailUpdated {
         task_id: Uuid,
         thumbnail: String,
+    },
+    LockedFileResolved {
+        task_id: Uuid,
+        target_path: PathBuf,
+        temp_path: PathBuf,
+        stage_label: String,
+        result: Result<u64, String>,
     },
     Worker(WorkerEvent),
 }
@@ -282,7 +291,7 @@ pub struct EngineHandle {
     pending_logs: Arc<Mutex<HashMap<Uuid, VecDeque<String>>>>,
     repaint_ctx: Arc<Mutex<Option<egui::Context>>>,
     controls: Arc<Mutex<HashMap<Uuid, ActiveControl>>>,
-    task_locks: Arc<Mutex<HashMap<Uuid, Arc<tokio::sync::Mutex<()>>>>>,
+    task_locks: Arc<Mutex<HashMap<Uuid, std::sync::Weak<tokio::sync::Mutex<()>>>>>,
     run_seq: Arc<AtomicU64>,
     gate: Arc<ConcurrencyGate>,
     history: Arc<tokio::sync::OnceCell<Option<HistoryStore>>>,
@@ -291,6 +300,7 @@ pub struct EngineHandle {
     queue_write_lock: Arc<tokio::sync::Mutex<()>>,
     queue_writer_stop: Arc<AtomicBool>,
     clipboard_monitor: Arc<AtomicBool>,
+    clipboard_notify: Arc<Notify>,
     ignored_clipboard_text: Arc<Mutex<Option<String>>>,
     thumbnail_semaphore: Arc<tokio::sync::Semaphore>,
     validate_semaphore: Arc<tokio::sync::Semaphore>,
@@ -396,6 +406,7 @@ impl EngineHandle {
                 queue_write_lock,
                 queue_writer_stop,
                 clipboard_monitor: Arc::new(AtomicBool::new(false)),
+                clipboard_notify: Arc::new(Notify::new()),
                 ignored_clipboard_text: Arc::new(Mutex::new(None)),
                 thumbnail_semaphore: Arc::new(tokio::sync::Semaphore::new(4)),
                 validate_semaphore: Arc::new(tokio::sync::Semaphore::new(3)),
@@ -425,6 +436,9 @@ impl EngineHandle {
 
     pub fn set_clipboard_monitor(&self, enabled: bool) {
         self.clipboard_monitor.store(enabled, Ordering::SeqCst);
+        if enabled {
+            self.clipboard_notify.notify_one();
+        }
     }
 
     /// Resolve a single-entry thumbnail in the background for playlist items whose
@@ -502,7 +516,7 @@ impl EngineHandle {
             let Some(_op_guard) = this.acquire_ytdlp_op(None).await else {
                 return;
             };
-            if let Some(thumb) = prober::fetch_single_video_thumbnail_via_ytdlp(&url, &exe, &options).await
+            if let Some(thumb) = enrich::fetch_single_video_thumbnail_via_ytdlp(&url, &exe, &options).await
                 && !thumb.trim().is_empty()
             {
                 this.emit(EngineEvent::TaskThumbnailUpdated {
@@ -526,6 +540,18 @@ impl EngineHandle {
         self.runtime.spawn(async move {
             let mut state = ClipboardWatcherState::new(initial_enabled, initial_seq, initial_text);
             loop {
+                if !this.clipboard_monitor.load(Ordering::SeqCst) {
+                    let _ = state.on_tick(false, None);
+                    if let Ok(mut guard) = this.ignored_clipboard_text.lock() {
+                        *guard = None;
+                    }
+                    let notified = this.clipboard_notify.notified();
+                    tokio::pin!(notified);
+                    if !this.clipboard_monitor.load(Ordering::SeqCst) {
+                        notified.await;
+                    }
+                    continue;
+                }
                 tokio::time::sleep(std::time::Duration::from_millis(650)).await;
                 let enabled = this.clipboard_monitor.load(Ordering::SeqCst);
                 let current_seq = if enabled { clipboard_sequence_number() } else { None };
@@ -1060,9 +1086,14 @@ impl EngineHandle {
             .task_locks
             .lock()
             .map(|mut map| {
-                map.entry(task_id)
-                    .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
-                    .clone()
+                map.retain(|_, weak| weak.strong_count() > 0);
+                if let Some(existing) = map.get(&task_id).and_then(std::sync::Weak::upgrade) {
+                    existing
+                } else {
+                    let arc = Arc::new(tokio::sync::Mutex::new(()));
+                    map.insert(task_id, Arc::downgrade(&arc));
+                    arc
+                }
             })
             .unwrap_or_else(|_| Arc::new(tokio::sync::Mutex::new(())));
 
@@ -1073,43 +1104,25 @@ impl EngineHandle {
             // Serialize runs for the same task_id so a Resume can never overlap with a
             // still-terminating Pause/Cancel process tree touching the same files.
             let _task_guard = tokio::select! {
-                guard = task_lock.lock_owned() => guard,
-                _ = cancel_token.cancelled() => {
-                    this.gate.cancel_ticket(run_id);
-                    let was_paused = pause_flag.load(Ordering::SeqCst);
-                    this.emit(EngineEvent::Worker(WorkerEvent::Finished {
-                        task_id,
-                        final_path: None,
-                        file_size: None,
-                        error: None,
-                        was_paused,
-                        was_cancelled: !was_paused,
-                    }));
-                    if let Ok(mut map) = this.controls.lock()
-                        && map.get(&task_id).is_some_and(|c| c.run_id == run_id)
-                    {
-                        map.remove(&task_id);
-                    }
-                    return;
-                }
-            };
+                            guard = task_lock.lock_owned() => guard,
+                            _ = cancel_token.cancelled() => {
+                                this.gate.cancel_ticket(run_id);
+                                let was_paused = pause_flag.load(Ordering::SeqCst);
+            this.emit_worker_if_current(task_id, run_id, WorkerEvent::finished_stopped(task_id, None, was_paused));
+                                this.remove_control_if_current(task_id, run_id);
+                                return;
+                            }
+                        };
 
             let acquired = this.gate.acquire(run_id, &gate_notify, &cancel_token).await;
             if !acquired {
                 let was_paused = pause_flag.load(Ordering::SeqCst);
-                this.emit(EngineEvent::Worker(WorkerEvent::Finished {
+                this.emit_worker_if_current(
                     task_id,
-                    final_path: None,
-                    file_size: None,
-                    error: None,
-                    was_paused,
-                    was_cancelled: !was_paused,
-                }));
-                if let Ok(mut map) = this.controls.lock()
-                    && map.get(&task_id).is_some_and(|c| c.run_id == run_id)
-                {
-                    map.remove(&task_id);
-                }
+                    run_id,
+                    WorkerEvent::finished_stopped(task_id, None, was_paused),
+                );
+                this.remove_control_if_current(task_id, run_id);
                 return;
             }
 
@@ -1118,20 +1131,13 @@ impl EngineHandle {
                     Some(g) => Some(g),
                     None => {
                         let was_paused = pause_flag.load(Ordering::SeqCst);
-                        this.emit(EngineEvent::Worker(WorkerEvent::Finished {
+                        this.emit_worker_if_current(
                             task_id,
-                            final_path: None,
-                            file_size: None,
-                            error: None,
-                            was_paused,
-                            was_cancelled: !was_paused,
-                        }));
+                            run_id,
+                            WorkerEvent::finished_stopped(task_id, None, was_paused),
+                        );
                         this.gate.release();
-                        if let Ok(mut map) = this.controls.lock()
-                            && map.get(&task_id).is_some_and(|c| c.run_id == run_id)
-                        {
-                            map.remove(&task_id);
-                        }
+                        this.remove_control_if_current(task_id, run_id);
                         return;
                     }
                 }
@@ -1143,14 +1149,7 @@ impl EngineHandle {
             let relay_this = this.clone();
             let relay_handle = tokio::spawn(async move {
                 while let Some(ev) = wrx.recv().await {
-                    let is_current = relay_this
-                        .controls
-                        .lock()
-                        .ok()
-                        .is_none_or(|map| map.get(&task_id).is_none_or(|c| c.run_id == run_id));
-                    if is_current {
-                        relay_this.emit(EngineEvent::Worker(ev));
-                    }
+                    relay_this.emit_worker_if_current(task_id, run_id, ev);
                 }
             });
 
@@ -1172,11 +1171,7 @@ impl EngineHandle {
 
             let _ = relay_handle.await;
             this.gate.release();
-            if let Ok(mut map) = this.controls.lock()
-                && map.get(&task_id).is_some_and(|c| c.run_id == run_id)
-            {
-                map.remove(&task_id);
-            }
+            this.remove_control_if_current(task_id, run_id);
         });
     }
 
@@ -1200,6 +1195,70 @@ impl EngineHandle {
         }
     }
 
+    fn is_run_current(&self, task_id: Uuid, run_id: u64) -> bool {
+        self.controls
+            .lock()
+            .ok()
+            .is_none_or(|map| map.get(&task_id).is_none_or(|c| c.run_id == run_id))
+    }
+
+    fn emit_worker_if_current(&self, task_id: Uuid, run_id: u64, ev: WorkerEvent) {
+        if self.is_run_current(task_id, run_id) {
+            self.emit(EngineEvent::Worker(ev));
+        }
+    }
+
+    fn remove_control_if_current(&self, task_id: Uuid, run_id: u64) {
+        if let Ok(mut map) = self.controls.lock()
+            && map.get(&task_id).is_some_and(|c| c.run_id == run_id)
+        {
+            map.remove(&task_id);
+        }
+    }
+
+    pub fn resolve_locked_file(
+        &self,
+        task_id: Uuid,
+        temp_path: PathBuf,
+        target_path: PathBuf,
+        save_dir: PathBuf,
+        remove_existing: bool,
+        stage_label: impl Into<String>,
+    ) {
+        let this = self.clone();
+        let stage_label = stage_label.into();
+        self.runtime.spawn(async move {
+            let tmp_clone = temp_path.clone();
+            let dst_clone = target_path.clone();
+            let res = tokio::task::spawn_blocking(move || -> anyhow::Result<u64> {
+                if remove_existing && dst_clone.exists() {
+                    std::fs::remove_file(&dst_clone)?;
+                }
+                if let Some(parent) = dst_clone.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                if std::fs::rename(&tmp_clone, &dst_clone).is_err() {
+                    std::fs::copy(&tmp_clone, &dst_clone)?;
+                    let _ = std::fs::remove_file(&tmp_clone);
+                }
+                let sz = std::fs::metadata(&dst_clone)?.len();
+                downloader::cleanup_task_temp_dir(&save_dir, task_id);
+                Ok(sz)
+            })
+            .await
+            .map_err(|e| e.to_string())
+            .and_then(|inner| inner.map_err(|e| e.to_string()));
+
+            this.emit(EngineEvent::LockedFileResolved {
+                task_id,
+                target_path,
+                temp_path,
+                stage_label,
+                result: res,
+            });
+        });
+    }
+
     pub fn remove_task_and_cleanup(&self, task_id: Uuid, save_dir: PathBuf, extra_temp_paths: Vec<PathBuf>) {
         self.cancel_task(task_id);
         if let Ok(mut map) = self.latest_progress.lock() {
@@ -1208,17 +1267,24 @@ impl EngineHandle {
         if let Ok(mut map) = self.pending_logs.lock() {
             map.remove(&task_id);
         }
-        let task_lock = self.task_locks.lock().ok().and_then(|mut map| map.remove(&task_id));
+        let task_lock = self
+            .task_locks
+            .lock()
+            .ok()
+            .and_then(|mut map| map.remove(&task_id).and_then(|w| w.upgrade()));
         self.runtime.spawn(async move {
             if let Some(lock) = task_lock {
                 let _guard = lock.lock_owned().await;
             }
-            downloader::cleanup_task_temp_dir(&save_dir, task_id);
-            for path in extra_temp_paths {
-                if path.exists() {
-                    let _ = std::fs::remove_file(&path);
+            downloader::cleanup_task_temp_dir_async(save_dir, task_id).await;
+            let _ = tokio::task::spawn_blocking(move || {
+                for path in extra_temp_paths {
+                    if path.exists() {
+                        let _ = std::fs::remove_file(&path);
+                    }
                 }
-            }
+            })
+            .await;
         });
     }
 
@@ -1721,5 +1787,48 @@ mod tests {
         assert_eq!(log_map[&task_id].len(), 400);
         assert_eq!(log_map[&task_id].front().map(String::as_str), Some("line-50"));
         assert_eq!(log_map[&task_id].back().map(String::as_str), Some("line-449"));
+    }
+
+    #[test]
+    fn emit_worker_if_current_drops_stale_run_events() {
+        let (engine, mut rx) = EngineHandle::new(2).unwrap();
+        let task_id = Uuid::new_v4();
+        {
+            let mut map = engine.controls.lock().unwrap();
+            map.insert(
+                task_id,
+                ActiveControl {
+                    run_id: 2,
+                    cancel_token: CancellationToken::new(),
+                    pause_flag: Arc::new(AtomicBool::new(false)),
+                },
+            );
+        }
+        engine.emit_worker_if_current(
+            task_id,
+            1,
+            WorkerEvent::Finished {
+                task_id,
+                final_path: None,
+                file_size: None,
+                error: None,
+                was_paused: false,
+                was_cancelled: true,
+            },
+        );
+        assert!(rx.try_recv().is_err());
+        engine.emit_worker_if_current(
+            task_id,
+            2,
+            WorkerEvent::Finished {
+                task_id,
+                final_path: None,
+                file_size: None,
+                error: None,
+                was_paused: false,
+                was_cancelled: true,
+            },
+        );
+        assert!(rx.try_recv().is_ok());
     }
 }

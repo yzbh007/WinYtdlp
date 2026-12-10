@@ -1,13 +1,13 @@
 use futures_util::StreamExt;
-use reqwest::header::{CONTENT_LENGTH, CONTENT_RANGE, ETAG, IF_RANGE, LAST_MODIFIED, RANGE};
+use reqwest::header::{CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_RANGE, ETAG, IF_RANGE, LAST_MODIFIED, RANGE};
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, BufWriter};
 use tokio::process::Command;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -16,9 +16,10 @@ use uuid::Uuid;
 use crate::command_builder::build_download_args;
 use crate::config::{DownloadOptions, OverwriteMode};
 use crate::engine::binary_mgr::configure_subprocess;
-use crate::engine::prober::{format_ytdlp_primary_error, infer_filename_from_url};
+use crate::engine::http_client::{HttpClientProfile, shared_http_client};
+use crate::engine::prober::{extract_filename_from_disposition, format_ytdlp_primary_error, infer_filename_from_url};
 use crate::engine::process_guard::{ProcessJobGuard, attach_job_guard, mark_dir_hidden};
-use crate::models::{EngineKind, TaskProgress, TaskStatus};
+use crate::models::{CompletionOutcome, EngineKind, TaskProgress, TaskStatus};
 use crate::progress_parser::{ParsedLine, parse_ytdlp_line};
 
 /// Events sent from background workers to the GUI / scheduler.
@@ -50,6 +51,42 @@ pub enum WorkerEvent {
     },
 }
 
+impl WorkerEvent {
+    pub fn finished_ok(task_id: Uuid, final_path: Option<PathBuf>, file_size: Option<u64>) -> Self {
+        Self::Finished {
+            task_id,
+            final_path,
+            file_size,
+            error: None,
+            was_paused: false,
+            was_cancelled: false,
+        }
+    }
+    pub fn finished_err(task_id: Uuid, error: impl Into<String>) -> Self {
+        Self::finished_err_with_path(task_id, None, error)
+    }
+    pub fn finished_err_with_path(task_id: Uuid, final_path: Option<PathBuf>, error: impl Into<String>) -> Self {
+        Self::Finished {
+            task_id,
+            final_path,
+            file_size: None,
+            error: Some(error.into()),
+            was_paused: false,
+            was_cancelled: false,
+        }
+    }
+    pub fn finished_stopped(task_id: Uuid, final_path: Option<PathBuf>, was_paused: bool) -> Self {
+        Self::Finished {
+            task_id,
+            final_path,
+            file_size: None,
+            error: None,
+            was_paused,
+            was_cancelled: !was_paused,
+        }
+    }
+}
+
 pub struct DownloadJob {
     pub task_id: Uuid,
     pub url: String,
@@ -70,14 +107,7 @@ pub async fn run_download_job(job: DownloadJob, tx: mpsc::UnboundedSender<Worker
     });
 
     if let Err(e) = tokio::fs::create_dir_all(&job.options.save_dir).await {
-        let _ = tx.send(WorkerEvent::Finished {
-            task_id: job.task_id,
-            final_path: None,
-            file_size: None,
-            error: Some(format!("无法创建输出目录: {e}")),
-            was_paused: false,
-            was_cancelled: false,
-        });
+        let _ = tx.send(WorkerEvent::finished_err(job.task_id, format!("无法创建输出目录: {e}")));
         return;
     }
 
@@ -86,14 +116,10 @@ pub async fn run_download_job(job: DownloadJob, tx: mpsc::UnboundedSender<Worker
             if let Some(ytdlp_exe) = job.ytdlp_path.clone() {
                 run_ytdlp_process(&job, &ytdlp_exe, &tx).await;
             } else {
-                let _ = tx.send(WorkerEvent::Finished {
-                    task_id: job.task_id,
-                    final_path: None,
-                    file_size: None,
-                    error: Some("未找到 yt-dlp.exe，请先在【内核与环境】一键安装内核".to_string()),
-                    was_paused: false,
-                    was_cancelled: false,
-                });
+                let _ = tx.send(WorkerEvent::finished_err(
+                    job.task_id,
+                    "未找到 yt-dlp.exe，请先在【内核与环境】一键安装内核",
+                ));
             }
         }
         EngineKind::NativeHttp => {
@@ -326,6 +352,19 @@ pub fn cleanup_task_temp_dir(save_dir: &Path, task_id: Uuid) {
     }
 }
 
+pub async fn cleanup_task_temp_dir_async(save_dir: PathBuf, task_id: Uuid) {
+    let _ = tokio::task::spawn_blocking(move || cleanup_task_temp_dir(&save_dir, task_id)).await;
+}
+
+fn relative_path_preserving_subdirs(full_path: &Path, temp_dir: &Path) -> Option<PathBuf> {
+    full_path
+        .strip_prefix(temp_dir)
+        .ok()
+        .filter(|rel| !rel.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+        .or_else(|| full_path.file_name().map(PathBuf::from))
+}
+
 fn cleanup_partial_output_files(path: &Path) {
     let raw = path.to_string_lossy();
     for suffix in [".part", ".ytdl"] {
@@ -439,6 +478,233 @@ fn cleanup_owned_sidecars(sidecars: &[SidecarCandidate], temp_dir: &Path, run_st
     }
 }
 
+struct YtdlpOutputTracker {
+    task_id: Uuid,
+    is_live: bool,
+    save_dir: PathBuf,
+    temp_dir: PathBuf,
+    using_temp_dir: bool,
+    last_explicit_error: Option<String>,
+    last_fallback_error: Option<String>,
+    detected_output_path: Option<PathBuf>,
+    fallback_sidecar_path: Option<PathBuf>,
+    downloaded_sidecars: Vec<SidecarCandidate>,
+    tentative_output_path: Option<PathBuf>,
+    last_media_dest_path: Option<PathBuf>,
+    saw_video_remuxer: bool,
+    remux_dest_path: Option<PathBuf>,
+    saw_thumbnail_convertor: bool,
+    saw_media_download: bool,
+    current_dest_is_sidecar: bool,
+    was_already_downloaded: bool,
+    entered_postprocessing: bool,
+    stream_max_percent: f32,
+    stream_max_downloaded: u64,
+    last_progress_emit: Option<Instant>,
+}
+
+impl YtdlpOutputTracker {
+    fn new(task_id: Uuid, is_live: bool, save_dir: PathBuf, temp_dir: PathBuf, using_temp_dir: bool) -> Self {
+        Self {
+            task_id,
+            is_live,
+            save_dir,
+            temp_dir,
+            using_temp_dir,
+            last_explicit_error: None,
+            last_fallback_error: None,
+            detected_output_path: None,
+            fallback_sidecar_path: None,
+            downloaded_sidecars: Vec::new(),
+            tentative_output_path: None,
+            last_media_dest_path: None,
+            saw_video_remuxer: false,
+            remux_dest_path: None,
+            saw_thumbnail_convertor: false,
+            saw_media_download: false,
+            current_dest_is_sidecar: false,
+            was_already_downloaded: false,
+            entered_postprocessing: false,
+            stream_max_percent: 0.0,
+            stream_max_downloaded: 0,
+            last_progress_emit: None,
+        }
+    }
+
+    fn last_error_line(&self) -> Option<String> {
+        self.last_explicit_error
+            .clone()
+            .or_else(|| self.last_fallback_error.clone())
+    }
+
+    fn on_line(&mut self, is_err: bool, line: String, tx: &mpsc::UnboundedSender<WorkerEvent>) {
+        if is_err {
+            let trimmed = line.trim_start();
+            if trimmed.starts_with("ERROR:") {
+                self.last_explicit_error = Some(line.clone());
+            } else if line.to_ascii_lowercase().contains("error") {
+                self.last_fallback_error = Some(line.clone());
+            }
+        }
+        if line.starts_with("[VideoRemuxer]") {
+            self.saw_video_remuxer = true;
+            if let Some((_, dest)) = line.split_once("; Destination: ") {
+                self.remux_dest_path = Some(PathBuf::from(dest.trim().trim_matches('"')));
+            }
+        } else if line.starts_with("[ThumbnailsConvertor]") {
+            self.saw_thumbnail_convertor = true;
+        } else if let Some(merged) = line.strip_prefix("[Merger] Merging formats into ") {
+            let merged_path = PathBuf::from(merged.trim().trim_matches('"'));
+            self.last_media_dest_path = Some(merged_path);
+        }
+        match parse_ytdlp_line(&line) {
+            ParsedLine::Progress(mut progress) => {
+                if self.is_live {
+                    progress.stage_label = "正在录制直播流（实时流无总进度）".to_string();
+                }
+                if !self.current_dest_is_sidecar {
+                    self.saw_media_download = true;
+                }
+                // Keep per-stream progress monotonic so concurrent fragment workers (-N 4)
+                // and fluctuating total_bytes_estimate never make the bar jitter backward.
+                if let (Some(fi), Some(fc)) = (progress.fragment_index, progress.fragment_count)
+                    && fc > 1
+                    && fi < fc
+                    && progress.percent >= 99.9
+                {
+                    progress.percent = ((fi as f32 / fc as f32) * 100.0).clamp(0.0, 99.9);
+                }
+                if progress.percent < self.stream_max_percent {
+                    progress.percent = self.stream_max_percent;
+                } else {
+                    self.stream_max_percent = progress.percent;
+                }
+                if progress.downloaded_bytes < self.stream_max_downloaded {
+                    progress.downloaded_bytes = self.stream_max_downloaded;
+                } else {
+                    self.stream_max_downloaded = progress.downloaded_bytes;
+                }
+                if let Some(total) = progress.total_bytes
+                    && total < progress.downloaded_bytes
+                {
+                    progress.total_bytes = Some(progress.downloaded_bytes);
+                }
+                if progress.percent >= 99.9
+                    || self
+                        .last_progress_emit
+                        .is_none_or(|t| t.elapsed() >= Duration::from_millis(80))
+                {
+                    self.last_progress_emit = Some(Instant::now());
+                    let _ = tx.send(WorkerEvent::Progress {
+                        task_id: self.task_id,
+                        progress,
+                    });
+                }
+            }
+            ParsedLine::Stage(stage_label) => {
+                let _ = tx.send(WorkerEvent::Progress {
+                    task_id: self.task_id,
+                    progress: TaskProgress {
+                        percent: self.stream_max_percent,
+                        downloaded_bytes: self.stream_max_downloaded,
+                        stage_label,
+                        ..Default::default()
+                    },
+                });
+                let _ = tx.send(WorkerEvent::LogLine {
+                    task_id: self.task_id,
+                    line,
+                });
+            }
+            ParsedLine::PostProcessing(stage) => {
+                self.entered_postprocessing = true;
+                let _ = tx.send(WorkerEvent::StatusChanged {
+                    task_id: self.task_id,
+                    status: TaskStatus::PostProcessing(stage),
+                });
+                let _ = tx.send(WorkerEvent::LogLine {
+                    task_id: self.task_id,
+                    line,
+                });
+            }
+            ParsedLine::Destination(path) => {
+                // Starting a new output stream (e.g. audio after video): reset per-stream high-water marks.
+                self.stream_max_percent = 0.0;
+                self.stream_max_downloaded = 0;
+                self.last_progress_emit = None;
+                self.current_dest_is_sidecar = is_auxiliary_sidecar_path(&path);
+                if !self.current_dest_is_sidecar {
+                    self.last_media_dest_path = Some(path.clone());
+                }
+                let is_temp = self.using_temp_dir && path.starts_with(&self.temp_dir);
+                if self.current_dest_is_sidecar {
+                    let final_target = if is_temp {
+                        relative_path_preserving_subdirs(&path, &self.temp_dir).map(|rel| {
+                            let dst = self.save_dir.join(rel);
+                            let existed = dst.exists();
+                            (dst, existed)
+                        })
+                    } else {
+                        None
+                    };
+                    self.downloaded_sidecars.push(SidecarCandidate {
+                        actual_path: path.clone(),
+                        final_target,
+                    });
+                    if !is_temp {
+                        self.fallback_sidecar_path = Some(path);
+                    }
+                } else if !is_temp {
+                    self.detected_output_path = Some(path.clone());
+                    let _ = tx.send(WorkerEvent::OutputFile {
+                        task_id: self.task_id,
+                        path,
+                    });
+                } else if self.detected_output_path.is_none()
+                    && let Some(rel) = relative_path_preserving_subdirs(&path, &self.temp_dir)
+                {
+                    self.tentative_output_path = Some(self.save_dir.join(rel));
+                }
+                let _ = tx.send(WorkerEvent::LogLine {
+                    task_id: self.task_id,
+                    line,
+                });
+            }
+            ParsedLine::AlreadyDownloaded(path) => {
+                self.current_dest_is_sidecar = is_auxiliary_sidecar_path(&path);
+                if !self.current_dest_is_sidecar {
+                    self.last_media_dest_path = Some(path.clone());
+                }
+                let is_temp = self.using_temp_dir && path.starts_with(&self.temp_dir);
+                if !self.current_dest_is_sidecar {
+                    self.was_already_downloaded = true;
+                    if !is_temp {
+                        self.detected_output_path = Some(path.clone());
+                        let _ = tx.send(WorkerEvent::OutputFile {
+                            task_id: self.task_id,
+                            path,
+                        });
+                    }
+                } else if !is_temp {
+                    self.fallback_sidecar_path = Some(path);
+                }
+                let _ = tx.send(WorkerEvent::LogLine {
+                    task_id: self.task_id,
+                    line,
+                });
+            }
+            ParsedLine::Log(msg) => {
+                if !msg.is_empty() {
+                    let _ = tx.send(WorkerEvent::LogLine {
+                        task_id: self.task_id,
+                        line: msg,
+                    });
+                }
+            }
+        }
+    }
+}
+
 async fn run_ytdlp_once(
     job: &DownloadJob,
     ytdlp_exe: &Path,
@@ -484,14 +750,10 @@ async fn run_ytdlp_once(
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
-            let _ = tx.send(WorkerEvent::Finished {
-                task_id: job.task_id,
-                final_path: None,
-                file_size: None,
-                error: Some(format!("启动 yt-dlp.exe 失败: {e}")),
-                was_paused: false,
-                was_cancelled: false,
-            });
+            let _ = tx.send(WorkerEvent::finished_err(
+                job.task_id,
+                format!("启动 yt-dlp.exe 失败: {e}"),
+            ));
             return YtdlpRunOutcome::Finished;
         }
     };
@@ -543,190 +805,16 @@ async fn run_ytdlp_once(
     }
     drop(line_tx);
 
-    let mut last_error_line: Option<String> = None;
-    let mut detected_output_path: Option<PathBuf> = None;
-    let mut fallback_sidecar_path: Option<PathBuf> = None;
-    let mut downloaded_sidecars: Vec<SidecarCandidate> = Vec::new();
-    let mut tentative_output_path: Option<PathBuf> = None;
-    let mut last_media_dest_path: Option<PathBuf> = None;
-    let mut saw_video_remuxer = false;
-    let mut remux_dest_path: Option<PathBuf> = None;
-    let mut saw_thumbnail_convertor = false;
+    let mut tracker = YtdlpOutputTracker::new(
+        job.task_id,
+        job.is_live,
+        options.save_dir.clone(),
+        temp_dir.clone(),
+        using_temp_dir,
+    );
     let mut was_cancelled = false;
     let mut was_paused = false;
-    let saw_media_download = std::sync::atomic::AtomicBool::new(false);
-    let mut current_dest_is_sidecar = false;
-    let mut was_already_downloaded = false;
-    let entered_postprocessing = std::sync::atomic::AtomicBool::new(false);
-    let mut stream_max_percent: f32 = 0.0;
-    let stream_max_downloaded = std::sync::atomic::AtomicU64::new(0);
-    let mut last_progress_emit: Option<Instant> = None;
     let mut exit_status: Option<std::io::Result<std::process::ExitStatus>> = None;
-
-    let mut handle_line = |is_err: bool, line: String| {
-        if is_err && (line.contains("ERROR:") || line.to_ascii_lowercase().contains("error")) {
-            last_error_line = Some(line.clone());
-        }
-        if line.starts_with("[VideoRemuxer]") {
-            saw_video_remuxer = true;
-            if let Some((_, dest)) = line.split_once("; Destination: ") {
-                remux_dest_path = Some(PathBuf::from(dest.trim().trim_matches('"')));
-            }
-        } else if line.starts_with("[ThumbnailsConvertor]") {
-            saw_thumbnail_convertor = true;
-        } else if let Some(merged) = line.strip_prefix("[Merger] Merging formats into ") {
-            let merged_path = PathBuf::from(merged.trim().trim_matches('"'));
-            last_media_dest_path = Some(merged_path);
-        }
-        match parse_ytdlp_line(&line) {
-            ParsedLine::Progress(mut progress) => {
-                if job.is_live {
-                    progress.stage_label = "正在录制直播流（实时流无总进度）".to_string();
-                }
-                if !current_dest_is_sidecar {
-                    saw_media_download.store(true, Ordering::Relaxed);
-                }
-                // Keep per-stream progress monotonic so concurrent fragment workers (-N 4)
-                // and fluctuating total_bytes_estimate never make the bar jitter backward.
-                if let (Some(fi), Some(fc)) = (progress.fragment_index, progress.fragment_count)
-                    && fc > 1
-                    && fi < fc
-                    && progress.percent >= 99.9
-                {
-                    progress.percent = ((fi as f32 / fc as f32) * 100.0).clamp(0.0, 99.9);
-                }
-                if progress.percent < stream_max_percent {
-                    progress.percent = stream_max_percent;
-                } else {
-                    stream_max_percent = progress.percent;
-                }
-                let max_dl = stream_max_downloaded.load(Ordering::Relaxed);
-                if progress.downloaded_bytes < max_dl {
-                    progress.downloaded_bytes = max_dl;
-                } else {
-                    stream_max_downloaded.store(progress.downloaded_bytes, Ordering::Relaxed);
-                }
-                if let Some(total) = progress.total_bytes
-                    && total < progress.downloaded_bytes
-                {
-                    progress.total_bytes = Some(progress.downloaded_bytes);
-                }
-                if progress.percent >= 99.9
-                    || last_progress_emit.is_none_or(|t| t.elapsed() >= Duration::from_millis(80))
-                {
-                    last_progress_emit = Some(Instant::now());
-                    let _ = tx.send(WorkerEvent::Progress {
-                        task_id: job.task_id,
-                        progress,
-                    });
-                }
-            }
-            ParsedLine::Stage(stage_label) => {
-                let _ = tx.send(WorkerEvent::Progress {
-                    task_id: job.task_id,
-                    progress: TaskProgress {
-                        percent: stream_max_percent,
-                        downloaded_bytes: stream_max_downloaded.load(Ordering::Relaxed),
-                        total_bytes: None,
-                        speed_bytes_per_sec: None,
-                        eta_seconds: None,
-                        fragment_index: None,
-                        fragment_count: None,
-                        stage_label,
-                    },
-                });
-                let _ = tx.send(WorkerEvent::LogLine {
-                    task_id: job.task_id,
-                    line,
-                });
-            }
-            ParsedLine::PostProcessing(stage) => {
-                entered_postprocessing.store(true, Ordering::Relaxed);
-                let _ = tx.send(WorkerEvent::StatusChanged {
-                    task_id: job.task_id,
-                    status: TaskStatus::PostProcessing(stage),
-                });
-                let _ = tx.send(WorkerEvent::LogLine {
-                    task_id: job.task_id,
-                    line,
-                });
-            }
-            ParsedLine::Destination(path) => {
-                // Starting a new output stream (e.g. audio after video): reset per-stream high-water marks.
-                stream_max_percent = 0.0;
-                stream_max_downloaded.store(0, Ordering::Relaxed);
-                last_progress_emit = None;
-                current_dest_is_sidecar = is_auxiliary_sidecar_path(&path);
-                if !current_dest_is_sidecar {
-                    last_media_dest_path = Some(path.clone());
-                }
-                let is_temp = using_temp_dir && path.starts_with(&temp_dir);
-                if current_dest_is_sidecar {
-                    let final_target = if is_temp {
-                        path.file_name().map(|fname| {
-                            let dst = options.save_dir.join(fname);
-                            let existed = dst.exists();
-                            (dst, existed)
-                        })
-                    } else {
-                        None
-                    };
-                    downloaded_sidecars.push(SidecarCandidate {
-                        actual_path: path.clone(),
-                        final_target,
-                    });
-                    if !is_temp {
-                        fallback_sidecar_path = Some(path);
-                    }
-                } else if !is_temp {
-                    detected_output_path = Some(path.clone());
-                    let _ = tx.send(WorkerEvent::OutputFile {
-                        task_id: job.task_id,
-                        path,
-                    });
-                } else if detected_output_path.is_none()
-                    && let Some(fname) = path.file_name()
-                {
-                    tentative_output_path = Some(options.save_dir.join(fname));
-                }
-                let _ = tx.send(WorkerEvent::LogLine {
-                    task_id: job.task_id,
-                    line,
-                });
-            }
-            ParsedLine::AlreadyDownloaded(path) => {
-                current_dest_is_sidecar = is_auxiliary_sidecar_path(&path);
-                if !current_dest_is_sidecar {
-                    last_media_dest_path = Some(path.clone());
-                }
-                let is_temp = using_temp_dir && path.starts_with(&temp_dir);
-                if !current_dest_is_sidecar {
-                    was_already_downloaded = true;
-                    if !is_temp {
-                        detected_output_path = Some(path.clone());
-                        let _ = tx.send(WorkerEvent::OutputFile {
-                            task_id: job.task_id,
-                            path,
-                        });
-                    }
-                } else if !is_temp {
-                    fallback_sidecar_path = Some(path);
-                }
-                let _ = tx.send(WorkerEvent::LogLine {
-                    task_id: job.task_id,
-                    line,
-                });
-            }
-            ParsedLine::Log(msg) => {
-                if !msg.is_empty() {
-                    let _ = tx.send(WorkerEvent::LogLine {
-                        task_id: job.task_id,
-                        line: msg,
-                    });
-                }
-            }
-        }
-    };
 
     let mut live_poll_tick = tokio::time::interval(Duration::from_secs(1));
     live_poll_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -735,7 +823,7 @@ async fn run_ytdlp_once(
 
     loop {
         tokio::select! {
-            _ = live_poll_tick.tick(), if job.is_live && using_temp_dir && !entered_postprocessing.load(Ordering::Relaxed) => {
+            _ = live_poll_tick.tick(), if job.is_live && using_temp_dir && !tracker.entered_postprocessing => {
                 if let Some(bytes) = sum_temp_media_bytes(&temp_dir).await {
                     let now = tokio::time::Instant::now();
                     let elapsed = now.duration_since(last_live_poll_at).as_secs_f64();
@@ -746,21 +834,18 @@ async fn run_ytdlp_once(
                     };
                     last_live_poll_bytes = bytes;
                     last_live_poll_at = now;
-                    if bytes > stream_max_downloaded.load(Ordering::Relaxed) {
-                        stream_max_downloaded.store(bytes, Ordering::Relaxed);
+                    if bytes > tracker.stream_max_downloaded {
+                        tracker.stream_max_downloaded = bytes;
                     }
-                    saw_media_download.store(true, Ordering::Relaxed);
+                    tracker.saw_media_download = true;
                     let _ = tx.send(WorkerEvent::Progress {
                         task_id: job.task_id,
                         progress: TaskProgress {
                             percent: 0.0,
-                            downloaded_bytes: stream_max_downloaded.load(Ordering::Relaxed),
-                            total_bytes: None,
+                            downloaded_bytes: tracker.stream_max_downloaded,
                             speed_bytes_per_sec: speed,
-                            eta_seconds: None,
-                            fragment_index: None,
-                            fragment_count: None,
                             stage_label: "正在录制直播流（实时流无总进度）".to_string(),
+                            ..Default::default()
                         },
                     });
                 }
@@ -779,13 +864,13 @@ async fn run_ytdlp_once(
                 while let Ok(Some((is_err, line))) =
                     tokio::time::timeout_at(deadline, line_rx.recv()).await
                 {
-                    handle_line(is_err, line);
+                    tracker.on_line(is_err, line, tx);
                 }
                 break;
             }
             maybe_line = line_rx.recv() => {
                 match maybe_line {
-                    Some((is_err, line)) => handle_line(is_err, line),
+                    Some((is_err, line)) => tracker.on_line(is_err, line, tx),
                     None => break,
                 }
             }
@@ -798,9 +883,9 @@ async fn run_ytdlp_once(
     }
 
     if was_cancelled || was_paused {
-        if using_temp_dir && (was_cancelled || entered_postprocessing.load(Ordering::Relaxed)) {
-            cleanup_task_temp_dir(&options.save_dir, job.task_id);
-            if was_paused && entered_postprocessing.load(Ordering::Relaxed) {
+        if using_temp_dir && (was_cancelled || tracker.entered_postprocessing) {
+            cleanup_task_temp_dir_async(options.save_dir.clone(), job.task_id).await;
+            if was_paused && tracker.entered_postprocessing {
                 let _ = tx.send(WorkerEvent::LogLine {
                     task_id: job.task_id,
                     line: "[WinYtdlp] 后处理阶段暂停，已清理残缺临时文件以确保下次继续时正常完成".to_string(),
@@ -808,22 +893,23 @@ async fn run_ytdlp_once(
             }
         }
         if was_cancelled {
-            cleanup_owned_sidecars(&downloaded_sidecars, &temp_dir, run_started_at);
-            if let Some(ref p) = detected_output_path {
+            cleanup_owned_sidecars(&tracker.downloaded_sidecars, &temp_dir, run_started_at);
+            if let Some(ref p) = tracker.detected_output_path {
                 cleanup_partial_output_files(p);
             }
-            if let Some(ref p) = tentative_output_path {
+            if let Some(ref p) = tracker.tentative_output_path {
                 cleanup_partial_output_files(p);
             }
         }
-        let _ = tx.send(WorkerEvent::Finished {
-            task_id: job.task_id,
-            final_path: if was_cancelled { None } else { detected_output_path },
-            file_size: None,
-            error: None,
+        let _ = tx.send(WorkerEvent::finished_stopped(
+            job.task_id,
+            if was_cancelled {
+                None
+            } else {
+                tracker.detected_output_path
+            },
             was_paused,
-            was_cancelled,
-        });
+        ));
         return YtdlpRunOutcome::Finished;
     }
 
@@ -835,24 +921,24 @@ async fn run_ytdlp_once(
         Ok(status) if status.success() => {
             if allow_auto_rename
                 && options.overwrite_mode == OverwriteMode::AutoRename
-                && was_already_downloaded
-                && !saw_media_download.load(Ordering::Relaxed)
-                && let Some(existing_path) = detected_output_path
+                && tracker.was_already_downloaded
+                && !tracker.saw_media_download
+                && let Some(existing_path) = tracker.detected_output_path
             {
                 // Clean up only sidecar files newly created by this pre-rename pass so
                 // pre-existing user subtitles/thumbnails are never deleted.
-                cleanup_owned_sidecars(&downloaded_sidecars, &temp_dir, run_started_at);
+                cleanup_owned_sidecars(&tracker.downloaded_sidecars, &temp_dir, run_started_at);
                 return YtdlpRunOutcome::NeedsAutoRename(existing_path);
             }
 
-            if detected_output_path.is_none()
-                && let Some(tentative) = tentative_output_path
+            if tracker.detected_output_path.is_none()
+                && let Some(tentative) = tracker.tentative_output_path
                 && tentative.exists()
             {
-                detected_output_path = Some(tentative);
+                tracker.detected_output_path = Some(tentative);
             }
-            if detected_output_path.is_none() {
-                detected_output_path = fallback_sidecar_path;
+            if tracker.detected_output_path.is_none() {
+                tracker.detected_output_path = tracker.fallback_sidecar_path;
             }
 
             if job.is_live && (!archived_live_segs.is_empty() || desired_live_ext.is_some()) {
@@ -865,7 +951,7 @@ async fn run_ytdlp_once(
                     save_dir: &options.save_dir,
                     ffmpeg_path: job.ffmpeg_path.as_deref(),
                     archived_segs: &archived_live_segs,
-                    final_seg: detected_output_path.clone(),
+                    final_seg: tracker.detected_output_path.clone(),
                     desired_ext: desired_live_ext,
                     task_id: job.task_id,
                     tx,
@@ -873,35 +959,37 @@ async fn run_ytdlp_once(
                 })
                 .await
                 {
-                    detected_output_path = Some(merged);
+                    tracker.detected_output_path = Some(merged);
                 }
                 if job.cancel_token.is_cancelled() {
                     let paused_now = job.pause_flag.load(Ordering::SeqCst);
                     let cancelled_now = !paused_now;
                     if cancelled_now && using_temp_dir {
-                        cleanup_task_temp_dir(&options.save_dir, job.task_id);
+                        cleanup_task_temp_dir_async(options.save_dir.clone(), job.task_id).await;
                     }
-                    let _ = tx.send(WorkerEvent::Finished {
-                        task_id: job.task_id,
-                        final_path: if cancelled_now { None } else { detected_output_path },
-                        file_size: None,
-                        error: None,
-                        was_paused: paused_now,
-                        was_cancelled: cancelled_now,
-                    });
+                    let _ = tx.send(WorkerEvent::finished_stopped(
+                        job.task_id,
+                        if cancelled_now {
+                            None
+                        } else {
+                            tracker.detected_output_path
+                        },
+                        paused_now,
+                    ));
                     return YtdlpRunOutcome::Finished;
                 }
             }
 
             if using_temp_dir {
-                cleanup_task_temp_dir(&options.save_dir, job.task_id);
+                cleanup_task_temp_dir_async(options.save_dir.clone(), job.task_id).await;
             }
 
-            let file_size = detected_output_path
+            let file_size = tracker
+                .detected_output_path
                 .as_ref()
                 .and_then(|p| std::fs::metadata(p).ok())
                 .map(|m| m.len());
-            if was_already_downloaded && !saw_media_download.load(Ordering::Relaxed) {
+            if tracker.was_already_downloaded && !tracker.saw_media_download {
                 let _ = tx.send(WorkerEvent::Progress {
                     task_id: job.task_id,
                     progress: TaskProgress {
@@ -909,18 +997,16 @@ async fn run_ytdlp_once(
                         downloaded_bytes: file_size.unwrap_or(0),
                         total_bytes: file_size,
                         stage_label: "目标文件已存在（已跳过，未重复下载）".to_string(),
+                        outcome_kind: CompletionOutcome::SkippedExisting,
                         ..Default::default()
                     },
                 });
             }
-            let _ = tx.send(WorkerEvent::Finished {
-                task_id: job.task_id,
-                final_path: detected_output_path,
+            let _ = tx.send(WorkerEvent::finished_ok(
+                job.task_id,
+                tracker.detected_output_path,
                 file_size,
-                error: None,
-                was_paused: false,
-                was_cancelled: false,
-            });
+            ));
         }
         Ok(status) => {
             if job.is_live && using_temp_dir && !job.cancel_token.is_cancelled() {
@@ -952,49 +1038,36 @@ async fn run_ytdlp_once(
                     })
                     .await
                     {
-                        cleanup_task_temp_dir(&options.save_dir, job.task_id);
+                        cleanup_task_temp_dir_async(options.save_dir.clone(), job.task_id).await;
                         let file_size = std::fs::metadata(&rescued).ok().map(|m| m.len());
-                        let _ = tx.send(WorkerEvent::Finished {
-                            task_id: job.task_id,
-                            final_path: Some(rescued),
-                            file_size,
-                            error: None,
-                            was_paused: false,
-                            was_cancelled: false,
-                        });
+                        let _ = tx.send(WorkerEvent::finished_ok(job.task_id, Some(rescued), file_size));
                         return YtdlpRunOutcome::Finished;
                     }
                     if job.cancel_token.is_cancelled() {
                         let paused_now = job.pause_flag.load(Ordering::SeqCst);
                         let cancelled_now = !paused_now;
                         if cancelled_now {
-                            cleanup_task_temp_dir(&options.save_dir, job.task_id);
+                            cleanup_task_temp_dir_async(options.save_dir.clone(), job.task_id).await;
                         }
-                        let _ = tx.send(WorkerEvent::Finished {
-                            task_id: job.task_id,
-                            final_path: None,
-                            file_size: None,
-                            error: None,
-                            was_paused: paused_now,
-                            was_cancelled: cancelled_now,
-                        });
+                        let _ = tx.send(WorkerEvent::finished_stopped(job.task_id, None, paused_now));
                         return YtdlpRunOutcome::Finished;
                     }
                 }
             }
-            if saw_video_remuxer
+            let last_error_line = tracker.last_error_line();
+            if tracker.saw_video_remuxer
                 && last_error_line.as_deref().is_some_and(is_remux_conversion_error)
-                && let Some(src_path) = last_media_dest_path.as_deref()
+                && let Some(src_path) = tracker.last_media_dest_path.as_deref()
                 && let Some(rescued) = rescue_remux_failed_source(
                     src_path,
-                    remux_dest_path.as_deref(),
+                    tracker.remux_dest_path.as_deref(),
                     using_temp_dir.then_some(temp_dir.as_path()),
                     options,
                 )
                 .await
             {
                 if using_temp_dir {
-                    cleanup_task_temp_dir(&options.save_dir, job.task_id);
+                    cleanup_task_temp_dir_async(options.save_dir.clone(), job.task_id).await;
                 }
                 let file_size = std::fs::metadata(&rescued).ok().map(|m| m.len());
                 let _ = tx.send(WorkerEvent::LogLine {
@@ -1015,24 +1088,18 @@ async fn run_ytdlp_once(
                         downloaded_bytes: file_size.unwrap_or(0),
                         total_bytes: file_size,
                         stage_label: "转封装 MP4 失败，已保留原始母版文件".to_string(),
+                        outcome_kind: CompletionOutcome::PreservedMaster,
                         ..Default::default()
                     },
                 });
-                let _ = tx.send(WorkerEvent::Finished {
-                    task_id: job.task_id,
-                    final_path: Some(rescued),
-                    file_size,
-                    error: None,
-                    was_paused: false,
-                    was_cancelled: false,
-                });
+                let _ = tx.send(WorkerEvent::finished_ok(job.task_id, Some(rescued), file_size));
                 return YtdlpRunOutcome::Finished;
             }
-            if saw_thumbnail_convertor
+            if tracker.saw_thumbnail_convertor
                 && options.embed_thumbnail
                 && last_error_line.as_deref().is_some_and(is_thumbnail_convert_error)
             {
-                if let Some(src_path) = last_media_dest_path.as_deref()
+                if let Some(src_path) = tracker.last_media_dest_path.as_deref()
                     && let Some(rescued) = rescue_remux_failed_source(
                         src_path,
                         None,
@@ -1042,7 +1109,7 @@ async fn run_ytdlp_once(
                     .await
                 {
                     if using_temp_dir {
-                        cleanup_task_temp_dir(&options.save_dir, job.task_id);
+                        cleanup_task_temp_dir_async(options.save_dir.clone(), job.task_id).await;
                     }
                     let file_size = std::fs::metadata(&rescued).ok().map(|m| m.len());
                     let _ = tx.send(WorkerEvent::LogLine {
@@ -1056,14 +1123,7 @@ async fn run_ytdlp_once(
                         task_id: job.task_id,
                         path: rescued.clone(),
                     });
-                    let _ = tx.send(WorkerEvent::Finished {
-                        task_id: job.task_id,
-                        final_path: Some(rescued),
-                        file_size,
-                        error: None,
-                        was_paused: false,
-                        was_cancelled: false,
-                    });
+                    let _ = tx.send(WorkerEvent::finished_ok(job.task_id, Some(rescued), file_size));
                     return YtdlpRunOutcome::Finished;
                 }
                 if allow_thumbnail_fallback {
@@ -1073,24 +1133,18 @@ async fn run_ytdlp_once(
             let err_msg = last_error_line
                 .map(|line| format_ytdlp_primary_error(&line, &line))
                 .unwrap_or_else(|| format!("yt-dlp 异常退出 (code: {:?})", status.code()));
-            let _ = tx.send(WorkerEvent::Finished {
-                task_id: job.task_id,
-                final_path: detected_output_path.filter(|p| p.exists()),
-                file_size: None,
-                error: Some(err_msg),
-                was_paused: false,
-                was_cancelled: false,
-            });
+            let _ = tx.send(WorkerEvent::finished_err_with_path(
+                job.task_id,
+                tracker.detected_output_path.filter(|p| p.exists()),
+                err_msg,
+            ));
         }
         Err(e) => {
-            let _ = tx.send(WorkerEvent::Finished {
-                task_id: job.task_id,
-                final_path: detected_output_path.filter(|p| p.exists()),
-                file_size: None,
-                error: Some(format!("等待进程结束失败: {e}")),
-                was_paused: false,
-                was_cancelled: false,
-            });
+            let _ = tx.send(WorkerEvent::finished_err_with_path(
+                job.task_id,
+                tracker.detected_output_path.filter(|p| p.exists()),
+                format!("等待进程结束失败: {e}"),
+            ));
         }
     }
     YtdlpRunOutcome::Finished
@@ -1140,11 +1194,40 @@ fn parse_native_http_max_retries(raw: &str) -> u32 {
     }
 }
 
-async fn run_native_http(job: &DownloadJob, tx: &mpsc::UnboundedSender<WorkerEvent>) {
-    let filename = infer_filename_from_url(&job.url);
-    let raw_target = job.options.save_dir.join(&filename);
+struct SlidingSpeedWindow {
+    samples: VecDeque<(Instant, u64)>,
+    window: Duration,
+}
 
-    let _reserved_guard = match acquire_output_path(&raw_target, job.options.overwrite_mode) {
+impl SlidingSpeedWindow {
+    fn new(window: Duration, initial_at: Instant, initial_bytes: u64) -> Self {
+        let mut samples = VecDeque::with_capacity(32);
+        samples.push_back((initial_at, initial_bytes));
+        Self { samples, window }
+    }
+
+    fn record_and_rate(&mut self, now: Instant, bytes: u64) -> f64 {
+        self.samples.push_back((now, bytes));
+        while self.samples.len() > 2
+            && let Some((next_t, _)) = self.samples.get(1)
+            && now.duration_since(*next_t) >= self.window
+        {
+            self.samples.pop_front();
+        }
+        let Some(&(base_t, base_b)) = self.samples.front() else {
+            return 0.0;
+        };
+        let elapsed = now.duration_since(base_t).as_secs_f64().max(0.05);
+        bytes.saturating_sub(base_b) as f64 / elapsed
+    }
+}
+
+async fn run_native_http(job: &DownloadJob, tx: &mpsc::UnboundedSender<WorkerEvent>) {
+    let url_filename = infer_filename_from_url(&job.url);
+    let mut active_filename = url_filename.clone();
+    let raw_target = job.options.save_dir.join(&active_filename);
+
+    let mut reserved_guard = match acquire_output_path(&raw_target, job.options.overwrite_mode) {
         PathReservation::SkipExisting(existing) => {
             let size = std::fs::metadata(&existing).ok().map(|m| m.len());
             let _ = tx.send(WorkerEvent::OutputFile {
@@ -1162,84 +1245,38 @@ async fn run_native_http(job: &DownloadJob, tx: &mpsc::UnboundedSender<WorkerEve
                     downloaded_bytes: size.unwrap_or(0),
                     total_bytes: size,
                     stage_label: "目标文件已存在（已跳过，未重复下载）".to_string(),
+                    outcome_kind: CompletionOutcome::SkippedExisting,
                     ..Default::default()
                 },
             });
-            let _ = tx.send(WorkerEvent::Finished {
-                task_id: job.task_id,
-                final_path: Some(existing),
-                file_size: size,
-                error: None,
-                was_paused: false,
-                was_cancelled: false,
-            });
+            let _ = tx.send(WorkerEvent::finished_ok(job.task_id, Some(existing), size));
             return;
         }
-        PathReservation::Reserved(guard) => guard,
+        PathReservation::Reserved(guard) => Some(guard),
     };
-    let final_path = _reserved_guard.0.clone();
-    if final_path != raw_target {
-        let _ = tx.send(WorkerEvent::LogLine {
-            task_id: job.task_id,
-            line: format!("[NativeHTTP] 检测到同名冲突，自动重命名为: {}", final_path.display()),
-        });
-    }
+    let mut final_path = reserved_guard
+        .as_ref()
+        .map(|g| g.0.clone())
+        .unwrap_or_else(|| raw_target.clone());
+    let mut announced_output = false;
 
     let temp_root = job.options.save_dir.join(TEMP_ROOT_NAME);
     let temp_dir = task_temp_dir(&job.options.save_dir, job.task_id);
     if let Err(e) = tokio::fs::create_dir_all(&temp_dir).await {
-        let _ = tx.send(WorkerEvent::Finished {
-            task_id: job.task_id,
-            final_path: None,
-            file_size: None,
-            error: Some(format!("创建临时目录失败: {e}")),
-            was_paused: false,
-            was_cancelled: false,
-        });
+        let _ = tx.send(WorkerEvent::finished_err(job.task_id, format!("创建临时目录失败: {e}")));
         return;
     }
     mark_dir_hidden(&temp_root);
-    let part_path = temp_dir.join(format!("{filename}.part"));
+    let part_path = temp_dir.join(format!("{url_filename}.part"));
     let meta_path = temp_dir.join("part.meta.json");
 
-    let _ = tx.send(WorkerEvent::OutputFile {
-        task_id: job.task_id,
-        path: final_path.clone(),
-    });
-
-    let mut builder = reqwest::Client::builder()
-        .user_agent("WinYtdlp/0.1 (Windows; Rust)")
-        .connect_timeout(Duration::from_secs(15))
-        .read_timeout(Duration::from_secs(30));
-    let proxy_raw = job.options.proxy.trim();
-    if !proxy_raw.is_empty() {
-        match reqwest::Proxy::all(proxy_raw) {
-            Ok(proxy) => builder = builder.proxy(proxy),
-            Err(e) => {
-                let _ = tx.send(WorkerEvent::Finished {
-                    task_id: job.task_id,
-                    final_path: None,
-                    file_size: None,
-                    error: Some(format!("代理配置无效 ({proxy_raw}): {e}")),
-                    was_paused: false,
-                    was_cancelled: false,
-                });
-                return;
-            }
-        }
-    }
-
-    let client = match builder.build() {
+    let client = match shared_http_client(Some(&job.options.proxy), HttpClientProfile::StreamingDownload) {
         Ok(c) => c,
         Err(e) => {
-            let _ = tx.send(WorkerEvent::Finished {
-                task_id: job.task_id,
-                final_path: None,
-                file_size: None,
-                error: Some(format!("创建 HTTP 客户端失败: {e}")),
-                was_paused: false,
-                was_cancelled: false,
-            });
+            let _ = tx.send(WorkerEvent::finished_err(
+                job.task_id,
+                format!("代理配置无效或创建 HTTP 客户端失败: {e}"),
+            ));
             return;
         }
     };
@@ -1247,20 +1284,18 @@ async fn run_native_http(job: &DownloadJob, tx: &mpsc::UnboundedSender<WorkerEve
     let max_retries = parse_native_http_max_retries(&job.options.retries);
     let mut attempt: u32 = 0;
 
-    let emit_cancelled = |pause_flag: &AtomicBool| {
+    async fn emit_native_http_cancelled(
+        task_id: Uuid,
+        save_dir: &Path,
+        pause_flag: &AtomicBool,
+        tx: &mpsc::UnboundedSender<WorkerEvent>,
+    ) {
         let was_paused = pause_flag.load(Ordering::SeqCst);
         if !was_paused {
-            cleanup_task_temp_dir(&job.options.save_dir, job.task_id);
+            cleanup_task_temp_dir_async(save_dir.to_path_buf(), task_id).await;
         }
-        let _ = tx.send(WorkerEvent::Finished {
-            task_id: job.task_id,
-            final_path: None,
-            file_size: None,
-            error: None,
-            was_paused,
-            was_cancelled: !was_paused,
-        });
-    };
+        let _ = tx.send(WorkerEvent::finished_stopped(task_id, None, was_paused));
+    }
 
     let (final_downloaded, final_total_bytes) = 'attempt: loop {
         let saved_meta: Option<NativePartMeta> = tokio::fs::read_to_string(&meta_path)
@@ -1290,7 +1325,7 @@ async fn run_native_http(job: &DownloadJob, tx: &mpsc::UnboundedSender<WorkerEve
 
         let send_res = tokio::select! {
             _ = job.cancel_token.cancelled() => {
-                emit_cancelled(&job.pause_flag);
+                emit_native_http_cancelled(job.task_id, &job.options.save_dir, &job.pause_flag, tx).await;
                 return;
             }
             res = req.send() => res,
@@ -1309,21 +1344,14 @@ async fn run_native_http(job: &DownloadJob, tx: &mpsc::UnboundedSender<WorkerEve
                     });
                     tokio::select! {
                         _ = job.cancel_token.cancelled() => {
-                            emit_cancelled(&job.pause_flag);
+                            emit_native_http_cancelled(job.task_id, &job.options.save_dir, &job.pause_flag, tx).await;
                             return;
                         }
                         _ = tokio::time::sleep(Duration::from_secs(1)) => {}
                     }
                     continue 'attempt;
                 }
-                let _ = tx.send(WorkerEvent::Finished {
-                    task_id: job.task_id,
-                    final_path: None,
-                    file_size: None,
-                    error: Some(format!("HTTP 请求失败: {e}")),
-                    was_paused: false,
-                    was_cancelled: false,
-                });
+                let _ = tx.send(WorkerEvent::finished_err(job.task_id, format!("HTTP 请求失败: {e}")));
                 return;
             }
         };
@@ -1343,7 +1371,7 @@ async fn run_native_http(job: &DownloadJob, tx: &mpsc::UnboundedSender<WorkerEve
             });
             let retry_res = tokio::select! {
                 _ = job.cancel_token.cancelled() => {
-                    emit_cancelled(&job.pause_flag);
+                    emit_native_http_cancelled(job.task_id, &job.options.save_dir, &job.pause_flag, tx).await;
                     return;
                 }
                 res = client.get(&job.url).send() => res,
@@ -1351,29 +1379,78 @@ async fn run_native_http(job: &DownloadJob, tx: &mpsc::UnboundedSender<WorkerEve
             resp = match retry_res {
                 Ok(r) => r,
                 Err(e) => {
-                    let _ = tx.send(WorkerEvent::Finished {
-                        task_id: job.task_id,
-                        final_path: None,
-                        file_size: None,
-                        error: Some(format!("HTTP 重试请求失败: {e}")),
-                        was_paused: false,
-                        was_cancelled: false,
-                    });
+                    let _ = tx.send(WorkerEvent::finished_err(
+                        job.task_id,
+                        format!("HTTP 重试请求失败: {e}"),
+                    ));
                     return;
                 }
             };
         }
 
         if !resp.status().is_success() {
-            let _ = tx.send(WorkerEvent::Finished {
-                task_id: job.task_id,
-                final_path: None,
-                file_size: None,
-                error: Some(format!("服务器返回 HTTP {}", resp.status())),
-                was_paused: false,
-                was_cancelled: false,
-            });
+            let _ = tx.send(WorkerEvent::finished_err(
+                job.task_id,
+                format!("服务器返回 HTTP {}", resp.status()),
+            ));
             return;
+        }
+
+        if !announced_output {
+            if let Some(disp_name) = resp
+                .headers()
+                .get(CONTENT_DISPOSITION)
+                .and_then(|v| v.to_str().ok())
+                .and_then(extract_filename_from_disposition)
+                && disp_name != active_filename
+            {
+                active_filename = disp_name;
+                let disp_raw_target = job.options.save_dir.join(&active_filename);
+                drop(reserved_guard.take());
+                match acquire_output_path(&disp_raw_target, job.options.overwrite_mode) {
+                    PathReservation::SkipExisting(existing) => {
+                        drop(resp);
+                        cleanup_task_temp_dir_async(job.options.save_dir.clone(), job.task_id).await;
+                        let size = std::fs::metadata(&existing).ok().map(|m| m.len());
+                        let _ = tx.send(WorkerEvent::OutputFile {
+                            task_id: job.task_id,
+                            path: existing.clone(),
+                        });
+                        let _ = tx.send(WorkerEvent::LogLine {
+                            task_id: job.task_id,
+                            line: format!("[NativeHTTP] 文件已存在，跳过下载: {}", existing.display()),
+                        });
+                        let _ = tx.send(WorkerEvent::Progress {
+                            task_id: job.task_id,
+                            progress: TaskProgress {
+                                percent: 100.0,
+                                downloaded_bytes: size.unwrap_or(0),
+                                total_bytes: size,
+                                stage_label: "目标文件已存在（已跳过，未重复下载）".to_string(),
+                                outcome_kind: CompletionOutcome::SkippedExisting,
+                                ..Default::default()
+                            },
+                        });
+                        let _ = tx.send(WorkerEvent::finished_ok(job.task_id, Some(existing), size));
+                        return;
+                    }
+                    PathReservation::Reserved(guard) => {
+                        final_path = guard.0.clone();
+                        reserved_guard = Some(guard);
+                    }
+                }
+            }
+            if final_path != job.options.save_dir.join(&active_filename) {
+                let _ = tx.send(WorkerEvent::LogLine {
+                    task_id: job.task_id,
+                    line: format!("[NativeHTTP] 检测到同名冲突，自动重命名为: {}", final_path.display()),
+                });
+            }
+            let _ = tx.send(WorkerEvent::OutputFile {
+                task_id: job.task_id,
+                path: final_path.clone(),
+            });
+            announced_output = true;
         }
 
         let resumed = resp.status() == reqwest::StatusCode::PARTIAL_CONTENT;
@@ -1413,7 +1490,7 @@ async fn run_native_http(job: &DownloadJob, tx: &mpsc::UnboundedSender<WorkerEve
         }
 
         let mut downloaded = if resumed { existing_len } else { 0 };
-        let mut file = match if resumed {
+        let raw_file = match if resumed {
             tokio::fs::OpenOptions::new()
                 .create(true)
                 .append(true)
@@ -1424,17 +1501,11 @@ async fn run_native_http(job: &DownloadJob, tx: &mpsc::UnboundedSender<WorkerEve
         } {
             Ok(f) => f,
             Err(e) => {
-                let _ = tx.send(WorkerEvent::Finished {
-                    task_id: job.task_id,
-                    final_path: None,
-                    file_size: None,
-                    error: Some(format!("打开临时文件失败: {e}")),
-                    was_paused: false,
-                    was_cancelled: false,
-                });
+                let _ = tx.send(WorkerEvent::finished_err(job.task_id, format!("打开临时文件失败: {e}")));
                 return;
             }
         };
+        let mut file = BufWriter::with_capacity(1024 * 1024, raw_file);
 
         if attempt == 0 {
             let _ = tx.send(WorkerEvent::LogLine {
@@ -1448,8 +1519,7 @@ async fn run_native_http(job: &DownloadJob, tx: &mpsc::UnboundedSender<WorkerEve
         }
 
         let mut stream = resp.bytes_stream();
-        let start_time = Instant::now();
-        let start_bytes = downloaded;
+        let mut speed_window = SlidingSpeedWindow::new(Duration::from_secs(3), Instant::now(), downloaded);
         let mut last_emit = Instant::now();
         let mut stream_err: Option<String> = None;
 
@@ -1461,28 +1531,20 @@ async fn run_native_http(job: &DownloadJob, tx: &mpsc::UnboundedSender<WorkerEve
                         let _ = file.flush().await;
                     }
                     drop(file);
-                    emit_cancelled(&job.pause_flag);
+                    emit_native_http_cancelled(job.task_id, &job.options.save_dir, &job.pause_flag, tx).await;
                     return;
                 }
                 next_chunk = stream.next() => {
                     match next_chunk {
                         Some(Ok(bytes)) => {
                             if let Err(e) = file.write_all(&bytes).await {
-                                let _ = tx.send(WorkerEvent::Finished {
-                                    task_id: job.task_id,
-                                    final_path: None,
-                                    file_size: None,
-                                    error: Some(format!("写入磁盘失败: {e}")),
-                                    was_paused: false,
-                                    was_cancelled: false,
-                                });
+                                let _ = tx.send(WorkerEvent::finished_err(job.task_id, format!("写入磁盘失败: {e}")));
                                 return;
                             }
                             downloaded += bytes.len() as u64;
                             if last_emit.elapsed().as_millis() >= 150 {
                                 last_emit = Instant::now();
-                                let elapsed = start_time.elapsed().as_secs_f64().max(0.05);
-                                let speed = (downloaded.saturating_sub(start_bytes)) as f64 / elapsed;
+                                let speed = speed_window.record_and_rate(last_emit, downloaded);
                                 let percent = total_bytes
                                     .map(|t| ((downloaded as f64 / t.max(1) as f64) * 100.0) as f32)
                                     .unwrap_or(0.0)
@@ -1502,9 +1564,8 @@ async fn run_native_http(job: &DownloadJob, tx: &mpsc::UnboundedSender<WorkerEve
                                         total_bytes,
                                         speed_bytes_per_sec: Some(speed),
                                         eta_seconds,
-                                        fragment_index: None,
-                                        fragment_count: None,
                                         stage_label: "Rust 原生 HTTP 流式传输".to_string(),
+                                        ..Default::default()
                                     },
                                 });
                             }
@@ -1533,21 +1594,17 @@ async fn run_native_http(job: &DownloadJob, tx: &mpsc::UnboundedSender<WorkerEve
                 });
                 tokio::select! {
                     _ = job.cancel_token.cancelled() => {
-                        emit_cancelled(&job.pause_flag);
+                        emit_native_http_cancelled(job.task_id, &job.options.save_dir, &job.pause_flag, tx).await;
                         return;
                     }
                     _ = tokio::time::sleep(Duration::from_secs(1)) => {}
                 }
                 continue 'attempt;
             }
-            let _ = tx.send(WorkerEvent::Finished {
-                task_id: job.task_id,
-                final_path: None,
-                file_size: None,
-                error: Some(format!("流式读取中断: {err_str}")),
-                was_paused: false,
-                was_cancelled: false,
-            });
+            let _ = tx.send(WorkerEvent::finished_err(
+                job.task_id,
+                format!("流式读取中断: {err_str}"),
+            ));
             return;
         }
 
@@ -1564,23 +1621,17 @@ async fn run_native_http(job: &DownloadJob, tx: &mpsc::UnboundedSender<WorkerEve
                 });
                 tokio::select! {
                     _ = job.cancel_token.cancelled() => {
-                        emit_cancelled(&job.pause_flag);
+                        emit_native_http_cancelled(job.task_id, &job.options.save_dir, &job.pause_flag, tx).await;
                         return;
                     }
                     _ = tokio::time::sleep(Duration::from_secs(1)) => {}
                 }
                 continue 'attempt;
             }
-            let _ = tx.send(WorkerEvent::Finished {
-                task_id: job.task_id,
-                final_path: None,
-                file_size: None,
-                error: Some(format!(
-                    "下载未完成：服务器提前断开连接（已接收 {downloaded} / {total} 字节）"
-                )),
-                was_paused: false,
-                was_cancelled: false,
-            });
+            let _ = tx.send(WorkerEvent::finished_err(
+                job.task_id,
+                format!("下载未完成：服务器提前断开连接（已接收 {downloaded} / {total} 字节）"),
+            ));
             return;
         }
 
@@ -1591,17 +1642,13 @@ async fn run_native_http(job: &DownloadJob, tx: &mpsc::UnboundedSender<WorkerEve
         let _ = tokio::fs::remove_file(&final_path).await;
     }
     if let Err(e) = tokio::fs::rename(&part_path, &final_path).await {
-        let _ = tx.send(WorkerEvent::Finished {
-            task_id: job.task_id,
-            final_path: None,
-            file_size: None,
-            error: Some(format!("重命名输出文件失败: {e}")),
-            was_paused: false,
-            was_cancelled: false,
-        });
+        let _ = tx.send(WorkerEvent::finished_err(
+            job.task_id,
+            format!("重命名输出文件失败: {e}"),
+        ));
         return;
     }
-    cleanup_task_temp_dir(&job.options.save_dir, job.task_id);
+    cleanup_task_temp_dir_async(job.options.save_dir.clone(), job.task_id).await;
 
     let _ = tx.send(WorkerEvent::Progress {
         task_id: job.task_id,
@@ -1611,19 +1658,15 @@ async fn run_native_http(job: &DownloadJob, tx: &mpsc::UnboundedSender<WorkerEve
             total_bytes: final_total_bytes.or(Some(final_downloaded)),
             speed_bytes_per_sec: None,
             eta_seconds: Some(0),
-            fragment_index: None,
-            fragment_count: None,
             stage_label: "下载完成".to_string(),
+            ..Default::default()
         },
     });
-    let _ = tx.send(WorkerEvent::Finished {
-        task_id: job.task_id,
-        final_path: Some(final_path),
-        file_size: Some(final_downloaded),
-        error: None,
-        was_paused: false,
-        was_cancelled: false,
-    });
+    let _ = tx.send(WorkerEvent::finished_ok(
+        job.task_id,
+        Some(final_path),
+        Some(final_downloaded),
+    ));
 }
 
 /// Rewrite live-stream `yt-dlp` arguments so recording uses a crash-safe streaming container
@@ -1961,8 +2004,13 @@ async fn rescue_remux_failed_source(
         return Some(src_path.to_path_buf());
     }
 
-    let fname = src_path.file_name()?;
-    let mut target_out = options.save_dir.join(fname);
+    let rel = temp_dir
+        .and_then(|dir| relative_path_preserving_subdirs(src_path, dir))
+        .or_else(|| src_path.file_name().map(PathBuf::from))?;
+    let mut target_out = options.save_dir.join(rel);
+    if let Some(parent) = target_out.parent() {
+        let _ = tokio::fs::create_dir_all(parent).await;
+    }
     let _guard = if target_out.exists() {
         if options.overwrite_mode == OverwriteMode::ForceOverwrite {
             let _ = tokio::fs::remove_file(&target_out).await;
@@ -2605,5 +2653,147 @@ mod tests {
         assert!(error.is_none(), "unexpected error: {error:?}");
         assert_eq!(std::fs::read(final_path.unwrap()).unwrap(), payload);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn preserves_subdirectories_and_computes_sliding_window_speed() {
+        let temp_dir = Path::new(r"C:\dl\.winytdlp_tmp\task1");
+        let nested = Path::new(r"C:\dl\.winytdlp_tmp\task1\AuthorA\video.mp4");
+        assert_eq!(
+            relative_path_preserving_subdirs(nested, temp_dir),
+            Some(PathBuf::from(r"AuthorA\video.mp4"))
+        );
+
+        let t0 = Instant::now();
+        let mut win = SlidingSpeedWindow::new(Duration::from_secs(2), t0, 0);
+        let r1 = win.record_and_rate(t0 + Duration::from_secs(1), 10_000_000);
+        assert!((r1 - 10_000_000.0).abs() < 1000.0);
+        let _ = win.record_and_rate(t0 + Duration::from_secs(2), 10_000_000);
+        let r3 = win.record_and_rate(t0 + Duration::from_secs(4), 10_000_000);
+        assert!(r3 < 1.0, "expected stalled sliding speed ~0, got {r3}");
+    }
+
+    #[tokio::test]
+    async fn native_http_uses_content_disposition_filename_for_final_output() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let payload = b"hello-content-disposition";
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut req_buf = [0u8; 1024];
+            let _ = sock.read(&mut req_buf).await.unwrap();
+            let hdr = format!(
+                "HTTP/1.1 200 OK\r\nContent-Disposition: attachment; filename*=UTF-8''%E6%B5%8B%E8%AF%95%E8%A7%86%E9%A2%91.mp4\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                payload.len()
+            );
+            sock.write_all(hdr.as_bytes()).await.unwrap();
+            sock.write_all(payload).await.unwrap();
+            let _ = sock.shutdown().await;
+        });
+
+        let root = std::env::temp_dir().join(format!("winytdlp_disp_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let task_id = Uuid::new_v4();
+        let opts = DownloadOptions {
+            save_dir: root.clone(),
+            retries: "0".to_string(),
+            ..Default::default()
+        };
+        let job = DownloadJob {
+            task_id,
+            url: format!("http://{addr}/raw_download"),
+            options: opts,
+            engine_kind: EngineKind::NativeHttp,
+            ytdlp_path: None,
+            ffmpeg_path: None,
+            is_live: false,
+            cancel_token: CancellationToken::new(),
+            pause_flag: Arc::new(AtomicBool::new(false)),
+        };
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        run_native_http(&job, &tx).await;
+        drop(tx);
+        server.await.unwrap();
+
+        let mut finished = None;
+        while let Some(ev) = rx.recv().await {
+            if let WorkerEvent::Finished { final_path, error, .. } = ev {
+                finished = Some((final_path, error));
+            }
+        }
+        let (final_path, error) = finished.expect("finished event");
+        assert!(error.is_none(), "unexpected error: {error:?}");
+        assert_eq!(final_path.as_deref(), Some(root.join("测试视频.mp4").as_path()));
+        assert_eq!(std::fs::read(root.join("测试视频.mp4")).unwrap(), payload);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ytdlp_output_tracker_handles_multistream_errors_and_subdirs() {
+        let task_id = Uuid::new_v4();
+        let save_dir = PathBuf::from(r"C:\dl");
+        let temp_dir = task_temp_dir(&save_dir, task_id);
+        let mut tracker = YtdlpOutputTracker::new(task_id, false, save_dir.clone(), temp_dir.clone(), true);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+
+        // Subdir-preserving temp path becomes tentative_output_path
+        let temp_media = temp_dir.join("Author").join("clip.mp4");
+        tracker.on_line(false, format!("[download] Destination: {}", temp_media.display()), &tx);
+        assert_eq!(
+            tracker.tentative_output_path,
+            Some(save_dir.join("Author").join("clip.mp4"))
+        );
+
+        // Progress clamping within stream
+        tracker.on_line(
+            false,
+            "[download]  60.0% of  100.00MiB at  5.00MiB/s ETA 00:08".to_string(),
+            &tx,
+        );
+        assert!((tracker.stream_max_percent - 60.0).abs() < 0.01);
+
+        // New stream destination resets per-stream watermarks
+        let temp_audio = temp_dir.join("Author").join("clip.m4a");
+        tracker.on_line(false, format!("[download] Destination: {}", temp_audio.display()), &tx);
+        assert_eq!(tracker.stream_max_percent, 0.0);
+        assert_eq!(tracker.stream_max_downloaded, 0);
+
+        // Post-processing, Merger, VideoRemuxer, and explicit ERROR tracking
+        tracker.on_line(
+            false,
+            r#"[Merger] Merging formats into "C:\dl\Author\clip.mkv""#.to_string(),
+            &tx,
+        );
+        tracker.on_line(
+            false,
+            r#"[VideoRemuxer] Not converting ...; Destination: C:\dl\Author\clip.mp4"#.to_string(),
+            &tx,
+        );
+        tracker.on_line(true, "some warning".to_string(), &tx);
+        tracker.on_line(true, "WARNING: generic error string".to_string(), &tx);
+        tracker.on_line(true, "ERROR: Postprocessing: Conversion failed!".to_string(), &tx);
+
+        assert!(tracker.saw_video_remuxer);
+        assert_eq!(tracker.remux_dest_path, Some(PathBuf::from(r"C:\dl\Author\clip.mp4")));
+        assert_eq!(
+            tracker.last_media_dest_path,
+            Some(PathBuf::from(r"C:\dl\Author\clip.mkv"))
+        );
+        assert_eq!(
+            tracker.last_error_line().as_deref(),
+            Some("ERROR: Postprocessing: Conversion failed!")
+        );
+
+        drop(tx);
+        let mut saw_progress = false;
+        while let Ok(ev) = rx.try_recv() {
+            if matches!(ev, WorkerEvent::Progress { .. }) {
+                saw_progress = true;
+            }
+        }
+        assert!(saw_progress);
     }
 }

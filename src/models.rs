@@ -61,6 +61,15 @@ impl TaskStatus {
     }
 }
 
+/// Structured outcome classification for completed tasks (decoupled from localized UI copy).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum CompletionOutcome {
+    #[default]
+    Normal,
+    SkippedExisting,
+    PreservedMaster,
+}
+
 /// Real-time progress metrics emitted by yt-dlp or the native HTTP engine.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TaskProgress {
@@ -72,6 +81,8 @@ pub struct TaskProgress {
     pub fragment_index: Option<u32>,
     pub fragment_count: Option<u32>,
     pub stage_label: String,
+    #[serde(default)]
+    pub outcome_kind: CompletionOutcome,
 }
 
 impl Default for TaskProgress {
@@ -85,6 +96,23 @@ impl Default for TaskProgress {
             fragment_index: None,
             fragment_count: None,
             stage_label: "等待调度".to_string(),
+            outcome_kind: CompletionOutcome::Normal,
+        }
+    }
+}
+
+impl TaskProgress {
+    /// Resolve completion outcome, falling back to legacy label inspection for older persisted rows.
+    pub fn effective_outcome(&self) -> CompletionOutcome {
+        if self.outcome_kind != CompletionOutcome::Normal {
+            return self.outcome_kind;
+        }
+        if self.stage_label.contains("已跳过") {
+            CompletionOutcome::SkippedExisting
+        } else if self.stage_label.contains("已保留原始母版") {
+            CompletionOutcome::PreservedMaster
+        } else {
+            CompletionOutcome::Normal
         }
     }
 }
@@ -1400,5 +1428,20 @@ mod tests {
         assert_eq!(sanitize_windows_filename("   ...  "), "download");
         let long = "x".repeat(250);
         assert_eq!(sanitize_windows_filename(&long).chars().count(), 180);
+    }
+
+    #[test]
+    fn task_progress_outcome_kind_preserves_structured_and_legacy_values() {
+        let legacy_json = r#"{"percent":100.0,"downloaded_bytes":10,"total_bytes":10,"speed_bytes_per_sec":null,"eta_seconds":0,"fragment_index":null,"fragment_count":null,"stage_label":"目标文件已存在（已跳过，未重复下载）"}"#;
+        let legacy: TaskProgress = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(legacy.outcome_kind, CompletionOutcome::Normal);
+        assert_eq!(legacy.effective_outcome(), CompletionOutcome::SkippedExisting);
+
+        let structured = TaskProgress {
+            stage_label: "custom text".to_string(),
+            outcome_kind: CompletionOutcome::PreservedMaster,
+            ..Default::default()
+        };
+        assert_eq!(structured.effective_outcome(), CompletionOutcome::PreservedMaster);
     }
 }

@@ -3,7 +3,9 @@ use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use uuid::Uuid;
 
-use crate::models::{DownloadTask, EngineKind, TaskStatus, format_bytes, format_duration, format_eta, format_speed};
+use crate::models::{
+    CompletionOutcome, DownloadTask, EngineKind, TaskStatus, format_bytes, format_duration, format_eta, format_speed,
+};
 use crate::ui::theme::{
     Palette, adaptive_thumb_size, badge, card_frame, custom_progress_bar, danger_button, danger_button_enabled,
     elevated_card_frame, primary_button, render_error_banner, secondary_button, secondary_button_enabled,
@@ -477,10 +479,13 @@ pub fn render_queue_tab(
                                 );
                             }
 
-                            let is_skipped = matches!(task.status, TaskStatus::Completed)
-                                && task.progress.stage_label.contains("已跳过");
-                            let is_preserved_master = matches!(task.status, TaskStatus::Completed)
-                                && task.progress.stage_label.contains("已保留原始母版");
+                            let outcome = if matches!(task.status, TaskStatus::Completed) {
+                                task.progress.effective_outcome()
+                            } else {
+                                CompletionOutcome::Normal
+                            };
+                            let is_skipped = outcome == CompletionOutcome::SkippedExisting;
+                            let is_preserved_master = outcome == CompletionOutcome::PreservedMaster;
                             let (status_fg, status_bg) = if is_skipped || is_preserved_master {
                                 (palette.warning, palette.warning.gamma_multiply(0.16))
                             } else {
@@ -539,10 +544,13 @@ pub fn render_queue_tab(
                 ui.add_space(8.0);
 
                 // Progress bar
-                let is_skipped = matches!(task.status, TaskStatus::Completed)
-                    && task.progress.stage_label.contains("已跳过");
-                let is_preserved_master = matches!(task.status, TaskStatus::Completed)
-                    && task.progress.stage_label.contains("已保留原始母版");
+                let outcome = if matches!(task.status, TaskStatus::Completed) {
+                    task.progress.effective_outcome()
+                } else {
+                    CompletionOutcome::Normal
+                };
+                let is_skipped = outcome == CompletionOutcome::SkippedExisting;
+                let is_preserved_master = outcome == CompletionOutcome::PreservedMaster;
                 let bar_color = match &task.status {
                     TaskStatus::Completed if is_skipped || is_preserved_master => palette.warning,
                     TaskStatus::Completed => palette.success,

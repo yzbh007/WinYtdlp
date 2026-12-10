@@ -450,8 +450,18 @@ impl AppConfig {
 
     pub fn load_checked() -> (Self, Option<String>) {
         let path = Self::config_file_path();
-        let Ok(raw) = std::fs::read_to_string(&path) else {
-            return (Self::default(), None);
+        Self::load_checked_from_path(&path)
+    }
+
+    pub fn load_checked_from_path(path: &std::path::Path) -> (Self, Option<String>) {
+        let raw = match std::fs::read_to_string(path) {
+            Ok(raw) => raw,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (Self::default(), None),
+            Err(e) => {
+                let warn = format!("读取配置文件失败 ({e})，已临时使用默认配置（请检查权限或文件占用）");
+                tracing::warn!("{warn}");
+                return (Self::default(), Some(warn));
+            }
         };
         match serde_json::from_str::<Self>(&raw) {
             Ok(mut cfg) => {
@@ -464,7 +474,7 @@ impl AppConfig {
             Err(e) => {
                 let ts = chrono::Local::now().format("%Y%m%d_%H%M%S");
                 let bak = path.with_file_name(format!("config.json.corrupt.{ts}.bak"));
-                let _ = std::fs::copy(&path, &bak);
+                let _ = std::fs::copy(path, &bak);
                 let warn = format!("配置文件解析失败 ({e})，已备份至 {} 并恢复默认配置", bak.display());
                 tracing::warn!("{warn}");
                 (Self::default(), Some(warn))
@@ -473,14 +483,29 @@ impl AppConfig {
     }
 
     pub fn save(&self) -> anyhow::Result<()> {
-        use anyhow::Context;
-        let dir = Self::app_data_dir();
-        std::fs::create_dir_all(&dir).with_context(|| format!("创建配置目录失败: {}", dir.display()))?;
         let path = Self::config_file_path();
-        let tmp_path = dir.join("config.json.tmp");
+        self.save_to_path(&path)
+    }
+
+    pub fn save_to_path(&self, path: &std::path::Path) -> anyhow::Result<()> {
+        use anyhow::Context;
+        use std::io::Write;
+        let dir = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| std::path::Path::new("."));
+        std::fs::create_dir_all(dir).with_context(|| format!("创建配置目录失败: {}", dir.display()))?;
+        let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("config.json");
+        let tmp_path = dir.join(format!("{file_name}.tmp"));
         let json = serde_json::to_string_pretty(self)?;
-        std::fs::write(&tmp_path, json).with_context(|| format!("写入临时配置失败: {}", tmp_path.display()))?;
-        std::fs::rename(&tmp_path, &path).with_context(|| format!("替换配置文件失败: {}", path.display()))?;
+        let mut file =
+            std::fs::File::create(&tmp_path).with_context(|| format!("创建临时配置失败: {}", tmp_path.display()))?;
+        file.write_all(json.as_bytes())
+            .with_context(|| format!("写入临时配置失败: {}", tmp_path.display()))?;
+        file.sync_all()
+            .with_context(|| format!("同步临时配置到磁盘失败: {}", tmp_path.display()))?;
+        drop(file);
+        std::fs::rename(&tmp_path, path).with_context(|| format!("替换配置文件失败: {}", path.display()))?;
         Ok(())
     }
 }
@@ -510,4 +535,36 @@ pub fn migrate_legacy_sub_langs(sub_langs: &mut String) {
         }
     }
     *sub_langs = cleaned.join(",");
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn load_checked_distinguishes_missing_from_non_not_found_io_error_and_saves_atomically() {
+        let root = std::env::temp_dir().join(format!("winytdlp_cfg_test_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+
+        let missing = root.join("missing.json");
+        let (_cfg, warn) = AppConfig::load_checked_from_path(&missing);
+        assert!(warn.is_none());
+
+        // Reading a directory triggers a non-NotFound IO error (IsADirectory / PermissionDenied).
+        let dir_as_file = root.join("dir_cfg");
+        std::fs::create_dir_all(&dir_as_file).unwrap();
+        let (_cfg2, warn2) = AppConfig::load_checked_from_path(&dir_as_file);
+        assert!(warn2.is_some_and(|w| w.contains("读取配置文件失败")));
+
+        let real_cfg_path = root.join("config.json");
+        let cfg = AppConfig {
+            max_concurrent_downloads: 5,
+            ..AppConfig::default()
+        };
+        cfg.save_to_path(&real_cfg_path).unwrap();
+        let (loaded, warn3) = AppConfig::load_checked_from_path(&real_cfg_path);
+        assert!(warn3.is_none());
+        assert_eq!(loaded.max_concurrent_downloads, 5);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

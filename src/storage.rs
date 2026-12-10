@@ -34,6 +34,7 @@ fn queue_snapshot_fingerprint(task: &QueueTaskSnapshot) -> u64 {
     task.progress.fragment_index.hash(&mut hasher);
     task.progress.fragment_count.hash(&mut hasher);
     task.progress.stage_label.hash(&mut hasher);
+    task.progress.outcome_kind.hash(&mut hasher);
     task.output_path.hash(&mut hasher);
     task.created_at.hash(&mut hasher);
     task.completed_at.hash(&mut hasher);

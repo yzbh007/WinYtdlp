@@ -59,22 +59,99 @@ impl Drop for SingleInstanceGuard {
 fn focus_existing_winytdlp_window() {
     #[link(name = "user32")]
     unsafe extern "system" {
-        fn FindWindowW(lp_class_name: *const u16, lp_window_name: *const u16) -> isize;
+        fn EnumWindows(lp_enum_func: unsafe extern "system" fn(isize, isize) -> i32, l_param: isize) -> i32;
+        fn GetWindowTextW(h_wnd: isize, lp_string: *mut u16, n_max_count: i32) -> i32;
+        fn GetWindowThreadProcessId(h_wnd: isize, lpdw_process_id: *mut u32) -> u32;
         fn IsIconic(h_wnd: isize) -> i32;
         fn ShowWindow(h_wnd: isize, n_cmd_show: i32) -> i32;
         fn SetForegroundWindow(h_wnd: isize) -> i32;
     }
-    const SW_RESTORE: i32 = 9;
-    let title: Vec<u16> = "WinYtdlp\0".encode_utf16().collect();
-    // SAFETY: `title` is a valid null-terminated UTF-16 string.
-    let hwnd = unsafe { FindWindowW(std::ptr::null(), title.as_ptr()) };
-    if hwnd != 0 {
-        // SAFETY: `hwnd` is a non-zero window handle returned by `FindWindowW`.
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentProcessId() -> u32;
+        fn OpenProcess(dw_desired_access: u32, b_inherit_handle: i32, dw_process_id: u32) -> isize;
+        fn QueryFullProcessImageNameW(
+            h_process: isize,
+            dw_flags: u32,
+            lp_exe_name: *mut u16,
+            lpdw_size: *mut u32,
+        ) -> i32;
+        fn CloseHandle(h_object: isize) -> i32;
+    }
+
+    struct EnumState {
+        current_pid: u32,
+        expected_exe_name: String,
+        matched_hwnd: isize,
+    }
+
+    unsafe extern "system" fn enum_proc(hwnd: isize, l_param: isize) -> i32 {
+        let mut title_buf = [0u16; 64];
+        // SAFETY: `title_buf` is a writable stack buffer of length 64.
+        let len = unsafe { GetWindowTextW(hwnd, title_buf.as_mut_ptr(), title_buf.len() as i32) };
+        if len <= 0 {
+            return 1;
+        }
+        let title = String::from_utf16_lossy(&title_buf[..len as usize]);
+        if title != "WinYtdlp" {
+            return 1;
+        }
+        // SAFETY: `l_param` points to `EnumState` alive on the caller stack for `EnumWindows`.
+        let state = unsafe { &mut *(l_param as *mut EnumState) };
+        let mut pid: u32 = 0;
+        // SAFETY: `pid` is a valid stack u32.
+        unsafe { GetWindowThreadProcessId(hwnd, &raw mut pid) };
+        if pid == 0 || pid == state.current_pid {
+            return 1;
+        }
+        const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+        // SAFETY: Standard read-only process query handle closed immediately below.
+        let proc_h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if proc_h == 0 {
+            return 1;
+        }
+        let mut exe_buf = [0u16; 1024];
+        let mut exe_len = exe_buf.len() as u32;
+        // SAFETY: `proc_h` is valid and `exe_buf` has capacity `exe_len`.
+        let ok = unsafe { QueryFullProcessImageNameW(proc_h, 0, exe_buf.as_mut_ptr(), &raw mut exe_len) };
+        // SAFETY: `proc_h` is valid.
+        unsafe { CloseHandle(proc_h) };
+        if ok == 0 || exe_len == 0 {
+            return 1;
+        }
+        let exe_path = String::from_utf16_lossy(&exe_buf[..exe_len as usize]);
+        let matches_app = std::path::Path::new(&exe_path)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case(&state.expected_exe_name));
+        if matches_app {
+            state.matched_hwnd = hwnd;
+            return 0;
+        }
+        1
+    }
+
+    let expected_exe_name = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_string()))
+        .unwrap_or_else(|| "win-ytdlp.exe".to_string());
+    // SAFETY: `GetCurrentProcessId` takes no parameters.
+    let current_pid = unsafe { GetCurrentProcessId() };
+    let mut state = EnumState {
+        current_pid,
+        expected_exe_name,
+        matched_hwnd: 0,
+    };
+    // SAFETY: `enum_proc` reads `EnumState` while `EnumWindows` runs synchronously on this thread.
+    unsafe { EnumWindows(enum_proc, (&raw mut state) as isize) };
+    if state.matched_hwnd != 0 {
+        const SW_RESTORE: i32 = 9;
+        // SAFETY: `state.matched_hwnd` was matched to our active WinYtdlp process.
         unsafe {
-            if IsIconic(hwnd) != 0 {
-                let _ = ShowWindow(hwnd, SW_RESTORE);
+            if IsIconic(state.matched_hwnd) != 0 {
+                let _ = ShowWindow(state.matched_hwnd, SW_RESTORE);
             }
-            let _ = SetForegroundWindow(hwnd);
+            let _ = SetForegroundWindow(state.matched_hwnd);
         }
     }
 }
@@ -259,10 +336,13 @@ fn main() -> anyhow::Result<()> {
                 ..Default::default()
             };
 
+            let entered_ui = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let entered_ui_cb = entered_ui.clone();
             match eframe::run_native(
                 "WinYtdlp",
                 native_options,
                 Box::new(move |cc| {
+                    entered_ui_cb.store(true, std::sync::atomic::Ordering::SeqCst);
                     Ok(Box::new(WinYtdlpApp::init_with_ctx(
                         &cc.egui_ctx,
                         "GPU 硬件加速",
@@ -274,6 +354,11 @@ fn main() -> anyhow::Result<()> {
                 }),
             ) {
                 Ok(()) => return Ok(()),
+                Err(err) if entered_ui.load(std::sync::atomic::Ordering::SeqCst) => {
+                    let msg = format!("桌面 GUI 运行期发生异常退出: {err}");
+                    show_fatal_startup_error(&msg);
+                    anyhow::bail!("{msg}");
+                }
                 Err(err) => {
                     write_crash_log(&format!("硬件加速渲染不可用，自动切换为 CPU 软件渲染: {err}"));
                 }

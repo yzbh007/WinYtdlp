@@ -1,4 +1,4 @@
-use crate::models::TaskProgress;
+use crate::models::{CompletionOutcome, TaskProgress};
 use regex::Regex;
 use std::path::PathBuf;
 use std::sync::OnceLock;
@@ -97,6 +97,7 @@ pub fn parse_ytdlp_line(raw_line: &str) -> ParsedLine {
             fragment_index,
             fragment_count,
             stage_label: "下载媒体流".to_string(),
+            outcome_kind: CompletionOutcome::Normal,
         });
     }
 
@@ -206,6 +207,7 @@ pub fn parse_ytdlp_line(raw_line: &str) -> ParsedLine {
             fragment_index: None,
             fragment_count: None,
             stage_label: "正在通过 ffmpeg 下载媒体流".to_string(),
+            outcome_kind: CompletionOutcome::Normal,
         });
     }
 
@@ -260,6 +262,7 @@ fn parse_template_payload(payload: &str) -> Option<TaskProgress> {
         fragment_index,
         fragment_count,
         stage_label: "下载媒体流".to_string(),
+        outcome_kind: CompletionOutcome::Normal,
     })
 }
 

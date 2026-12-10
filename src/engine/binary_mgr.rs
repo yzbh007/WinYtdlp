@@ -8,15 +8,40 @@ use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 
 use crate::config::AppConfig;
+use crate::engine::http_client::{HttpClientProfile, shared_http_client};
 use crate::models::BinaryStatus;
 
 pub const APP_REPO_URL: &str = "https://github.com/yzbh007/WinYtdlp";
 const APP_LATEST_RELEASE_API: &str = "https://api.github.com/repos/yzbh007/WinYtdlp/releases/latest";
-const YTDLP_RELEASE_URL: &str = "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_win.zip";
-const YTDLP_SUMS_URL: &str = "https://github.com/yt-dlp/yt-dlp/releases/latest/download/SHA2-256SUMS";
-const FFMPEG_RELEASE_URL: &str =
-    "https://github.com/yt-dlp/FFmpeg-Builds/releases/latest/download/ffmpeg-master-latest-win64-gpl.zip";
-const FFMPEG_SUMS_URL: &str = "https://github.com/yt-dlp/FFmpeg-Builds/releases/latest/download/checksums.sha256";
+const YTDLP_RELEASES_BASE: &str = "https://github.com/yt-dlp/yt-dlp/releases";
+const FFMPEG_RELEASES_BASE: &str = "https://github.com/yt-dlp/FFmpeg-Builds/releases";
+
+fn extract_release_tag_from_location(location: &str) -> Option<&str> {
+    let no_query = location.split(['?', '#']).next().unwrap_or(location);
+    let (_, after) = no_query.rsplit_once("/releases/tag/")?;
+    let tag = after.trim_matches('/');
+    (!tag.is_empty()).then_some(tag)
+}
+
+async fn resolve_pinned_release_download_base(releases_base: &str, proxy: Option<&str>) -> String {
+    let fallback = format!("{releases_base}/latest/download");
+    let Ok(client) = shared_http_client(proxy, HttpClientProfile::NoRedirect) else {
+        return fallback;
+    };
+    let latest_url = format!("{releases_base}/latest");
+    let Ok(Ok(resp)) = tokio::time::timeout(Duration::from_secs(10), client.head(&latest_url).send()).await else {
+        return fallback;
+    };
+    if let Some(loc) = resp
+        .headers()
+        .get(reqwest::header::LOCATION)
+        .and_then(|v| v.to_str().ok())
+        && let Some(tag) = extract_release_tag_from_location(loc)
+    {
+        return format!("{releases_base}/download/{tag}");
+    }
+    fallback
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AppUpdateInfo {
@@ -136,13 +161,7 @@ pub async fn check_app_update(proxy: Option<&str>) -> anyhow::Result<AppUpdateIn
 }
 
 fn build_download_client(proxy: Option<&str>) -> anyhow::Result<reqwest::Client> {
-    let mut b = reqwest::Client::builder()
-        .user_agent(concat!("WinYtdlp/", env!("CARGO_PKG_VERSION"), " (Windows; Rust)"))
-        .connect_timeout(Duration::from_secs(15));
-    if let Some(p) = proxy.map(str::trim).filter(|s| !s.is_empty()) {
-        b = b.proxy(reqwest::Proxy::all(p)?);
-    }
-    Ok(b.build()?)
+    shared_http_client(proxy, HttpClientProfile::StreamingDownload)
 }
 
 fn parse_sha256_sums(text: &str, filename: &str) -> Option<String> {
@@ -302,7 +321,10 @@ async fn read_version_output(bin: &Path, args: &[&str]) -> Option<String> {
     let mut cmd = Command::new(bin);
     configure_subprocess(&mut cmd);
     cmd.args(args);
-    let out = cmd.output().await.ok()?;
+    let out = tokio::time::timeout(Duration::from_secs(5), cmd.output())
+        .await
+        .ok()?
+        .ok()?;
     if !out.status.success() {
         return None;
     }
@@ -325,9 +347,12 @@ where
     let zip_part = bin_dir.join("yt-dlp_win.zip.part");
 
     let client = build_download_client(proxy)?;
-    let expected_sha256 = fetch_expected_sha256(&client, YTDLP_SUMS_URL, "yt-dlp_win.zip").await?;
+    let download_base = resolve_pinned_release_download_base(YTDLP_RELEASES_BASE, proxy).await;
+    let sums_url = format!("{download_base}/SHA2-256SUMS");
+    let zip_url = format!("{download_base}/yt-dlp_win.zip");
+    let expected_sha256 = fetch_expected_sha256(&client, &sums_url, "yt-dlp_win.zip").await?;
 
-    let resp = tokio::time::timeout(Duration::from_secs(30), client.get(YTDLP_RELEASE_URL).send())
+    let resp = tokio::time::timeout(Duration::from_secs(30), client.get(&zip_url).send())
         .await
         .map_err(|_| anyhow::anyhow!("连接 yt-dlp 下载地址超时"))??
         .error_for_status()?;
@@ -511,9 +536,12 @@ where
     let zip_part = bin_dir.join("ffmpeg-win64.zip.part");
     let client = build_download_client(proxy)?;
     on_progress(0, None, "正在获取官方 SHA-256 校验清单");
-    let expected_sha256 = fetch_expected_sha256(&client, FFMPEG_SUMS_URL, "ffmpeg-master-latest-win64-gpl.zip").await?;
+    let download_base = resolve_pinned_release_download_base(FFMPEG_RELEASES_BASE, proxy).await;
+    let sums_url = format!("{download_base}/checksums.sha256");
+    let zip_url = format!("{download_base}/ffmpeg-master-latest-win64-gpl.zip");
+    let expected_sha256 = fetch_expected_sha256(&client, &sums_url, "ffmpeg-master-latest-win64-gpl.zip").await?;
 
-    let resp = tokio::time::timeout(Duration::from_secs(30), client.get(FFMPEG_RELEASE_URL).send())
+    let resp = tokio::time::timeout(Duration::from_secs(30), client.get(&zip_url).send())
         .await
         .map_err(|_| anyhow::anyhow!("连接 ffmpeg 下载地址超时"))??
         .error_for_status()?;
@@ -728,5 +756,23 @@ ABCDEF0123456789abcdef0123456789abcdef0123456789abcdef0123456789 *yt-dlp_win.zip
         assert!(!bin_dir.join(".ytdlp_staging").exists());
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn extracts_release_tag_from_github_redirect_location() {
+        assert_eq!(
+            extract_release_tag_from_location("https://github.com/yt-dlp/yt-dlp/releases/tag/2026.03.17"),
+            Some("2026.03.17")
+        );
+        assert_eq!(
+            extract_release_tag_from_location(
+                "https://github.com/yt-dlp/FFmpeg-Builds/releases/tag/autobuild-2026-12-10-12-55/"
+            ),
+            Some("autobuild-2026-12-10-12-55")
+        );
+        assert_eq!(
+            extract_release_tag_from_location("https://github.com/yt-dlp/yt-dlp/releases/latest"),
+            None
+        );
     }
 }
