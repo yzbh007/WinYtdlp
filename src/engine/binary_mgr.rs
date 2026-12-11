@@ -160,6 +160,58 @@ pub async fn check_app_update(proxy: Option<&str>) -> anyhow::Result<AppUpdateIn
     parse_app_update_release_json(env!("CARGO_PKG_VERSION"), &json)
 }
 
+pub async fn download_app_installer<F>(installer_url: &str, proxy: Option<&str>, mut on_progress: F) -> anyhow::Result<PathBuf>
+where
+    F: FnMut(u64, Option<u64>) + Send,
+{
+    let updates_dir = AppConfig::app_data_dir().join("updates");
+    tokio::fs::create_dir_all(&updates_dir).await?;
+
+    let raw_name = installer_url
+        .split(['?', '#'])
+        .next()
+        .and_then(|s| s.rsplit('/').next())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.to_ascii_lowercase().ends_with(".exe"))
+        .unwrap_or("WinYtdlp-Setup.exe");
+    let safe_name: String = raw_name
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') { c } else { '_' })
+        .collect();
+    let target_path = updates_dir.join(&safe_name);
+    let part_path = updates_dir.join(format!("{safe_name}.part"));
+
+    let client = build_download_client(proxy)?;
+    let resp = tokio::time::timeout(Duration::from_secs(30), client.get(installer_url).send())
+        .await
+        .map_err(|_| anyhow::anyhow!("连接 WinYtdlp 安装包下载地址超时"))??
+        .error_for_status()?;
+    let total = resp.content_length();
+    let mut downloaded: u64 = 0;
+
+    let mut file = tokio::fs::File::create(&part_path).await?;
+    let mut stream = resp.bytes_stream();
+
+    while let Some(chunk) = tokio::time::timeout(Duration::from_secs(30), stream.next())
+        .await
+        .map_err(|_| anyhow::anyhow!("下载 WinYtdlp 安装包超时（超过 30 秒无数据）"))?
+    {
+        let bytes = chunk?;
+        file.write_all(&bytes).await?;
+        downloaded += bytes.len() as u64;
+        on_progress(downloaded, total);
+    }
+
+    file.flush().await?;
+    drop(file);
+
+    if tokio::fs::try_exists(&target_path).await.unwrap_or(false) {
+        let _ = tokio::fs::remove_file(&target_path).await;
+    }
+    tokio::fs::rename(&part_path, &target_path).await?;
+    Ok(target_path)
+}
+
 fn build_download_client(proxy: Option<&str>) -> anyhow::Result<reqwest::Client> {
     shared_http_client(proxy, HttpClientProfile::StreamingDownload)
 }
@@ -270,7 +322,43 @@ pub async fn detect_binaries(custom_ytdlp: Option<&Path>, custom_ffmpeg: Option<
         status.ffmpeg_source = source;
     }
 
+    if let Some((name, path, version)) = detect_js_runtime_status().await {
+        status.js_runtime_name = Some(name);
+        status.js_runtime_path = Some(path);
+        status.js_runtime_version = version;
+    }
+
     status
+}
+
+async fn detect_js_runtime_status() -> Option<(String, PathBuf, Option<String>)> {
+    let candidates: &[(&str, &[&str])] = &[
+        ("Deno", &["deno.exe", "deno"]),
+        ("Node.js", &["node.exe", "node"]),
+        ("Bun", &["bun.exe", "bun"]),
+    ];
+    for &(display_name, bins) in candidates {
+        if let Some(path) = find_in_path(bins) {
+            let raw = read_version_output(&path, &["--version"]).await;
+            let version = raw.map(|v| normalize_js_runtime_version(display_name, &v));
+            return Some((display_name.to_string(), path, version));
+        }
+    }
+    None
+}
+
+fn normalize_js_runtime_version(display_name: &str, raw: &str) -> String {
+    let trimmed = raw.trim();
+    if display_name == "Deno" {
+        // e.g. "deno 2.1.4 (stable, release, x86_64-pc-windows-msvc)"
+        if let Some(ver) = trimmed
+            .strip_prefix("deno ")
+            .and_then(|rest| rest.split_whitespace().next())
+        {
+            return ver.trim_start_matches(['v', 'V']).to_string();
+        }
+    }
+    trimmed.trim_start_matches(['v', 'V']).to_string()
 }
 
 fn locate_binary(custom: Option<&Path>, names: &[&str], managed_candidate: Option<&Path>) -> Option<(PathBuf, String)> {

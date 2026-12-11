@@ -36,6 +36,11 @@ pub enum EngineEvent {
     },
     FfmpegInstallFinished(Result<(PathBuf, String), String>),
     AppUpdateChecked(Result<binary_mgr::AppUpdateInfo, String>),
+    AppUpdateDownloadProgress {
+        downloaded: u64,
+        total: Option<u64>,
+    },
+    AppUpdateDownloadFinished(Result<PathBuf, String>),
     ProbeFinished {
         seq: u64,
         result: Box<Result<VideoInfo, String>>,
@@ -678,7 +683,9 @@ impl EngineHandle {
                 }
                 let throttle = matches!(
                     other,
-                    EngineEvent::YtdlpInstallProgress { .. } | EngineEvent::FfmpegInstallProgress { .. }
+                    EngineEvent::YtdlpInstallProgress { .. }
+                        | EngineEvent::FfmpegInstallProgress { .. }
+                        | EngineEvent::AppUpdateDownloadProgress { .. }
                 );
                 let _ = self.event_tx.send(other);
                 self.request_repaint(throttle);
@@ -841,6 +848,18 @@ impl EngineHandle {
                 .await
                 .map_err(|e| e.to_string());
             this.emit(EngineEvent::AppUpdateChecked(res));
+        });
+    }
+
+    pub fn download_app_installer(&self, installer_url: String, proxy: Option<String>) {
+        let this = self.clone();
+        self.runtime.spawn(async move {
+            let res = binary_mgr::download_app_installer(&installer_url, proxy.as_deref(), |downloaded, total| {
+                this.emit(EngineEvent::AppUpdateDownloadProgress { downloaded, total });
+            })
+            .await
+            .map_err(|e| e.to_string());
+            this.emit(EngineEvent::AppUpdateDownloadFinished(res));
         });
     }
 

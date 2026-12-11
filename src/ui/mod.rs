@@ -397,6 +397,34 @@ impl WinYtdlpApp {
                         }
                     }
                 }
+                EngineEvent::AppUpdateDownloadProgress { downloaded, total } => {
+                    self.toolbox_state.downloading_app_update = true;
+                    self.toolbox_state.app_update_downloaded = downloaded;
+                    self.toolbox_state.app_update_total = total;
+                }
+                EngineEvent::AppUpdateDownloadFinished(res) => {
+                    self.toolbox_state.downloading_app_update = false;
+                    match res {
+                        Ok(installer_path) => {
+                            if let Err(err) = open::that(&installer_path) {
+                                self.toolbox_state.app_update_error = Some(format!(
+                                    "安装包已下载到 {}，但启动失败: {err}",
+                                    installer_path.display()
+                                ));
+                            } else {
+                                self.toolbox_state.app_update_error = None;
+                                self.toolbox_state.app_update_message = Some(format!(
+                                    "已启动安装程序（{}），请按向导完成覆盖安装",
+                                    installer_path.display()
+                                ));
+                                self.show_toast_kind(ToastKind::Success, "已启动安装程序，请按提示完成更新");
+                            }
+                        }
+                        Err(err) => {
+                            self.toolbox_state.app_update_error = Some(format!("下载安装包失败: {err}"));
+                        }
+                    }
+                }
                 EngineEvent::ProbeFinished {
                     seq,
                     result,
@@ -1199,6 +1227,7 @@ impl WinYtdlpApp {
                                     &mut self.toolbox_state,
                                     &self.binaries,
                                     &self.config,
+                                    &self.render_mode,
                                     ytdlp_in_use,
                                     ffmpeg_in_use,
                                 );
@@ -1905,13 +1934,36 @@ impl WinYtdlpApp {
                 ToolboxAction::CheckAppUpdate => {
                     self.toolbox_state.checking_app_update = true;
                     self.toolbox_state.app_update_error = None;
+                    self.toolbox_state.app_update_message = None;
                     let proxy = (!self.config.default_options.proxy.trim().is_empty())
                         .then(|| self.config.default_options.proxy.trim().to_string());
                     self.engine.check_app_update(proxy);
                 }
+                ToolboxAction::DownloadAndInstallAppUpdate(installer_url) => {
+                    if self.toolbox_state.downloading_app_update {
+                        self.show_toast_kind(ToastKind::Info, "正在下载安装程序，请稍候");
+                        continue;
+                    }
+                    self.toolbox_state.downloading_app_update = true;
+                    self.toolbox_state.app_update_downloaded = 0;
+                    self.toolbox_state.app_update_total = None;
+                    self.toolbox_state.app_update_error = None;
+                    self.toolbox_state.app_update_message = Some("正在下载 WinYtdlp 安装程序...".to_string());
+                    let proxy = (!self.config.default_options.proxy.trim().is_empty())
+                        .then(|| self.config.default_options.proxy.trim().to_string());
+                    self.engine.download_app_installer(installer_url, proxy);
+                }
                 ToolboxAction::OpenUrl(url) => {
                     if let Err(err) = open::that(&url) {
                         self.show_toast_kind(ToastKind::Error, format!("打开链接失败: {err}"));
+                    }
+                }
+                ToolboxAction::OpenPath(path) => {
+                    if !path.exists() {
+                        let _ = std::fs::create_dir_all(&path);
+                    }
+                    if let Err(err) = open::that(&path) {
+                        self.show_toast_kind(ToastKind::Error, format!("打开目录失败: {err}"));
                     }
                 }
             }

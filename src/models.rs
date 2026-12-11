@@ -867,7 +867,7 @@ pub struct HistoryRecord {
     pub completed_at: Option<String>,
 }
 
-/// Detected paths and versions of external binaries (`yt-dlp.exe` and `ffmpeg.exe`).
+/// Detected paths and versions of external binaries (`yt-dlp.exe`, `ffmpeg.exe`, and JS runtime).
 #[derive(Debug, Clone, Default)]
 pub struct BinaryStatus {
     pub ytdlp_path: Option<PathBuf>,
@@ -876,6 +876,9 @@ pub struct BinaryStatus {
     pub ffmpeg_path: Option<PathBuf>,
     pub ffmpeg_version: Option<String>,
     pub ffmpeg_source: String,
+    pub js_runtime_name: Option<String>,
+    pub js_runtime_path: Option<PathBuf>,
+    pub js_runtime_version: Option<String>,
 }
 
 /// Format byte sizes into human-readable units (e.g., `128.50 MB`).
