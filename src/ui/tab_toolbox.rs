@@ -51,7 +51,7 @@ pub fn render_toolbox_tab(
         card_frame(palette).show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.label(
-                    RichText::new("内核环境与组件管理")
+                    RichText::new("内核与环境")
                         .size(19.0)
                         .strong()
                         .color(palette.text_primary),
@@ -83,7 +83,7 @@ pub fn render_toolbox_tab(
                     ui.with_layout(egui::Layout::top_down(egui::Align::LEFT), |ui| {
                         ui.horizontal(|ui| {
                             ui.label(
-                                RichText::new("yt-dlp 核心引擎")
+                                RichText::new("yt-dlp")
                                     .size(15.0)
                                     .strong()
                                     .color(palette.text_primary),
@@ -198,7 +198,7 @@ pub fn render_toolbox_tab(
                     ui.with_layout(egui::Layout::top_down(egui::Align::LEFT), |ui| {
                         ui.horizontal(|ui| {
                             ui.label(
-                                RichText::new("ffmpeg 混流套件")
+                                RichText::new("FFmpeg")
                                     .size(15.0)
                                     .strong()
                                     .color(palette.text_primary),
@@ -211,13 +211,15 @@ pub fn render_toolbox_tab(
                         });
 
                         ui.add_space(4.0);
+                        let ff_ver = binaries
+                            .ffmpeg_version
+                            .as_deref()
+                            .map(|v| v.strip_prefix("ffmpeg version ").unwrap_or(v))
+                            .unwrap_or("未安装");
                         ui.label(
-                            RichText::new(format!(
-                                "版本: {}",
-                                binaries.ffmpeg_version.as_deref().unwrap_or("未安装")
-                            ))
-                            .size(12.0)
-                            .color(palette.text_secondary),
+                            RichText::new(format!("版本: {ff_ver}"))
+                                .size(12.0)
+                                .color(palette.text_secondary),
                         );
                         ui.label(
                             RichText::new(format!(
@@ -318,8 +320,8 @@ pub fn render_toolbox_tab(
         card_frame(palette).show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.label(
-                    RichText::new("WinYtdlp 客户端版本与更新")
-                        .size(19.0)
+                    RichText::new("WinYtdlp")
+                        .size(16.0)
                         .strong()
                         .color(palette.text_primary),
                 );

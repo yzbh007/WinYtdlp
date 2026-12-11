@@ -8,8 +8,8 @@ use crate::models::{
     format_view_count, has_list_param, is_rd_playlist_url, strip_playlist_params,
 };
 use crate::ui::theme::{
-    Palette, adaptive_thumb_size, badge, card_frame, elevated_card_frame, primary_button, primary_button_enabled,
-    render_error_banner, secondary_button, secondary_button_enabled, square_checkbox,
+    Palette, adaptive_thumb_size, badge, card_frame, display_extractor_name, elevated_card_frame, primary_button,
+    primary_button_enabled, render_error_banner, secondary_button, secondary_button_enabled, square_checkbox,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -165,7 +165,7 @@ pub fn render_probe_tab(
         ui.horizontal(|ui| {
             ui.spacing_mut().interact_size.y = 32.0;
             ui.label(
-                RichText::new("新建任务与媒体嗅探")
+                RichText::new("新建任务与媒体解析")
                     .size(19.0)
                     .strong()
                     .color(palette.text_primary),
@@ -296,9 +296,12 @@ pub fn render_probe_tab(
             } else if state.pending_validations == 1 {
                 "校验中...".to_string()
             } else {
-                "不解析直接下载".to_string()
+                "直接下载".to_string()
             };
-            if secondary_button_enabled(ui, palette, &direct_label, can_direct).clicked() {
+            if secondary_button_enabled(ui, palette, &direct_label, can_direct)
+                .on_hover_text("跳过元数据解析，按当前预设直接入队")
+                .clicked()
+            {
                 push_direct_enqueue(state, actions);
             }
 
@@ -307,7 +310,7 @@ pub fn render_probe_tab(
             let mut probe_resp = primary_button_enabled(ui, palette, "解析媒体", can_probe);
             if !ytdlp_ready {
                 probe_resp = probe_resp.on_hover_text(
-                    "未检测到 yt-dlp.exe 内核，暂不可解析媒体；直链媒体可直接点击「不解析直接下载」或按回车",
+                    "未检测到 yt-dlp.exe 内核，暂不可解析媒体；直链媒体可直接点击「直接下载」或按回车",
                 );
             }
             if probe_resp.clicked() {
@@ -648,7 +651,7 @@ pub fn render_probe_tab(
                 } else {
                     (
                         "未安装 yt-dlp.exe 内核，当前仅支持直链媒体直接下载",
-                        "粘贴 .mp4 / .mp3 / .mkv 等直链后按回车或点击「不解析直接下载」；如需解析视频站点请先安装内核",
+                        "粘贴 .mp4 / .mp3 / .mkv 等直链后按回车或点击「直接下载」；如需解析视频站点请先安装内核",
                     )
                 };
                 ui.add(
@@ -898,7 +901,7 @@ fn render_probed_info(
 
                 ui.horizontal_wrapped(|ui| {
                     if let Some(ext) = info.extractor_key.as_deref().or(info.extractor.as_deref()) {
-                        badge(ui, ext, palette.accent, palette.accent_soft);
+                        badge(ui, display_extractor_name(ext), palette.accent, palette.accent_soft);
                     }
                     if info.engine_hint != EngineKind::YtDlp {
                         badge(

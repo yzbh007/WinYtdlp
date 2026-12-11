@@ -8,8 +8,8 @@ use crate::models::{
 };
 use crate::ui::theme::{
     Palette, adaptive_thumb_size, badge, card_frame, custom_progress_bar, danger_button, danger_button_enabled,
-    elevated_card_frame, primary_button, render_error_banner, secondary_button, secondary_button_enabled,
-    speed_sparkline, url_copy_icon_button,
+    display_extractor_name, elevated_card_frame, primary_button, render_error_banner, secondary_button,
+    secondary_button_enabled, speed_sparkline, styled_slider, url_copy_icon_button,
 };
 
 pub enum QueueAction {
@@ -147,7 +147,7 @@ pub fn render_queue_tab(
         let render_concurrency = |ui: &mut egui::Ui| {
             let mut conc = *max_concurrent;
             ui.spacing_mut().slider_width = 90.0;
-            if ui.add(egui::Slider::new(&mut conc, 1..=8)).changed() {
+            if styled_slider(ui, palette, &mut conc, 1..=8).changed() {
                 *max_concurrent = conc;
                 actions.push(QueueAction::ConcurrencyChanged(conc));
             }
@@ -293,7 +293,7 @@ pub fn render_queue_tab(
                 };
                 let render_actions_rtl =
                     |ui: &mut egui::Ui, actions: &mut Vec<QueueAction>, pending_confirm: &mut bool| {
-                        if danger_button_enabled(ui, palette, "清空全部", has_completed).clicked() {
+                        if danger_button_enabled(ui, palette, "清空已完成", has_completed).clicked() {
                             *pending_confirm = true;
                         }
                         if secondary_button(ui, palette, "刷新").clicked() {
@@ -501,7 +501,12 @@ pub fn render_queue_tab(
                             badge(ui, &status_text, status_fg, status_bg);
 
                             if let Some(ext) = &task.extractor {
-                                badge(ui, ext, palette.text_secondary, palette.bg_card_elevated);
+                                badge(
+                                    ui,
+                                    display_extractor_name(ext),
+                                    palette.text_secondary,
+                                    palette.bg_card_elevated,
+                                );
                             }
 
                             let format_label = if task.engine_kind == EngineKind::NativeHttp {
@@ -524,12 +529,7 @@ pub fn render_queue_tab(
                             url_job.append(
                                 &task.url,
                                 0.0,
-                                egui::TextFormat::simple(font_meta.clone(), palette.accent),
-                            );
-                            url_job.append(
-                                &format!("  •  目录: {}", task.options.save_dir.display()),
-                                0.0,
-                                egui::TextFormat::simple(font_meta, palette.text_secondary),
+                                egui::TextFormat::simple(font_meta, palette.accent),
                             );
                             ui.add(egui::Label::new(url_job).wrap());
                         });
@@ -543,47 +543,35 @@ pub fn render_queue_tab(
 
                 ui.add_space(8.0);
 
-                // Progress bar
-                let outcome = if matches!(task.status, TaskStatus::Completed) {
-                    task.progress.effective_outcome()
-                } else {
-                    CompletionOutcome::Normal
-                };
-                let is_skipped = outcome == CompletionOutcome::SkippedExisting;
-                let is_preserved_master = outcome == CompletionOutcome::PreservedMaster;
-                let bar_color = match &task.status {
-                    TaskStatus::Completed if is_skipped || is_preserved_master => palette.warning,
-                    TaskStatus::Completed => palette.success,
-                    TaskStatus::Failed(_) => palette.danger,
-                    TaskStatus::FileLocked { .. } => palette.warning,
-                    TaskStatus::Paused => palette.warning,
-                    TaskStatus::PostProcessing(_) => palette.indigo,
-                    _ => palette.accent,
-                };
-                let pct_display = if matches!(
-                    task.status,
-                    TaskStatus::Completed | TaskStatus::FileLocked { .. }
-                ) {
-                    100.0
-                } else {
-                    task.progress.percent
-                };
-                let stage_txt = if matches!(task.status, TaskStatus::Completed)
-                    && !is_skipped
-                    && !is_preserved_master
-                {
-                    "全部完成"
-                } else {
-                    &task.progress.stage_label
-                };
-                let overlay = if task.is_live && matches!(task.status, TaskStatus::Downloading) {
-                    format!("LIVE  •  {stage_txt}")
-                } else {
-                    format!("{pct_display:.1}%  •  {stage_txt}")
-                };
-                custom_progress_bar(ui, palette, pct_display, bar_color, &overlay);
+                // Progress bar (hidden for completed tasks; status badge already shows completion)
+                if !matches!(task.status, TaskStatus::Completed) {
+                    let outcome = CompletionOutcome::Normal;
+                    let is_skipped = outcome == CompletionOutcome::SkippedExisting;
+                    let is_preserved_master = outcome == CompletionOutcome::PreservedMaster;
+                    let bar_color = match &task.status {
+                        TaskStatus::Completed if is_skipped || is_preserved_master => palette.warning,
+                        TaskStatus::Completed => palette.success,
+                        TaskStatus::Failed(_) => palette.danger,
+                        TaskStatus::FileLocked { .. } => palette.warning,
+                        TaskStatus::Paused => palette.warning,
+                        TaskStatus::PostProcessing(_) => palette.indigo,
+                        _ => palette.accent,
+                    };
+                    let pct_display = if matches!(task.status, TaskStatus::FileLocked { .. }) {
+                        100.0
+                    } else {
+                        task.progress.percent
+                    };
+                    let stage_txt = &task.progress.stage_label;
+                    let overlay = if task.is_live && matches!(task.status, TaskStatus::Downloading) {
+                        format!("LIVE  •  {stage_txt}")
+                    } else {
+                        format!("{pct_display:.1}%  •  {stage_txt}")
+                    };
+                    custom_progress_bar(ui, palette, pct_display, bar_color, &overlay);
 
-                ui.add_space(6.0);
+                    ui.add_space(6.0);
+                }
 
                 // Telemetry + Action buttons row (anchored Sides on wide screens,
                 // two-row stacked layout on narrow screens so buttons never overlap text).
@@ -640,9 +628,9 @@ pub fn render_queue_tab(
                                       task: &mut DownloadTask,
                                       actions: &mut Vec<QueueAction>| {
                     let log_label = if task.show_logs {
-                        format!("收起日志 ({})", task.logs.len())
+                        format!("收起日志 ({}行)", task.logs.len())
                     } else {
-                        format!("日志 ({})", task.logs.len())
+                        format!("日志 ({}行)", task.logs.len())
                     };
                     let log_btn = egui::Button::new(
                         RichText::new(&log_label)
@@ -735,7 +723,7 @@ pub fn render_queue_tab(
                                     if secondary_button(ui, palette, "打开目录").clicked() {
                                         actions.push(QueueAction::RevealInExplorer(path.clone()));
                                     }
-                                    if primary_button(ui, palette, "播放 / 打开").clicked() {
+                                    if primary_button(ui, palette, "打开文件").clicked() {
                                         actions.push(QueueAction::OpenFile(path.clone()));
                                     }
                                 } else {

@@ -29,7 +29,7 @@ impl QualityPreset {
             QualityPreset::BestMp4 => "最佳画质 MP4",
             QualityPreset::BestMkv4K => "原画 4K/8K MKV",
             QualityPreset::Compat1080p => "1080p 高兼容",
-            QualityPreset::AudioFlac => "无损音频 FLAC",
+            QualityPreset::AudioFlac => "FLAC 音频（转码）",
             QualityPreset::AudioMp3 => "通用音频 MP3",
             QualityPreset::AudioM4a => "高音质 M4A",
             QualityPreset::CustomFormat => "自定义流 / -f 表达式",
@@ -42,7 +42,7 @@ impl QualityPreset {
             QualityPreset::BestMkv4K => "无损混流最高可用编码 (VP9/AV1/Opus)",
             QualityPreset::Compat1080p => "优先 1080p H.264+AAC, 剪辑/手机友好",
             QualityPreset::AudioFlac => "提取最佳音轨并转为 FLAC 无损",
-            QualityPreset::AudioMp3 => "提取最佳音轨并转为 320k 级别 MP3",
+            QualityPreset::AudioMp3 => "提取最佳音轨并转为高音质 MP3",
             QualityPreset::AudioM4a => "提取最佳音轨为 M4A 并支持内嵌封面",
             QualityPreset::CustomFormat => "从流选择器勾选或直接输入 -f 表达式",
         }

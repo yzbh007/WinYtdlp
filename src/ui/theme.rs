@@ -126,6 +126,7 @@ pub fn apply_theme(ctx: &egui::Context, palette: Palette) {
 
     visuals.window_corner_radius = CornerRadius::same(12);
     visuals.menu_corner_radius = CornerRadius::same(10);
+    visuals.slider_trailing_fill = true;
 
     ctx.set_visuals(visuals);
 
@@ -228,9 +229,19 @@ pub fn primary_button(ui: &mut egui::Ui, palette: Palette, label: &str) -> egui:
 }
 
 pub fn primary_button_enabled(ui: &mut egui::Ui, palette: Palette, label: &str, enabled: bool) -> egui::Response {
-    let btn = egui::Button::new(egui::RichText::new(label).strong().color(palette.accent_fg))
-        .fill(palette.accent)
-        .stroke(Stroke::NONE)
+    let (fill, text_color, stroke) = if enabled {
+        (palette.accent, palette.accent_fg, Stroke::NONE)
+    } else {
+        let disabled_fill = if palette.dark {
+            Color32::from_rgb(38, 48, 66)
+        } else {
+            Color32::from_rgb(226, 232, 240)
+        };
+        (disabled_fill, palette.text_muted, Stroke::new(1.0_f32, palette.border))
+    };
+    let btn = egui::Button::new(egui::RichText::new(label).strong().color(text_color))
+        .fill(fill)
+        .stroke(stroke)
         .corner_radius(CornerRadius::same(8))
         .min_size(Vec2::new(0.0, 32.0));
     let resp = ui.add_enabled(enabled, btn);
@@ -238,6 +249,45 @@ pub fn primary_button_enabled(ui: &mut egui::Ui, palette: Palette, label: &str, 
         resp.on_hover_cursor(egui::CursorIcon::PointingHand)
     } else {
         resp
+    }
+}
+
+/// Slider with high-contrast rail and trailing fill in both light and dark themes.
+pub fn styled_slider<Num: egui::emath::Numeric>(
+    ui: &mut egui::Ui,
+    palette: Palette,
+    value: &mut Num,
+    range: std::ops::RangeInclusive<Num>,
+) -> egui::Response {
+    ui.scope(|ui| {
+        let v = ui.visuals_mut();
+        v.slider_trailing_fill = true;
+        v.selection.bg_fill = palette.accent;
+        v.widgets.inactive.bg_fill = if palette.dark {
+            Color32::from_rgb(56, 70, 96)
+        } else {
+            Color32::from_rgb(203, 213, 225)
+        };
+        v.widgets.inactive.fg_stroke = Stroke::new(1.2_f32, palette.text_primary);
+        let hover_track = if palette.dark {
+            Color32::from_rgb(71, 88, 120)
+        } else {
+            Color32::from_rgb(184, 198, 216)
+        };
+        v.widgets.hovered.bg_fill = hover_track;
+        v.widgets.active.bg_fill = hover_track;
+        ui.add(egui::Slider::new(value, range))
+    })
+    .inner
+}
+
+/// Normalize extractor display names for UI badges.
+pub fn display_extractor_name(raw: &str) -> &str {
+    match raw {
+        "Youtube" | "youtube" => "YouTube",
+        "YoutubeTab" => "YouTubeTab",
+        "YoutubePlaylist" => "YouTubePlaylist",
+        other => other,
     }
 }
 

@@ -523,7 +523,7 @@ impl WinYtdlpApp {
                             if looks_like_direct_media_url(&url) {
                                 self.show_toast_kind(
                                     ToastKind::Info,
-                                    "已捕获剪贴板直链，未安装 yt-dlp，可直接按回车或点击「不解析直接下载」",
+                                    "已捕获剪贴板直链，未安装 yt-dlp，可直接按回车或点击「直接下载」",
                                 );
                             } else {
                                 self.show_toast_kind(
@@ -774,7 +774,7 @@ impl WinYtdlpApp {
         if self.binaries.ytdlp_path.is_none() {
             self.show_toast_kind(
                 ToastKind::Warn,
-                "未检测到 yt-dlp.exe，请先前往「内核与环境」安装，或使用「不解析直接下载」",
+                "未检测到 yt-dlp.exe，请先前往「内核与环境」安装，或使用「直接下载」",
             );
             return;
         }
@@ -986,6 +986,7 @@ impl WinYtdlpApp {
                 });
                 ui.add_space(14.0);
 
+                let active_download_count = self.tasks.iter().filter(|t| t.status.is_active()).count();
                 let nav_items = [
                     (AppTab::Probe, "新建与解析"),
                     (AppTab::Queue, "下载队列"),
@@ -1025,6 +1026,25 @@ impl WinYtdlpApp {
                                     egui::Label::new(RichText::new(label).size(14.0).strong().color(text_col))
                                         .selectable(false),
                                 );
+                                if target == AppTab::Queue && active_download_count > 0 {
+                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                        egui::Frame::NONE
+                                            .fill(palette.accent)
+                                            .corner_radius(CornerRadius::same(10))
+                                            .inner_margin(Margin::symmetric(7, 1))
+                                            .show(ui, |ui| {
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(active_download_count.to_string())
+                                                            .size(11.0)
+                                                            .strong()
+                                                            .color(palette.accent_fg),
+                                                    )
+                                                    .selectable(false),
+                                                );
+                                            });
+                                    });
+                                }
                             });
                         });
                     let resp = ui
@@ -1091,6 +1111,22 @@ impl WinYtdlpApp {
                                 ui.add(
                                     egui::Label::new(RichText::new(ff_lbl).size(11.5).color(ff_col)).selectable(false),
                                 );
+
+                                let is_gpu = self.render_mode.contains("GPU");
+                                let render_lbl = if is_gpu {
+                                    "● 渲染：GPU 加速"
+                                } else {
+                                    "● 渲染：CPU 软件"
+                                };
+                                let render_col = if is_gpu {
+                                    palette.success
+                                } else {
+                                    palette.text_secondary
+                                };
+                                ui.add(
+                                    egui::Label::new(RichText::new(render_lbl).size(11.5).color(render_col))
+                                        .selectable(false),
+                                );
                             });
                         if ui
                             .interact(status_frame_resp.response.rect, status_card_id, egui::Sense::click())
@@ -1100,13 +1136,6 @@ impl WinYtdlpApp {
                         {
                             self.tab = AppTab::Toolbox;
                         }
-
-                        ui.add_space(8.0);
-                        ui.label(
-                            RichText::new(format!("渲染: {}", self.render_mode))
-                                .size(11.0)
-                                .color(palette.text_muted),
-                        );
 
                         ui.add_space(6.0);
                         let theme_btn_label = if self.config.dark_mode {

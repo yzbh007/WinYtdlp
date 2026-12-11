@@ -6,7 +6,7 @@ use crate::config::{
 };
 use crate::ui::theme::{
     Palette, badge, card_frame, danger_button, danger_button_enabled, primary_button, primary_button_enabled,
-    secondary_button, secondary_button_enabled, square_checkbox,
+    secondary_button, secondary_button_enabled, square_checkbox, styled_slider,
 };
 
 const PANEL_WIDTH: f32 = 748.0;
@@ -729,7 +729,7 @@ fn render_network_panel(ui: &mut egui::Ui, palette: Palette, options: &mut Downl
         });
 
         ui.add_space(6.0);
-        field_label(ui, palette, "Cookies 文件:");
+        field_label(ui, palette, "Cookie 文件:");
         ui.allocate_ui_with_layout(
             egui::vec2(ui.available_width(), ROW_HEIGHT),
             egui::Layout::right_to_left(egui::Align::Center),
@@ -754,7 +754,7 @@ fn render_network_panel(ui: &mut egui::Ui, palette: Palette, options: &mut Downl
         ui.horizontal(|ui| {
             ui.spacing_mut().interact_size.y = ROW_HEIGHT;
             ui.label("分片并发线程 (-N):");
-            ui.add(egui::Slider::new(&mut options.concurrent_fragments, 1..=16));
+            styled_slider(ui, palette, &mut options.concurrent_fragments, 1..=16);
         });
 
         ui.horizontal(|ui| {
