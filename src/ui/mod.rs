@@ -29,7 +29,7 @@ use crate::storage::normalize_restored_task;
 use crate::ui::tab_probe::{ProbeAction, ProbeTabState, render_probe_tab};
 use crate::ui::tab_queue::{QueueAction, QueueSubTab, QueueTabState, render_queue_tab};
 use crate::ui::tab_settings::{SettingsAction, SettingsTabState, render_settings_tab};
-use crate::ui::tab_toolbox::{ToolboxAction, ToolboxTabState, render_toolbox_tab};
+use crate::ui::tab_toolbox::{ToolboxAction, ToolboxContext, ToolboxTabState, render_toolbox_tab};
 use crate::ui::theme::{Palette, apply_theme, badge, secondary_button};
 use crate::ui::toast::{ToastHost, ToastKind, ToastTheme};
 
@@ -1229,11 +1229,13 @@ impl WinYtdlpApp {
                                     ui,
                                     palette,
                                     &mut self.toolbox_state,
-                                    &self.binaries,
-                                    &self.config,
-                                    &self.render_mode,
-                                    ytdlp_in_use,
-                                    ffmpeg_in_use,
+                                    ToolboxContext {
+                                        binaries: &self.binaries,
+                                        config: &self.config,
+                                        render_mode: self.render_mode,
+                                        ytdlp_in_use,
+                                        ffmpeg_in_use,
+                                    },
                                 );
                                 self.handle_toolbox_actions(actions);
                             }

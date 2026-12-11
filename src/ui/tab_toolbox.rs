@@ -41,16 +41,27 @@ pub struct ToolboxTabState {
     pub app_update_message: Option<String>,
 }
 
+pub struct ToolboxContext<'a> {
+    pub binaries: &'a BinaryStatus,
+    pub config: &'a AppConfig,
+    pub render_mode: &'a str,
+    pub ytdlp_in_use: bool,
+    pub ffmpeg_in_use: bool,
+}
+
 pub fn render_toolbox_tab(
     ui: &mut egui::Ui,
     palette: Palette,
     state: &mut ToolboxTabState,
-    binaries: &BinaryStatus,
-    config: &AppConfig,
-    render_mode: &str,
-    ytdlp_in_use: bool,
-    ffmpeg_in_use: bool,
+    ctx: ToolboxContext<'_>,
 ) -> Vec<ToolboxAction> {
+    let ToolboxContext {
+        binaries,
+        config,
+        render_mode,
+        ytdlp_in_use,
+        ffmpeg_in_use,
+    } = ctx;
     let mut actions = Vec::new();
 
     egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
