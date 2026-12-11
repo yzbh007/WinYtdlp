@@ -688,7 +688,6 @@ fn resolve_effective_output_template(options: &DownloadOptions, url: &str) -> Op
         } else {
             match options.quality_preset {
                 QualityPreset::CustomFormat => "%(title)s [%(id)s] [%(format_id)s].%(ext)s".to_string(),
-                QualityPreset::BestMkv4K => "%(title)s [%(id)s] [4K].%(ext)s".to_string(),
                 _ => tpl.to_string(),
             }
         }

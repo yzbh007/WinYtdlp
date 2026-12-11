@@ -33,7 +33,7 @@
   - 基于 `eframe 0.34` + `egui 0.34` 构建，默认使用 GPU 硬件加速，并在无 3D 加速的虚拟机或旧驱动环境下自动降级为 `egui_software_backend` 纯 CPU 软件渲染（也支持 `--cpu-render` 强制指定）。
   - 自动按需加载 Windows 系统 CJK 字体，内置深色/浅色双主题、Toast 提示、实时 60 秒总带宽波形图、交互式音视频流选择表格及预览命令面板。
 - **双擎异步下载与智能调度**
-  - **Managed `yt-dlp.exe` + `FFmpeg`**：支持在“工具箱”内一键从官方源下载/更新，并自动执行 `SHA2-256SUMS` / `checksums.sha256` 完整性校验；完整支持元数据与播放列表嗅探、音视频混流、直播流分段归档与无损合并、音频提取转码、字幕/封面/章节/元数据内嵌、SponsorBlock 片段标记与剪除、时间段裁剪、`--cookies-from-browser`（含登录受限站点自动回退）、分片并发 `-N` 等能力。
+  - **Managed `yt-dlp.exe` + `FFmpeg`**：支持在「内核与环境」内一键从官方源下载/更新，并自动执行 `SHA2-256SUMS` / `checksums.sha256` 完整性校验；完整支持元数据与播放列表嗅探、音视频混流、直播流分段归档与无损合并、音频提取转码、字幕/封面/章节/元数据内嵌、SponsorBlock 片段标记与剪除、时间段裁剪、`--cookies-from-browser`（含登录受限站点自动回退）、分片并发 `-N` 等能力。
   - **Rust Native HTTP 直链引擎**：基于 `reqwest`（`rustls`）+ `futures-util` 的纯 Rust 直链探测与下载引擎，支持 `If-Range` / HTTP 416 自愈的断点续传。
 - **高可靠队列与进程治理**
   - `tokio` 异步任务调度，支持 `1..8` 路动态并发控制、等待任务插队优先、基于 `CancellationToken` 的平滑暂停/取消与断点续传。
@@ -41,7 +41,7 @@
   - 下载队列与任务日志通过 `sqlx 0.8`（SQLite WAL 模式）持久化存储；全局配置与自定义预设保存于 `%LOCALAPPDATA%\WinYtdlp`，损坏时自动 `.bak` 备份恢复。
 - **Windows 原生体验与无缝升级**
   - 集成单实例互斥锁（重复打开自动聚焦已有窗口）、剪贴板媒体链接监听、原生文件/目录选择器与 `explorer.exe /select` 一键定位文件。
-  - 支持标准 Windows 安装程序覆盖升级（升级自动检测运行中实例，完整保留配置、队列历史与托管内核），并在“工具箱”内置版本检测与 GitHub Releases 更新检查。
+  - 支持标准 Windows 安装程序覆盖升级（升级自动检测运行中实例，完整保留配置、队列历史与托管内核），并在「内核与环境」内置版本检测与 GitHub Releases 更新检查。
 
 ---
 
@@ -56,7 +56,7 @@
 - **绿色便携版**：`WinYtdlp-<version>-windows-x64-portable.zip`
   - 解压后直接运行 `win-ytdlp.exe`。
 
-首次打开客户端后，可在 **工具箱** 中一键下载官方 `yt-dlp` 与 `ffmpeg` 内核（或手动指定本机已有路径）。
+首次打开客户端后，可在 **内核与环境** 中一键下载官方 `yt-dlp` 与 `ffmpeg` 内核（或手动指定本机已有路径）。
 
 ---
 
@@ -140,7 +140,7 @@ WinYtdlp/
     ├── progress_parser.rs          # yt-dlp / FFmpeg 输出解析与进度提取
     ├── storage.rs                  # SQLx (SQLite WAL) 队列与日志持久化
     ├── engine/                     # 异步调度引擎（内核管理、探测、下载、Windows Job Object）
-    └── ui/                         # egui 桌面界面（探测/队列/设置/工具箱标签页、主题与 Toast）
+    └── ui/                         # egui 桌面界面（新建与解析/下载队列/进阶配置/内核与环境标签页、主题与 Toast）
 ```
 
 </details>

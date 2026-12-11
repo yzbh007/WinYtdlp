@@ -327,6 +327,173 @@ pub fn danger_button_enabled(ui: &mut egui::Ui, palette: Palette, label: &str, e
     }
 }
 
+/// Convert a character-index range (`CCursor` indices) into a UTF-8 byte range in `text`.
+fn char_range_to_byte_range(text: &str, start_char: usize, end_char: usize) -> std::ops::Range<usize> {
+    let char_to_byte = |target: usize| -> usize {
+        text.char_indices()
+            .nth(target)
+            .map(|(b, _)| b)
+            .unwrap_or(text.len())
+    };
+    let s = char_to_byte(start_char.min(end_char));
+    let e = char_to_byte(start_char.max(end_char));
+    s..e
+}
+
+fn write_system_clipboard(ctx: &egui::Context, value: &str) {
+    ctx.copy_text(value.to_string());
+    if let Ok(mut cb) = arboard::Clipboard::new() {
+        let _ = cb.set_text(value.to_string());
+    }
+}
+
+fn read_system_clipboard() -> Option<String> {
+    arboard::Clipboard::new()
+        .ok()
+        .and_then(|mut cb| cb.get_text().ok())
+        .filter(|s| !s.is_empty())
+}
+
+/// Attach a Windows-style right-click context menu (Cut, Copy, Paste, Delete, Select All, Clear)
+/// to any `egui::TextEdit` response.
+pub fn attach_text_edit_context_menu(resp: &egui::Response, text: &mut String, multiline: bool) {
+    let ctx = resp.ctx.clone();
+    let sel_cache_id = resp.id.with("winytdlp_last_sel");
+    let char_count = text.chars().count();
+    let secondary_down_or_menu =
+        ctx.input(|i| i.pointer.secondary_pressed() || i.pointer.secondary_down()) || resp.context_menu_opened();
+
+    let current_state = egui::TextEdit::load_state(&ctx, resp.id);
+    let current_sel = current_state.as_ref().and_then(|s| s.cursor.char_range()).map(|r| {
+        let a = r.primary.index.min(r.secondary.index).min(char_count);
+        let b = r.primary.index.max(r.secondary.index).min(char_count);
+        (a, b)
+    });
+
+    if let Some((a, b)) = current_sel
+        && a < b
+    {
+        ctx.data_mut(|d| d.insert_temp(sel_cache_id, (a, b, char_count)));
+    } else if !secondary_down_or_menu {
+        ctx.data_mut(|d| d.remove::<(usize, usize, usize)>(sel_cache_id));
+    } else if let Some((ca, cb, cached_len)) = ctx.data(|d| d.get_temp::<(usize, usize, usize)>(sel_cache_id))
+        && cached_len == char_count
+        && ca < cb
+        && cb <= char_count
+        && let Some(mut st) = current_state
+    {
+        // Restore selection that egui's TextEdit collapsed on right-click (`pointer.any_pressed()`).
+        st.cursor.set_char_range(Some(egui::text::CCursorRange::two(
+            egui::text::CCursor::new(ca),
+            egui::text::CCursor::new(cb),
+        )));
+        st.store(&ctx, resp.id);
+    }
+
+    resp.context_menu(|ui| {
+        let ctx = ui.ctx().clone();
+        let mut state = egui::TextEdit::load_state(&ctx, resp.id).unwrap_or_default();
+        let char_count = text.chars().count();
+        let sel_range = state.cursor.char_range().map(|r| {
+            let a = r.primary.index.min(r.secondary.index).min(char_count);
+            let b = r.primary.index.max(r.secondary.index).min(char_count);
+            (a, b)
+        });
+        let has_selection = sel_range.is_some_and(|(a, b)| a < b);
+
+        if ui
+            .add_enabled(has_selection, egui::Button::new("剪切  (Ctrl+X)"))
+            .clicked()
+            && let Some((a, b)) = sel_range
+        {
+            let byte_range = char_range_to_byte_range(text, a, b);
+            write_system_clipboard(&ctx, &text[byte_range.clone()]);
+            text.replace_range(byte_range, "");
+            state
+                .cursor
+                .set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(a))));
+            state.clone().store(&ctx, resp.id);
+            resp.request_focus();
+            ui.close();
+        }
+
+        if ui
+            .add_enabled(has_selection, egui::Button::new("复制  (Ctrl+C)"))
+            .clicked()
+            && let Some((a, b)) = sel_range
+        {
+            let byte_range = char_range_to_byte_range(text, a, b);
+            write_system_clipboard(&ctx, &text[byte_range]);
+            resp.request_focus();
+            ui.close();
+        }
+
+        if ui.button("粘贴  (Ctrl+V)").clicked() {
+            if let Some(raw_clip) = read_system_clipboard() {
+                let clip = if multiline {
+                    raw_clip
+                } else {
+                    raw_clip.replace(['\r', '\n'], " ")
+                };
+                let (a, b) = sel_range.unwrap_or((char_count, char_count));
+                let byte_range = char_range_to_byte_range(text, a, b);
+                let inserted_chars = clip.chars().count();
+                text.replace_range(byte_range, &clip);
+                let new_pos = a + inserted_chars;
+                state.cursor.set_char_range(Some(egui::text::CCursorRange::one(
+                    egui::text::CCursor::new(new_pos),
+                )));
+                state.clone().store(&ctx, resp.id);
+            }
+            resp.request_focus();
+            ui.close();
+        }
+
+        if ui
+            .add_enabled(has_selection, egui::Button::new("删除"))
+            .clicked()
+            && let Some((a, b)) = sel_range
+        {
+            let byte_range = char_range_to_byte_range(text, a, b);
+            text.replace_range(byte_range, "");
+            state
+                .cursor
+                .set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(a))));
+            state.clone().store(&ctx, resp.id);
+            resp.request_focus();
+            ui.close();
+        }
+
+        ui.separator();
+
+        if ui
+            .add_enabled(!text.is_empty(), egui::Button::new("全选  (Ctrl+A)"))
+            .clicked()
+        {
+            state.cursor.set_char_range(Some(egui::text::CCursorRange::two(
+                egui::text::CCursor::new(0),
+                egui::text::CCursor::new(char_count),
+            )));
+            state.clone().store(&ctx, resp.id);
+            resp.request_focus();
+            ui.close();
+        }
+
+        if ui
+            .add_enabled(!text.is_empty(), egui::Button::new("清空"))
+            .clicked()
+        {
+            text.clear();
+            state
+                .cursor
+                .set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(0))));
+            state.clone().store(&ctx, resp.id);
+            resp.request_focus();
+            ui.close();
+        }
+    });
+}
+
 /// Render a standard square-ish checkbox (`corner_radius = 3`) instead of inheriting
 /// the global `CornerRadius::same(8)` which turns 14x14 checkboxes into circles.
 pub fn square_checkbox(ui: &mut egui::Ui, checked: &mut bool, text: impl Into<egui::WidgetText>) -> egui::Response {
@@ -767,4 +934,75 @@ pub(crate) fn capture_egui_warnings(f: impl FnOnce()) -> Vec<String> {
     f();
     let bytes = LOG_BUF.get_or_init(|| Mutex::new(Vec::new())).lock().unwrap().clone();
     String::from_utf8_lossy(&bytes).lines().map(str::to_string).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::attach_text_edit_context_menu;
+
+    #[test]
+    fn text_edit_context_menu_preserves_selection_on_right_click() {
+        let ctx = egui::Context::default();
+        let mut text = "https://www.youtube.com/watch?v=123".to_string();
+
+        let run_frame = |ctx: &egui::Context, text: &mut String, events: Vec<egui::Event>| {
+            let mut out = (egui::Id::NULL, egui::Rect::NOTHING, false);
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(600.0, 200.0))),
+                events,
+                ..Default::default()
+            };
+            let _ = ctx.run_ui(input, |ui| {
+                egui::CentralPanel::default().show_inside(ui, |ui| {
+                    let resp = ui.add_sized([400.0, 32.0], egui::TextEdit::singleline(text));
+                    attach_text_edit_context_menu(&resp, text, false);
+                    out = (resp.id, resp.rect, resp.context_menu_opened());
+                });
+            });
+            out
+        };
+
+        // Frame 1: lay out and select all text in TextEdit state.
+        let (id, _, _) = run_frame(&ctx, &mut text, Vec::new());
+        let mut st = egui::TextEdit::load_state(&ctx, id).unwrap_or_default();
+        st.cursor.set_char_range(Some(egui::text::CCursorRange::two(
+            egui::text::CCursor::new(0),
+            egui::text::CCursor::new(text.chars().count()),
+        )));
+        st.store(&ctx, id);
+
+        // Frame 2: cache selection while no pointer press occurs.
+        let (_, edit_rect, _) = run_frame(&ctx, &mut text, Vec::new());
+
+        // Frame 3: right-click (press + release) inside the TextEdit.
+        let center = edit_rect.center();
+        run_frame(
+            &ctx,
+            &mut text,
+            vec![
+                egui::Event::PointerMoved(center),
+                egui::Event::PointerButton {
+                    pos: center,
+                    button: egui::PointerButton::Secondary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::PointerButton {
+                    pos: center,
+                    button: egui::PointerButton::Secondary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+
+        // Frame 4: menu is open and selection must still be intact.
+        let (_, _, menu_open) = run_frame(&ctx, &mut text, Vec::new());
+        assert!(menu_open, "right-click should open TextEdit context menu");
+        let after = egui::TextEdit::load_state(&ctx, id).unwrap();
+        let range = after.cursor.char_range().unwrap();
+        let a = range.primary.index.min(range.secondary.index);
+        let b = range.primary.index.max(range.secondary.index);
+        assert_eq!((a, b), (0, text.chars().count()));
+    }
 }

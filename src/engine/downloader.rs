@@ -278,7 +278,6 @@ pub fn resolve_probe_output_path(
     let effective_tpl = if raw_tpl == "%(title)s [%(id)s].%(ext)s" {
         match options.quality_preset {
             crate::config::QualityPreset::CustomFormat => "%(title)s [%(id)s] [%(format_id)s].%(ext)s",
-            crate::config::QualityPreset::BestMkv4K => "%(title)s [%(id)s] [4K].%(ext)s",
             _ => raw_tpl,
         }
     } else {

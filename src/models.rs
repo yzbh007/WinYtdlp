@@ -586,6 +586,7 @@ impl VideoInfo {
     pub fn best_resolution_label(&self) -> String {
         let max_h = self.formats.iter().filter_map(|f| f.height).max();
         match max_h {
+            Some(h) if h >= 4320 => format!("{h}p (8K)"),
             Some(h) if h >= 2160 => format!("{h}p (4K)"),
             Some(h) if h >= 1440 => format!("{h}p (2K)"),
             Some(h) => format!("{h}p"),
@@ -1222,6 +1223,37 @@ mod tests {
         assert!(info.formats[1].is_audio_only());
         assert_eq!(info.best_resolution_label(), "1080p");
         assert_eq!(info.subtitle_languages(), vec!["en".to_string()]);
+    }
+
+    #[test]
+    fn best_resolution_label_distinguishes_8k_4k_2k() {
+        let make_info = |heights: &[u32]| {
+            let formats: Vec<_> = heights
+                .iter()
+                .enumerate()
+                .map(|(idx, &h)| {
+                    serde_json::json!({
+                        "format_id": format!("f{idx}"),
+                        "ext": "webm",
+                        "vcodec": "vp9",
+                        "acodec": "none",
+                        "height": h
+                    })
+                })
+                .collect();
+            let payload = serde_json::json!({
+                "id": "id",
+                "title": "title",
+                "formats": formats
+            });
+            VideoInfo::from_ytdlp_json(&payload, "https://example.com").unwrap()
+        };
+
+        assert_eq!(make_info(&[1080, 2160, 4320]).best_resolution_label(), "4320p (8K)");
+        assert_eq!(make_info(&[1080, 2160]).best_resolution_label(), "2160p (4K)");
+        assert_eq!(make_info(&[1440]).best_resolution_label(), "1440p (2K)");
+        assert_eq!(make_info(&[1080]).best_resolution_label(), "1080p");
+        assert_eq!(make_info(&[]).best_resolution_label(), "未知");
     }
 
     #[test]

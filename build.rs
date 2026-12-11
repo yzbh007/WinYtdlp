@@ -28,10 +28,7 @@ fn main() {
 "#,
         );
         res.set("ProductName", "WinYtdlp");
-        res.set(
-            "FileDescription",
-            "WinYtdlp - Modern Windows yt-dlp Desktop & CLI Client",
-        );
+        res.set("FileDescription", "WinYtdlp");
         res.set("OriginalFilename", "win-ytdlp.exe");
         res.set("InternalName", "win-ytdlp");
         res.set(

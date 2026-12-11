@@ -1,15 +1,17 @@
 use egui::{Color32, CornerRadius, RichText, Stroke};
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 use uuid::Uuid;
 
 use crate::models::{
     CompletionOutcome, DownloadTask, EngineKind, TaskStatus, format_bytes, format_duration, format_eta, format_speed,
 };
 use crate::ui::theme::{
-    Palette, adaptive_thumb_size, badge, card_frame, custom_progress_bar, danger_button, danger_button_enabled,
-    display_extractor_name, elevated_card_frame, primary_button, render_error_banner, secondary_button,
-    secondary_button_enabled, speed_sparkline, styled_slider, url_copy_icon_button,
+    Palette, adaptive_thumb_size, attach_text_edit_context_menu, badge, card_frame, custom_progress_bar,
+    danger_button, danger_button_enabled, display_extractor_name, elevated_card_frame, primary_button,
+    render_error_banner, secondary_button, secondary_button_enabled, speed_sparkline, styled_slider,
+    url_copy_icon_button,
 };
 
 pub enum QueueAction {
@@ -42,6 +44,22 @@ pub enum QueueSubTab {
     Completed,
 }
 
+const TELEMETRY_DISPLAY_INTERVAL: Duration = Duration::from_millis(500);
+
+#[derive(Clone, Copy)]
+pub struct TaskTelemetryCache {
+    pub speed_bytes_per_sec: Option<f64>,
+    pub eta_seconds: Option<u64>,
+    pub updated_at: Instant,
+}
+
+#[derive(Clone)]
+pub struct SiteSleepCountdown {
+    pub source_label: String,
+    pub total_secs: f64,
+    pub started_at: Instant,
+}
+
 #[derive(Default)]
 pub struct QueueTabState {
     pub sub_tab: QueueSubTab,
@@ -52,6 +70,110 @@ pub struct QueueTabState {
     pub completed_search: String,
     pub pending_clear_completed_confirm: bool,
     pub completed_file_exists: HashMap<Uuid, bool>,
+    pub total_speed_display: f64,
+    pub total_speed_updated_at: Option<Instant>,
+    pub task_telemetry: HashMap<Uuid, TaskTelemetryCache>,
+    pub site_sleep_countdowns: HashMap<Uuid, SiteSleepCountdown>,
+}
+
+fn parse_site_sleep_seconds(stage_label: &str) -> Option<f64> {
+    let inner = stage_label.strip_prefix("站点要求等待 ")?.strip_suffix(" 秒...")?;
+    let secs = inner.trim().parse::<f64>().ok()?;
+    (secs.is_finite() && secs > 0.0).then_some(secs)
+}
+
+fn resolve_stage_label_with_countdown(
+    ctx: &egui::Context,
+    cache: &mut HashMap<Uuid, SiteSleepCountdown>,
+    task: &DownloadTask,
+) -> String {
+    if !task.status.is_active() {
+        cache.remove(&task.id);
+        return task.progress.stage_label.clone();
+    }
+    let Some(total_secs) = parse_site_sleep_seconds(&task.progress.stage_label) else {
+        cache.remove(&task.id);
+        return task.progress.stage_label.clone();
+    };
+
+    let now = Instant::now();
+    let entry = match cache.get_mut(&task.id) {
+        Some(existing) if existing.source_label == task.progress.stage_label => existing,
+        _ => {
+            cache.insert(
+                task.id,
+                SiteSleepCountdown {
+                    source_label: task.progress.stage_label.clone(),
+                    total_secs,
+                    started_at: now,
+                },
+            );
+            cache.get_mut(&task.id).expect("inserted countdown entry")
+        }
+    };
+
+    let remaining = (entry.total_secs - entry.started_at.elapsed().as_secs_f64()).max(0.0);
+    if remaining >= 0.5 {
+        ctx.request_repaint_after(Duration::from_millis(500));
+        format!("站点要求等待 {} 秒...", remaining.ceil() as u64)
+    } else {
+        "站点等待结束，即将继续...".to_string()
+    }
+}
+
+fn smooth_speed(prev: Option<f64>, raw: Option<f64>, alpha: f64) -> Option<f64> {
+    match (prev, raw) {
+        (Some(p), Some(r)) if p > 0.0 && r > 0.0 => Some(alpha * r + (1.0 - alpha) * p),
+        (_, Some(r)) => Some(r),
+        (Some(p), None) => Some(p),
+        (None, None) => None,
+    }
+}
+
+fn update_total_speed_display(state: &mut QueueTabState, raw_total: f64, active_count: usize) -> f64 {
+    if active_count == 0 {
+        state.total_speed_display = 0.0;
+        state.total_speed_updated_at = None;
+        return 0.0;
+    }
+    let now = Instant::now();
+    let should_update = state
+        .total_speed_updated_at
+        .is_none_or(|t| now.duration_since(t) >= TELEMETRY_DISPLAY_INTERVAL);
+    if should_update {
+        state.total_speed_display = smooth_speed(
+            (state.total_speed_display > 0.0).then_some(state.total_speed_display),
+            Some(raw_total),
+            0.4,
+        )
+        .unwrap_or(0.0);
+        state.total_speed_updated_at = Some(now);
+    }
+    state.total_speed_display
+}
+
+fn smoothed_task_telemetry(
+    cache: &mut HashMap<Uuid, TaskTelemetryCache>,
+    task: &DownloadTask,
+) -> (Option<f64>, Option<u64>) {
+    if !task.status.is_active() {
+        cache.remove(&task.id);
+        return (task.progress.speed_bytes_per_sec, task.progress.eta_seconds);
+    }
+    let now = Instant::now();
+    let entry = cache.entry(task.id).or_insert_with(|| TaskTelemetryCache {
+        speed_bytes_per_sec: task.progress.speed_bytes_per_sec,
+        eta_seconds: task.progress.eta_seconds,
+        updated_at: now,
+    });
+    if now.duration_since(entry.updated_at) >= TELEMETRY_DISPLAY_INTERVAL {
+        entry.speed_bytes_per_sec = smooth_speed(entry.speed_bytes_per_sec, task.progress.speed_bytes_per_sec, 0.35);
+        if task.progress.eta_seconds.is_some() {
+            entry.eta_seconds = task.progress.eta_seconds;
+        }
+        entry.updated_at = now;
+    }
+    (entry.speed_bytes_per_sec, entry.eta_seconds)
 }
 
 pub fn render_queue_tab(
@@ -76,11 +198,12 @@ pub fn render_queue_tab(
         .filter(|t| matches!(t.status, TaskStatus::Completed))
         .count();
     let downloading_tab_count = tasks.len().saturating_sub(done_count);
-    let total_speed: f64 = tasks
+    let raw_total_speed: f64 = tasks
         .iter()
         .filter(|t| t.status.is_active())
         .filter_map(|t| t.progress.speed_bytes_per_sec)
         .sum();
+    let total_speed = update_total_speed_display(state, raw_total_speed, active_count);
 
     // 1. Fixed Top Telemetry + Bandwidth Chart Card (stays pinned while scrolling)
     card_frame(palette).show(ui, |ui| {
@@ -187,7 +310,7 @@ pub fn render_queue_tab(
                     .layout(egui::Layout::top_down(egui::Align::Center)),
             );
             child_ui.spacing_mut().item_spacing.y = 1.0;
-            child_ui.label(RichText::new("总速率").size(11.0).color(palette.text_muted));
+            child_ui.label(RichText::new("实时总速率").size(11.0).color(palette.text_muted));
             child_ui.label(
                 RichText::new(format_speed(total_speed))
                     .size(13.5)
@@ -241,13 +364,14 @@ pub fn render_queue_tab(
                 let can_retry_failed = tasks.iter().any(|t| matches!(t.status, TaskStatus::Failed(_)));
 
                 let render_search = |ui: &mut egui::Ui, search: &mut String, width: f32| {
-                    ui.add_sized(
+                    let resp = ui.add_sized(
                         [width, 32.0],
                         egui::TextEdit::singleline(search)
                             .vertical_align(egui::Align::Center)
                             .margin(egui::Margin::symmetric(10, 6))
                             .hint_text("按标题或 URL 搜索..."),
                     );
+                    attach_text_edit_context_menu(&resp, search, false);
                 };
                 let render_actions_rtl = |ui: &mut egui::Ui, actions: &mut Vec<QueueAction>| {
                     if secondary_button_enabled(ui, palette, "全部重试", can_retry_failed).clicked() {
@@ -283,13 +407,14 @@ pub fn render_queue_tab(
             QueueSubTab::Completed => {
                 let has_completed = done_count > 0;
                 let render_search = |ui: &mut egui::Ui, search: &mut String, width: f32| {
-                    ui.add_sized(
+                    let resp = ui.add_sized(
                         [width, 32.0],
                         egui::TextEdit::singleline(search)
                             .vertical_align(egui::Align::Center)
                             .margin(egui::Margin::symmetric(10, 6))
                             .hint_text("按标题或 URL 搜索..."),
                     );
+                    attach_text_edit_context_menu(&resp, search, false);
                 };
                 let render_actions_rtl =
                     |ui: &mut egui::Ui, actions: &mut Vec<QueueAction>, pending_confirm: &mut bool| {
@@ -421,6 +546,8 @@ pub fn render_queue_tab(
                 continue;
             }
 
+            let (display_speed, display_eta) = smoothed_task_telemetry(&mut state.task_telemetry, &tasks[idx]);
+            let stage_txt = resolve_stage_label_with_countdown(ui.ctx(), &mut state.site_sleep_countdowns, &tasks[idx]);
             let task = &mut tasks[idx];
             let card_rect = paint_queue_card_frame(ui, palette, |ui| {
                 let card_w = ui.available_width();
@@ -562,7 +689,6 @@ pub fn render_queue_tab(
                     } else {
                         task.progress.percent
                     };
-                    let stage_txt = &task.progress.stage_label;
                     let overlay = if task.is_live && matches!(task.status, TaskStatus::Downloading) {
                         format!("LIVE  •  {stage_txt}")
                     } else {
@@ -589,7 +715,7 @@ pub fn render_queue_tab(
                     telemetry_parts.push(format!("大小: {downloaded} / {total}"));
                 }
 
-                if let Some(spd) = task.progress.speed_bytes_per_sec {
+                if let Some(spd) = display_speed {
                     telemetry_parts.push(format!("速度: {}", format_speed(spd)));
                 }
                 if matches!(task.status, TaskStatus::Completed) {
@@ -601,7 +727,7 @@ pub fn render_queue_tab(
                             format_duration(elapsed)
                         ));
                     }
-                } else if let Some(eta) = task.progress.eta_seconds {
+                } else if let Some(eta) = display_eta {
                     telemetry_parts.push(format!("剩余: {}", format_eta(eta)));
                 }
                 if let (Some(fi), Some(fc)) =
@@ -1223,5 +1349,28 @@ mod tests {
             id_warnings.is_empty(),
             "unexpected egui widget id warnings: {id_warnings:#?}"
         );
+    }
+
+    #[test]
+    fn site_sleep_countdown_ticks_down_and_resets_when_stage_changes() {
+        let ctx = egui::Context::default();
+        let mut cache = HashMap::new();
+        let mut task = make_task("sleep-task", TaskStatus::Downloading);
+        task.progress.stage_label = "站点要求等待 6 秒...".to_string();
+
+        let first = resolve_stage_label_with_countdown(&ctx, &mut cache, &task);
+        assert_eq!(first, "站点要求等待 6 秒...");
+
+        cache.get_mut(&task.id).unwrap().started_at = Instant::now() - Duration::from_millis(2200);
+        let mid = resolve_stage_label_with_countdown(&ctx, &mut cache, &task);
+        assert_eq!(mid, "站点要求等待 4 秒...");
+
+        cache.get_mut(&task.id).unwrap().started_at = Instant::now() - Duration::from_secs(6);
+        let done = resolve_stage_label_with_countdown(&ctx, &mut cache, &task);
+        assert_eq!(done, "站点等待结束，即将继续...");
+
+        task.progress.stage_label = "正在下载".to_string();
+        assert_eq!(resolve_stage_label_with_countdown(&ctx, &mut cache, &task), "正在下载");
+        assert!(!cache.contains_key(&task.id));
     }
 }

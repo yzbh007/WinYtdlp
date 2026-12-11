@@ -8,8 +8,9 @@ use crate::models::{
     format_view_count, has_list_param, is_rd_playlist_url, strip_playlist_params,
 };
 use crate::ui::theme::{
-    Palette, adaptive_thumb_size, badge, card_frame, display_extractor_name, elevated_card_frame, primary_button,
-    primary_button_enabled, render_error_banner, secondary_button, secondary_button_enabled, square_checkbox,
+    Palette, adaptive_thumb_size, attach_text_edit_context_menu, badge, card_frame, display_extractor_name,
+    elevated_card_frame, primary_button, primary_button_enabled, render_error_banner, secondary_button,
+    secondary_button_enabled, square_checkbox,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -230,6 +231,7 @@ pub fn render_probe_tab(
                     .margin(egui::Margin::symmetric(10, 6))
                     .hint_text("输入或粘贴视频、音频或播放列表URL..."),
             );
+            attach_text_edit_context_menu(&resp, url_input, false);
             resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))
         };
 
@@ -353,12 +355,13 @@ pub fn render_probe_tab(
                     .size(12.5)
                     .color(palette.text_secondary),
             );
-            ui.add(
+            let batch_resp = ui.add(
                 egui::TextEdit::multiline(&mut state.batch_urls_input)
                     .desired_rows(4)
                     .desired_width(f32::INFINITY)
                     .hint_text("https://www.youtube.com/watch?v=...\nhttps://www.bilibili.com/video/BV..."),
             );
+            attach_text_edit_context_menu(&batch_resp, &mut state.batch_urls_input, true);
             ui.horizontal(|ui| {
                 let can_batch_enqueue =
                     !state.probing && state.pending_validations == 0 && !state.batch_urls_input.trim().is_empty();
@@ -456,7 +459,7 @@ pub fn render_probe_tab(
         ui.horizontal_wrapped(|ui| {
             ui.label(
                 RichText::new("快捷画质与格式预设")
-                    .size(15.0)
+                    .size(16.5)
                     .strong()
                     .color(palette.text_primary),
             );

@@ -30,7 +30,7 @@ use crate::ui::tab_probe::{ProbeAction, ProbeTabState, render_probe_tab};
 use crate::ui::tab_queue::{QueueAction, QueueSubTab, QueueTabState, render_queue_tab};
 use crate::ui::tab_settings::{SettingsAction, SettingsTabState, render_settings_tab};
 use crate::ui::tab_toolbox::{ToolboxAction, ToolboxTabState, render_toolbox_tab};
-use crate::ui::theme::{Palette, apply_theme, secondary_button};
+use crate::ui::theme::{Palette, apply_theme, badge, secondary_button};
 use crate::ui::toast::{ToastHost, ToastKind, ToastTheme};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -189,8 +189,9 @@ impl WinYtdlpApp {
         let initial_clip = clipboard.as_mut().and_then(|cb| cb.get_text().ok()).unwrap_or_default();
         engine.start_clipboard_watcher(config.clipboard_monitor, initial_clip);
 
-        let mut speed_history = VecDeque::with_capacity(60);
-        for _ in 0..30 {
+        const SPEED_HISTORY_LEN: usize = 120;
+        let mut speed_history = VecDeque::with_capacity(SPEED_HISTORY_LEN);
+        for _ in 0..SPEED_HISTORY_LEN {
             speed_history.push_back(0.0);
         }
 
@@ -624,8 +625,16 @@ impl WinYtdlpApp {
                     self.persist_queue_now();
                 }
             }
-            WorkerEvent::Progress { task_id, progress } => {
+            WorkerEvent::Progress { task_id, mut progress } => {
                 if let Some(task) = self.tasks.iter_mut().find(|t| t.id == task_id) {
+                    if task.status.is_active() {
+                        if progress.speed_bytes_per_sec.is_none() {
+                            progress.speed_bytes_per_sec = task.progress.speed_bytes_per_sec;
+                        }
+                        if progress.eta_seconds.is_none() {
+                            progress.eta_seconds = task.progress.eta_seconds;
+                        }
+                    }
                     task.progress = progress;
                     self.queue_progress_dirty = true;
                 }
@@ -946,7 +955,7 @@ impl WinYtdlpApp {
             .filter(|t| t.status.is_active())
             .filter_map(|t| t.progress.speed_bytes_per_sec)
             .sum();
-        if self.speed_history.len() >= 60 {
+        if self.speed_history.len() >= 120 {
             self.speed_history.pop_front();
         }
         self.speed_history.push_back(total_speed);
@@ -1014,7 +1023,11 @@ impl WinYtdlpApp {
                 });
                 ui.add_space(14.0);
 
-                let active_download_count = self.tasks.iter().filter(|t| t.status.is_active()).count();
+                let downloading_tab_count = self
+                    .tasks
+                    .iter()
+                    .filter(|t| !matches!(t.status, TaskStatus::Completed))
+                    .count();
                 let nav_items = [
                     (AppTab::Probe, "新建与解析"),
                     (AppTab::Queue, "下载队列"),
@@ -1054,23 +1067,14 @@ impl WinYtdlpApp {
                                     egui::Label::new(RichText::new(label).size(14.0).strong().color(text_col))
                                         .selectable(false),
                                 );
-                                if target == AppTab::Queue && active_download_count > 0 {
+                                if target == AppTab::Queue && downloading_tab_count > 0 {
                                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                        egui::Frame::NONE
-                                            .fill(palette.accent)
-                                            .corner_radius(CornerRadius::same(10))
-                                            .inner_margin(Margin::symmetric(7, 1))
-                                            .show(ui, |ui| {
-                                                ui.add(
-                                                    egui::Label::new(
-                                                        RichText::new(active_download_count.to_string())
-                                                            .size(11.0)
-                                                            .strong()
-                                                            .color(palette.accent_fg),
-                                                    )
-                                                    .selectable(false),
-                                                );
-                                            });
+                                        badge(
+                                            ui,
+                                            &downloading_tab_count.to_string(),
+                                            palette.accent,
+                                            palette.accent_soft,
+                                        );
                                     });
                                 }
                             });
