@@ -8,10 +8,9 @@ use crate::models::{
     CompletionOutcome, DownloadTask, EngineKind, TaskStatus, format_bytes, format_duration, format_eta, format_speed,
 };
 use crate::ui::theme::{
-    Palette, adaptive_thumb_size, attach_text_edit_context_menu, badge, card_frame, custom_progress_bar,
-    danger_button, danger_button_enabled, display_extractor_name, elevated_card_frame, primary_button,
-    render_error_banner, secondary_button, secondary_button_enabled, speed_sparkline, styled_slider,
-    url_copy_icon_button,
+    Palette, adaptive_thumb_size, attach_text_edit_context_menu, badge, card_frame, custom_progress_bar, danger_button,
+    danger_button_enabled, display_extractor_name, elevated_card_frame, primary_button, render_error_banner,
+    secondary_button, secondary_button_enabled, speed_sparkline, styled_slider, url_copy_icon_button,
 };
 
 pub enum QueueAction {

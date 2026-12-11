@@ -311,9 +311,8 @@ pub fn render_probe_tab(
                 ytdlp_ready && !state.probing && state.pending_validations == 0 && !state.url_input.trim().is_empty();
             let mut probe_resp = primary_button_enabled(ui, palette, "解析媒体", can_probe);
             if !ytdlp_ready {
-                probe_resp = probe_resp.on_hover_text(
-                    "未检测到 yt-dlp.exe 内核，暂不可解析媒体；直链媒体可直接点击「直接下载」或按回车",
-                );
+                probe_resp = probe_resp
+                    .on_hover_text("未检测到 yt-dlp.exe 内核，暂不可解析媒体；直链媒体可直接点击「直接下载」或按回车");
             }
             if probe_resp.clicked() {
                 actions.push(ProbeAction::StartProbe(state.url_input.trim().to_string()));

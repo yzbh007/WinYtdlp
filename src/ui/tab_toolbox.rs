@@ -83,21 +83,21 @@ pub fn render_toolbox_tab(
                 );
                 ui.add_space(6.0);
 
-            // 1. WinYtdlp
-            render_app_row(ui, palette, state, &mut actions);
-            row_divider(ui, palette);
+                // 1. WinYtdlp
+                render_app_row(ui, palette, state, &mut actions);
+                row_divider(ui, palette);
 
-            // 2. yt-dlp
-            render_ytdlp_row(ui, palette, state, binaries, config, ytdlp_in_use, &mut actions);
-            row_divider(ui, palette);
+                // 2. yt-dlp
+                render_ytdlp_row(ui, palette, state, binaries, config, ytdlp_in_use, &mut actions);
+                row_divider(ui, palette);
 
-            // 3. FFmpeg
-            render_ffmpeg_row(ui, palette, state, binaries, config, ffmpeg_in_use, &mut actions);
-            row_divider(ui, palette);
+                // 3. FFmpeg
+                render_ffmpeg_row(ui, palette, state, binaries, config, ffmpeg_in_use, &mut actions);
+                row_divider(ui, palette);
 
-            // 4. JS 运行时（只读检测 Node / Deno / Bun）
-            render_js_runtime_row(ui, palette, binaries, &mut actions);
-        });
+                // 4. JS 运行时（只读检测 Node / Deno / Bun）
+                render_js_runtime_row(ui, palette, binaries, &mut actions);
+            });
 
         ui.add_space(8.0);
 
@@ -114,62 +114,57 @@ pub fn render_toolbox_tab(
                 );
                 ui.add_space(6.0);
 
-            // 图形渲染
-            let is_gpu = render_mode.contains("GPU");
-            let render_text = if is_gpu {
-                "● GPU 硬件加速"
-            } else {
-                "● CPU 软件渲染"
-            };
-            let render_color = if is_gpu {
-                palette.success
-            } else {
-                palette.text_secondary
-            };
-            render_env_row(
-                ui,
-                palette,
-                "图形渲染",
-                |ui| {
-                    ui.label(RichText::new(render_text).size(12.5).color(render_color));
-                },
-                None::<&str>,
-                || {},
-            );
+                // 图形渲染
+                let is_gpu = render_mode.contains("GPU");
+                let render_text = if is_gpu {
+                    "● GPU 硬件加速"
+                } else {
+                    "● CPU 软件渲染"
+                };
+                let render_color = if is_gpu {
+                    palette.success
+                } else {
+                    palette.text_secondary
+                };
+                render_env_row(
+                    ui,
+                    palette,
+                    "图形渲染",
+                    |ui| {
+                        ui.label(RichText::new(render_text).size(12.5).color(render_color));
+                    },
+                    None::<&str>,
+                    || {},
+                );
 
-            row_divider(ui, palette);
+                row_divider(ui, palette);
 
-            // 配置与数据目录
-            let data_dir = AppConfig::app_data_dir();
-            let data_dir_str = data_dir.display().to_string();
-            render_env_row(
-                ui,
-                palette,
-                "配置与数据目录",
-                |ui| {
-                    ui.add(
-                        egui::Label::new(RichText::new(&data_dir_str).size(12.5).color(palette.text_primary))
-                            .wrap_mode(egui::TextWrapMode::Truncate),
-                    )
-                    .on_hover_text(&data_dir_str);
-                },
-                Some("打开目录"),
-                || {
-                    actions.push(ToolboxAction::OpenPath(data_dir.clone()));
-                },
-            );
-        });
+                // 配置与数据目录
+                let data_dir = AppConfig::app_data_dir();
+                let data_dir_str = data_dir.display().to_string();
+                render_env_row(
+                    ui,
+                    palette,
+                    "配置与数据目录",
+                    |ui| {
+                        ui.add(
+                            egui::Label::new(RichText::new(&data_dir_str).size(12.5).color(palette.text_primary))
+                                .wrap_mode(egui::TextWrapMode::Truncate),
+                        )
+                        .on_hover_text(&data_dir_str);
+                    },
+                    Some("打开目录"),
+                    || {
+                        actions.push(ToolboxAction::OpenPath(data_dir.clone()));
+                    },
+                );
+            });
     });
 
     actions
 }
 
-fn render_app_row(
-    ui: &mut egui::Ui,
-    palette: Palette,
-    state: &mut ToolboxTabState,
-    actions: &mut Vec<ToolboxAction>,
-) {
+fn render_app_row(ui: &mut egui::Ui, palette: Palette, state: &mut ToolboxTabState, actions: &mut Vec<ToolboxAction>) {
     let has_new_version = state.app_update_info.as_ref().is_some_and(|i| i.has_update);
     let action_width = if state.downloading_app_update {
         0.0
@@ -230,7 +225,11 @@ fn render_app_row(
 
             if let Some(err) = &state.app_update_error {
                 ui.add_space(2.0);
-                ui.label(RichText::new(format!("检查更新提示: {err}")).size(12.0).color(palette.warning));
+                ui.label(
+                    RichText::new(format!("检查更新提示: {err}"))
+                        .size(12.0)
+                        .color(palette.warning),
+                );
             } else if let Some(msg) = &state.app_update_message {
                 ui.add_space(2.0);
                 ui.label(RichText::new(msg).size(12.0).color(palette.accent));
@@ -316,12 +315,7 @@ fn render_ytdlp_row(
         actions,
         |ui, actions| {
             ui.horizontal_wrapped(|ui| {
-                ui.label(
-                    RichText::new("yt-dlp")
-                        .size(16.0)
-                        .strong()
-                        .color(palette.text_primary),
-                );
+                ui.label(RichText::new("yt-dlp").size(16.0).strong().color(palette.text_primary));
                 if binaries.ytdlp_path.is_some() {
                     badge(ui, "已就绪", palette.success, palette.success.gamma_multiply(0.16));
                 } else {
@@ -430,12 +424,7 @@ fn render_ffmpeg_row(
         actions,
         |ui, actions| {
             ui.horizontal_wrapped(|ui| {
-                ui.label(
-                    RichText::new("FFmpeg")
-                        .size(16.0)
-                        .strong()
-                        .color(palette.text_primary),
-                );
+                ui.label(RichText::new("FFmpeg").size(16.0).strong().color(palette.text_primary));
                 if binaries.ffmpeg_path.is_some() {
                     badge(ui, "已就绪", palette.success, palette.success.gamma_multiply(0.16));
                 } else {
@@ -533,12 +522,7 @@ fn render_js_runtime_row(
 ) {
     let title = binaries.js_runtime_name.as_deref().unwrap_or("JS 运行时");
     ui.horizontal_wrapped(|ui| {
-        ui.label(
-            RichText::new(title)
-                .size(16.0)
-                .strong()
-                .color(palette.text_primary),
-        );
+        ui.label(RichText::new(title).size(16.0).strong().color(palette.text_primary));
         if binaries.js_runtime_path.is_some() {
             badge(ui, "已就绪", palette.success, palette.success.gamma_multiply(0.16));
         } else {
@@ -596,10 +580,14 @@ fn render_split_row(
             } else {
                 avail_w
             };
-            ui.allocate_ui_with_layout(Vec2::new(left_w, 0.0), egui::Layout::top_down(egui::Align::LEFT), |ui| {
-                ui.set_max_width(left_w);
-                render_left(ui, actions);
-            });
+            ui.allocate_ui_with_layout(
+                Vec2::new(left_w, 0.0),
+                egui::Layout::top_down(egui::Align::LEFT),
+                |ui| {
+                    ui.set_max_width(left_w);
+                    render_left(ui, actions);
+                },
+            );
             if right_reserve_width > 0.0 {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     render_right(ui, actions);
@@ -632,13 +620,21 @@ fn render_env_row(
         let val_w = (avail_w - label_w - btn_w - 16.0).max(120.0);
 
         ui.horizontal(|ui| {
-            ui.allocate_ui_with_layout(Vec2::new(label_w, 0.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                ui.label(RichText::new(label).size(12.5).color(palette.text_secondary));
-            });
-            ui.allocate_ui_with_layout(Vec2::new(val_w, 0.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                ui.set_max_width(val_w);
-                render_value(ui);
-            });
+            ui.allocate_ui_with_layout(
+                Vec2::new(label_w, 0.0),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    ui.label(RichText::new(label).size(12.5).color(palette.text_secondary));
+                },
+            );
+            ui.allocate_ui_with_layout(
+                Vec2::new(val_w, 0.0),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    ui.set_max_width(val_w);
+                    render_value(ui);
+                },
+            );
             if let Some(btn_lbl) = action_label {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if secondary_button(ui, palette, btn_lbl).clicked() {
@@ -653,10 +649,14 @@ fn render_env_row(
         ui.horizontal(|ui| {
             let btn_w = if action_label.is_some() { 96.0 } else { 0.0 };
             let val_w = (avail_w - btn_w - 8.0).max(120.0);
-            ui.allocate_ui_with_layout(Vec2::new(val_w, 0.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                ui.set_max_width(val_w);
-                render_value(ui);
-            });
+            ui.allocate_ui_with_layout(
+                Vec2::new(val_w, 0.0),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    ui.set_max_width(val_w);
+                    render_value(ui);
+                },
+            );
             if let Some(btn_lbl) = action_label {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if secondary_button(ui, palette, btn_lbl).clicked() {
@@ -671,8 +671,11 @@ fn render_env_row(
 fn row_divider(ui: &mut egui::Ui, palette: Palette) {
     ui.add_space(3.0);
     let rect = ui.allocate_space(Vec2::new(ui.available_width(), 1.0)).1;
-    ui.painter()
-        .hline(rect.x_range(), rect.center().y, egui::Stroke::new(1.0_f32, palette.border.gamma_multiply(0.6)));
+    ui.painter().hline(
+        rect.x_range(),
+        rect.center().y,
+        egui::Stroke::new(1.0_f32, palette.border.gamma_multiply(0.6)),
+    );
     ui.add_space(3.0);
 }
 

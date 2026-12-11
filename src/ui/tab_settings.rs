@@ -184,12 +184,7 @@ fn render_header_actions(
     }
 }
 
-fn render_preset_selector(
-    ui: &mut egui::Ui,
-    state: &mut SettingsTabState,
-    config: &AppConfig,
-    is_dirty: bool,
-) {
+fn render_preset_selector(ui: &mut egui::Ui, state: &mut SettingsTabState, config: &AppConfig, is_dirty: bool) {
     if config.saved_presets.is_empty() {
         return;
     }
@@ -235,7 +230,12 @@ pub fn render_settings_tab(
         if header_w >= 640.0 {
             ui.horizontal(|ui| {
                 ui.spacing_mut().interact_size.y = ROW_HEIGHT;
-                ui.label(RichText::new("进阶配置").size(19.0).strong().color(palette.text_primary));
+                ui.label(
+                    RichText::new("进阶配置")
+                        .size(19.0)
+                        .strong()
+                        .color(palette.text_primary),
+                );
                 if !config.saved_presets.is_empty() {
                     ui.add_space(8.0);
                     render_preset_selector(ui, state, config, is_dirty);
@@ -248,7 +248,12 @@ pub fn render_settings_tab(
         } else {
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().interact_size.y = ROW_HEIGHT;
-                ui.label(RichText::new("进阶配置").size(19.0).strong().color(palette.text_primary));
+                ui.label(
+                    RichText::new("进阶配置")
+                        .size(19.0)
+                        .strong()
+                        .color(palette.text_primary),
+                );
                 render_preset_selector(ui, state, config, is_dirty);
             });
             ui.add_space(6.0);
@@ -274,8 +279,9 @@ pub fn render_settings_tab(
 
     ui.add_space(10.0);
 
-    egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-        match state.sub_tab {
+    egui::ScrollArea::vertical()
+        .auto_shrink([false, false])
+        .show(ui, |ui| match state.sub_tab {
             SettingsSubTab::General => {
                 let (options, clipboard_monitor) = split_active_options(config, state.editing_preset_name.as_deref());
                 render_general_tab(ui, palette, options, clipboard_monitor, &mut actions);
@@ -291,8 +297,7 @@ pub fn render_settings_tab(
             SettingsSubTab::PlaylistAndAdvanced => {
                 render_playlist_and_advanced_tab(ui, palette, state, config, is_dirty, &mut actions);
             }
-        }
-    });
+        });
 
     if let Some(target) = state.pending_switch_preset.clone() {
         let current_label = state.editing_preset_name.as_deref().unwrap_or("通用默认配置");
@@ -597,11 +602,7 @@ fn render_general_tab(
             &mut options.windows_filenames,
             "强制兼容 Windows 安全文件名 (--windows-filenames)",
         );
-        square_checkbox(
-            ui,
-            clipboard_monitor,
-            "剪贴板链接自动监听（自动捕获媒体链接并解析）",
-        );
+        square_checkbox(ui, clipboard_monitor, "剪贴板链接自动监听（自动捕获媒体链接并解析）");
     });
 }
 
@@ -1055,9 +1056,11 @@ fn render_playlist_and_advanced_tab(
             ui.add_space(4.0);
             ui.add(
                 egui::Label::new(
-                    RichText::new("附加参数追加在命令行末尾，请勿与已有配置项冲突。高危命令执行与路径重定向参数会被自动过滤。")
-                        .size(11.5)
-                        .color(palette.text_muted),
+                    RichText::new(
+                        "附加参数追加在命令行末尾，请勿与已有配置项冲突。高危命令执行与路径重定向参数会被自动过滤。",
+                    )
+                    .size(11.5)
+                    .color(palette.text_muted),
                 )
                 .wrap(),
             );

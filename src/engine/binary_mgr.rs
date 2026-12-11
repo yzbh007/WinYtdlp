@@ -160,7 +160,11 @@ pub async fn check_app_update(proxy: Option<&str>) -> anyhow::Result<AppUpdateIn
     parse_app_update_release_json(env!("CARGO_PKG_VERSION"), &json)
 }
 
-pub async fn download_app_installer<F>(installer_url: &str, proxy: Option<&str>, mut on_progress: F) -> anyhow::Result<PathBuf>
+pub async fn download_app_installer<F>(
+    installer_url: &str,
+    proxy: Option<&str>,
+    mut on_progress: F,
+) -> anyhow::Result<PathBuf>
 where
     F: FnMut(u64, Option<u64>) + Send,
 {
@@ -176,7 +180,13 @@ where
         .unwrap_or("WinYtdlp-Setup.exe");
     let safe_name: String = raw_name
         .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') { c } else { '_' })
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
         .collect();
     let target_path = updates_dir.join(&safe_name);
     let part_path = updates_dir.join(format!("{safe_name}.part"));

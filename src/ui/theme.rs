@@ -329,12 +329,8 @@ pub fn danger_button_enabled(ui: &mut egui::Ui, palette: Palette, label: &str, e
 
 /// Convert a character-index range (`CCursor` indices) into a UTF-8 byte range in `text`.
 fn char_range_to_byte_range(text: &str, start_char: usize, end_char: usize) -> std::ops::Range<usize> {
-    let char_to_byte = |target: usize| -> usize {
-        text.char_indices()
-            .nth(target)
-            .map(|(b, _)| b)
-            .unwrap_or(text.len())
-    };
+    let char_to_byte =
+        |target: usize| -> usize { text.char_indices().nth(target).map(|(b, _)| b).unwrap_or(text.len()) };
     let s = char_to_byte(start_char.min(end_char));
     let e = char_to_byte(start_char.max(end_char));
     s..e
@@ -440,18 +436,16 @@ pub fn attach_text_edit_context_menu(resp: &egui::Response, text: &mut String, m
                 let inserted_chars = clip.chars().count();
                 text.replace_range(byte_range, &clip);
                 let new_pos = a + inserted_chars;
-                state.cursor.set_char_range(Some(egui::text::CCursorRange::one(
-                    egui::text::CCursor::new(new_pos),
-                )));
+                state
+                    .cursor
+                    .set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(new_pos))));
                 state.clone().store(&ctx, resp.id);
             }
             resp.request_focus();
             ui.close();
         }
 
-        if ui
-            .add_enabled(has_selection, egui::Button::new("删除"))
-            .clicked()
+        if ui.add_enabled(has_selection, egui::Button::new("删除")).clicked()
             && let Some((a, b)) = sel_range
         {
             let byte_range = char_range_to_byte_range(text, a, b);
@@ -479,10 +473,7 @@ pub fn attach_text_edit_context_menu(resp: &egui::Response, text: &mut String, m
             ui.close();
         }
 
-        if ui
-            .add_enabled(!text.is_empty(), egui::Button::new("清空"))
-            .clicked()
-        {
+        if ui.add_enabled(!text.is_empty(), egui::Button::new("清空")).clicked() {
             text.clear();
             state
                 .cursor
