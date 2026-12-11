@@ -114,6 +114,10 @@ cargo clippy --all-targets
 # 运行全部单元测试
 cargo test --locked
 
+# 安全漏洞审计（与 GitHub Actions audit.yml 一致，会自动读取 .cargo/audit.toml）
+cargo install --locked cargo-audit   # 首次运行安装一次即可
+cargo audit
+
 # 启动桌面 GUI（Release 模式）
 cargo run --release
 ```
@@ -123,8 +127,10 @@ cargo run --release
 
 ```text
 WinYtdlp/
-├── .cargo/config.toml              # Windows MSVC 静态链接 CRT (+crt-static) 配置
-├── .github/workflows/release.yml   # GitHub Actions 自动测试、打包与 Release 工作流
+├── .cargo/
+│   ├── audit.toml                  # cargo-audit 漏洞忽略策略（与 CI 共用）
+│   └── config.toml                 # Windows MSVC 静态链接 CRT (+crt-static) 配置
+├── .github/workflows/              # GitHub Actions (ci.yml / audit.yml / release.yml)
 ├── assets/                         # 窗口、侧边栏图标及 PE 内嵌多分辨率 app.ico
 ├── installer/                      # Inno Setup 安装脚本 (WinYtdlp.iss) 与简体中文语言包
 ├── scripts/build-release.ps1       # 本地一键打包脚本（生成 .exe 安装包、便携 .zip 与校验）

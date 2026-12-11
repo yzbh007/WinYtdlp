@@ -1,0 +1,7 @@
+[advisories]
+ignore = [
+    # Transitive dependency of sqlx 0.8 (not used by SQLite + rustls).
+    "RUSTSEC-2023-0071",
+    # Bundled SQLite in sqlx 0.8; WinYtdlp only opens its own local DB in %LOCALAPPDATA%\WinYtdlp.
+    "RUSTSEC-2026-0459",
+]

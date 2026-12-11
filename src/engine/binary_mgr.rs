@@ -703,7 +703,7 @@ fn extract_ffmpeg_from_zip(zip_path: &Path, bin_dir: &Path) -> anyhow::Result<()
         if entry.is_dir() {
             continue;
         }
-        let name = entry.name().replace('\\', "/");
+        let name = entry.name()?.replace('\\', "/");
         let target_name = if name.ends_with("/bin/ffmpeg.exe") || name == "ffmpeg.exe" {
             extracted_ffmpeg = true;
             Some("ffmpeg.exe")
