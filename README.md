@@ -24,7 +24,7 @@
   <a href="https://github.com/launchbadge/sqlx"><img src="https://img.shields.io/badge/Storage-SQLx%20%2B%20SQLite%20WAL-0f766e?style=flat-square&logo=sqlite&logoColor=white" alt="sqlx" /></a>
   <a href="https://github.com/seanmonstar/reqwest"><img src="https://img.shields.io/badge/HTTP-reqwest%20(rustls)-0891b2?style=flat-square" alt="reqwest" /></a>
   <a href="https://github.com/yt-dlp/yt-dlp"><img src="https://img.shields.io/badge/Engine-yt--dlp%20%2B%20FFmpeg-dc2626?style=flat-square&logo=ffmpeg&logoColor=white" alt="yt-dlp" /></a>
-  <a href="installer/WinYtdlp.iss"><img src="https://img.shields.io/badge/Installer-Inno%20Setup%206.5-475569?style=flat-square" alt="inno-setup" /></a>
+  <a href="installer/WinYtdlp.iss"><img src="https://img.shields.io/badge/Installer-Inno%20Setup%206.7.4-475569?style=flat-square" alt="inno-setup" /></a>
 </p>
 
 ## 功能特性
@@ -162,7 +162,7 @@ WinYtdlp/
 ### 本地手动打包
 
 ```powershell
-# 生成便携版 .zip；若本机已安装 Inno Setup 6.5+，将同步生成安装程序 .exe
+# 生成便携版 .zip；若本机已安装 Inno Setup 6.6+，将同步生成安装程序 .exe
 .\scripts\build-release.ps1
 ```
 

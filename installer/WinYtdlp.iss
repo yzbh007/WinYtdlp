@@ -1,4 +1,4 @@
-﻿; WinYtdlp Inno Setup 6.5+ Script
+; WinYtdlp Inno Setup 6.6+ Script
 ; Local usage:  ISCC.exe /DAppVersion=0.1.0 installer\WinYtdlp.iss
 ; Optional bundle: ISCC.exe /DAppVersion=0.1.0 /DBundleDir=..\bundle installer\WinYtdlp.iss
 

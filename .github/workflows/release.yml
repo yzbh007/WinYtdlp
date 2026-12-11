@@ -86,7 +86,7 @@ jobs:
           "version=$cleanVer" >> $env:GITHUB_OUTPUT
           "tag=$tagName" >> $env:GITHUB_OUTPUT
 
-      - name: Ensure Inno Setup 6.5+
+      - name: Ensure Inno Setup 6.7.4+
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -102,21 +102,21 @@ jobs:
           if ($isccPath) {
             $verRaw = (Get-Item $isccPath).VersionInfo.FileVersionRaw
             Write-Host "Found preinstalled ISCC: $verRaw at $isccPath"
-            if ($verRaw -ge [version]'6.5.0.0') {
+            if ($verRaw -ge [version]'6.7.4.0') {
               $needInstall = $false
               (Split-Path -Parent $isccPath) >> $env:GITHUB_PATH
             }
           }
 
           if ($needInstall) {
-            Write-Host "Installing Inno Setup 6.5.0..."
-            $installer = '.\innosetup-6.5.0.exe'
-            $expectedSha256 = '79b7a1063b3888bb8eceb44a8c28e90ccdaa22ac71f9272de1dac79b42941dbd'
-            curl.exe -fsSL -o $installer https://github.com/jrsoftware/issrc/releases/download/is-6_5_0/innosetup-6.5.0.exe
+            Write-Host "Installing Inno Setup 6.7.4..."
+            $installer = '.\innosetup-6.7.4.exe'
+            $expectedSha256 = 'a549929319f9120716677c685535ca4671e4b937b5fdc87e2585f32d8eb30e8c'
+            curl.exe -fsSL -o $installer https://github.com/jrsoftware/issrc/releases/download/is-6_7_4/innosetup-6.7.4.exe
             $actualSha256 = (Get-FileHash -Path $installer -Algorithm SHA256).Hash.ToLowerInvariant()
             if ($actualSha256 -ne $expectedSha256) {
               Remove-Item $installer -Force -ErrorAction SilentlyContinue
-              throw "Inno Setup 6.5.0 SHA-256 mismatch! Expected $expectedSha256, got $actualSha256"
+              throw "Inno Setup 6.7.4 SHA-256 mismatch! Expected $expectedSha256, got $actualSha256"
             }
             Start-Process -FilePath $installer -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/SP-' -Wait
             Remove-Item $installer -Force
@@ -135,6 +135,9 @@ jobs:
 
           # 1. Inno Setup Installer (.exe)
           ISCC.exe "/DAppVersion=$ver" "installer\WinYtdlp.iss"
+          if ($LASTEXITCODE -ne 0) {
+            throw "ISCC.exe failed with exit code $LASTEXITCODE"
+          }
 
           # 2. Portable Zip
           $portableStage = Join-Path $distDir "WinYtdlp-$ver-windows-x64-portable"
