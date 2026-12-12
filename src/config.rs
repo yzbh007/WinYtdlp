@@ -411,6 +411,7 @@ pub struct SavedPreset {
 #[serde(default)]
 pub struct AppConfig {
     pub dark_mode: bool,
+    pub sidebar_collapsed: bool,
     pub max_concurrent_downloads: usize,
     pub clipboard_monitor: bool,
     pub custom_ytdlp_path: Option<PathBuf>,
@@ -423,6 +424,7 @@ impl Default for AppConfig {
     fn default() -> Self {
         Self {
             dark_mode: true,
+            sidebar_collapsed: false,
             max_concurrent_downloads: 3,
             clipboard_monitor: false,
             custom_ytdlp_path: None,

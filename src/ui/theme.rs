@@ -309,6 +309,10 @@ pub enum NavIcon {
     Queue,
     Settings,
     Toolbox,
+    Moon,
+    Sun,
+    SidebarCollapse,
+    SidebarExpand,
 }
 
 /// Paint a crisp 18x18 linear vector icon for sidebar navigation items.
@@ -385,6 +389,80 @@ pub fn paint_nav_icon(ui: &mut egui::Ui, icon: NavIcon, color: Color32) {
             }
             painter.add(egui::epaint::PathShape::closed_line(pts, stroke));
             painter.circle_stroke(c, 2.3, stroke);
+        }
+        NavIcon::Moon => {
+            // Exact analytical intersection of outer circle (c, r1) and cutout circle (c2, r2)
+            let r1 = 6.6_f32;
+            let r2 = 5.4_f32;
+            let offset = egui::vec2(2.8, -2.8);
+            let c2 = c + offset;
+            let d = offset.length();
+            let dir_angle = offset.y.atan2(offset.x); // -PI/4 (top-right)
+            let alpha = ((r1 * r1 + d * d - r2 * r2) / (2.0 * r1 * d)).clamp(-1.0, 1.0).acos();
+
+            let outer_start = dir_angle + alpha;
+            let outer_end = dir_angle - alpha + std::f32::consts::TAU;
+            let mut pts = Vec::with_capacity(32);
+            for i in 0..=18 {
+                let t = (i as f32) / 18.0;
+                let a = outer_start + (outer_end - outer_start) * t;
+                pts.push(c + egui::vec2(a.cos() * r1, a.sin() * r1));
+            }
+
+            let p_top = c + egui::vec2(outer_end.cos() * r1, outer_end.sin() * r1);
+            let p_right = c + egui::vec2(outer_start.cos() * r1, outer_start.sin() * r1);
+            let mut inner_start = (p_top.y - c2.y).atan2(p_top.x - c2.x);
+            let mut inner_end = (p_right.y - c2.y).atan2(p_right.x - c2.x);
+            // Sweep counter-clockwise (decreasing angle) along the bottom-left of c2
+            if inner_start < inner_end {
+                inner_start += std::f32::consts::TAU;
+            }
+            if inner_start - inner_end > std::f32::consts::PI {
+                inner_end += std::f32::consts::TAU;
+            }
+            for i in 1..12 {
+                let t = (i as f32) / 12.0;
+                let a = inner_start + (inner_end - inner_start) * t;
+                pts.push(c2 + egui::vec2(a.cos() * r2, a.sin() * r2));
+            }
+            painter.add(egui::epaint::PathShape::closed_line(pts, stroke));
+        }
+        NavIcon::Sun => {
+            painter.circle_stroke(c, 3.2, stroke);
+            let ray_stroke = Stroke::new(1.5_f32, color);
+            for i in 0..8 {
+                let a = (i as f32) * std::f32::consts::FRAC_PI_4;
+                let dir = egui::vec2(a.cos(), a.sin());
+                painter.line_segment([c + dir * 5.2, c + dir * 7.2], ray_stroke);
+            }
+        }
+        NavIcon::SidebarCollapse | NavIcon::SidebarExpand => {
+            let box_rect = Rect::from_center_size(c, egui::vec2(14.0, 14.0));
+            painter.rect_stroke(box_rect, CornerRadius::same(3), stroke, egui::StrokeKind::Inside);
+            let div_x = snap(c.x - 2.0);
+            painter.line_segment(
+                [
+                    egui::pos2(div_x, box_rect.top() + 1.0),
+                    egui::pos2(div_x, box_rect.bottom() - 1.0),
+                ],
+                stroke,
+            );
+            let mid_x = snap(c.x + 2.4);
+            let tip_offset = if matches!(icon, NavIcon::SidebarCollapse) {
+                -2.0
+            } else {
+                2.0
+            };
+            let base_x = mid_x - tip_offset * 0.5;
+            let tip_x = mid_x + tip_offset * 0.5;
+            painter.add(egui::epaint::PathShape::line(
+                vec![
+                    egui::pos2(base_x, c.y - 2.3),
+                    egui::pos2(tip_x, c.y),
+                    egui::pos2(base_x, c.y + 2.3),
+                ],
+                stroke,
+            ));
         }
     }
 }

@@ -30,7 +30,7 @@ use crate::ui::tab_probe::{ProbeAction, ProbeTabState, render_probe_tab};
 use crate::ui::tab_queue::{QueueAction, QueueSubTab, QueueTabState, render_queue_tab};
 use crate::ui::tab_settings::{SettingsAction, SettingsTabState, render_settings_tab};
 use crate::ui::tab_toolbox::{ToolboxAction, ToolboxContext, ToolboxTabState, render_toolbox_tab};
-use crate::ui::theme::{NavIcon, Palette, apply_theme, badge, paint_nav_icon, secondary_button};
+use crate::ui::theme::{NavIcon, Palette, apply_theme, badge, paint_nav_icon};
 use crate::ui::toast::{ToastHost, ToastKind, ToastTheme};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1002,25 +1002,44 @@ impl WinYtdlpApp {
         }
 
         let palette = Palette::from_dark(self.config.dark_mode);
+        let sidebar_collapsed = self.config.sidebar_collapsed;
 
         // Left navigation sidebar
         egui::Panel::left("nav_sidebar")
             .resizable(false)
-            .exact_size(216.0)
+            .exact_size(if sidebar_collapsed { 74.0 } else { 216.0 })
+            .show_separator_line(false)
             .frame(
                 egui::Frame::NONE
                     .fill(palette.bg_sidebar)
-                    .stroke(Stroke::new(1.0_f32, palette.border))
-                    .inner_margin(Margin::same(14)),
+                    .stroke(Stroke::NONE)
+                    .inner_margin(if sidebar_collapsed {
+                        Margin::symmetric(10, 14)
+                    } else {
+                        Margin::same(14)
+                    }),
             )
             .show_inside(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.add(
-                        egui::Image::new(egui::include_image!("../../assets/sidebar_icon.png"))
-                            .fit_to_exact_size(egui::vec2(26.0, 26.0)),
-                    );
-                    ui.label(RichText::new("WinYtdlp").size(22.0).strong().color(palette.accent));
-                });
+                ui.allocate_ui_with_layout(
+                    egui::vec2(ui.available_width(), 30.0),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        if sidebar_collapsed {
+                            ui.centered_and_justified(|ui| {
+                                ui.add(
+                                    egui::Image::new(egui::include_image!("../../assets/sidebar_icon.png"))
+                                        .fit_to_exact_size(egui::vec2(28.0, 28.0)),
+                                );
+                            });
+                        } else {
+                            ui.add(
+                                egui::Image::new(egui::include_image!("../../assets/sidebar_icon.png"))
+                                    .fit_to_exact_size(egui::vec2(26.0, 26.0)),
+                            );
+                            ui.label(RichText::new("WinYtdlp").size(22.0).strong().color(palette.accent));
+                        }
+                    },
+                );
                 ui.add_space(14.0);
 
                 let downloading_tab_count = self
@@ -1058,32 +1077,66 @@ impl WinYtdlpApp {
                     let frame_resp = egui::Frame::NONE
                         .fill(fill)
                         .stroke(stroke)
-                        .corner_radius(CornerRadius::same(8))
-                        .inner_margin(Margin::symmetric(14, 11))
+                        .corner_radius(CornerRadius::same(if sidebar_collapsed { 10 } else { 8 }))
+                        .inner_margin(if sidebar_collapsed {
+                            Margin::symmetric(0, 11)
+                        } else {
+                            Margin::symmetric(14, 11)
+                        })
                         .show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 10.0;
-                                paint_nav_icon(ui, icon, text_col);
-                                ui.add(
-                                    egui::Label::new(RichText::new(label).size(15.0).strong().color(text_col))
-                                        .selectable(false),
+                            let row_w = ui.available_width();
+                            ui.set_width(row_w);
+                            if sidebar_collapsed {
+                                ui.allocate_ui_with_layout(
+                                    egui::vec2(row_w, 22.0),
+                                    egui::Layout::centered_and_justified(egui::Direction::LeftToRight),
+                                    |ui| {
+                                        paint_nav_icon(ui, icon, text_col);
+                                    },
                                 );
-                                if target == AppTab::Queue && downloading_tab_count > 0 {
-                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                        badge(
-                                            ui,
-                                            &downloading_tab_count.to_string(),
-                                            palette.accent,
-                                            palette.accent_soft,
+                            } else {
+                                ui.allocate_ui_with_layout(
+                                    egui::vec2(row_w, 22.0),
+                                    egui::Layout::left_to_right(egui::Align::Center),
+                                    |ui| {
+                                        ui.spacing_mut().item_spacing.x = 10.0;
+                                        paint_nav_icon(ui, icon, text_col);
+                                        ui.add(
+                                            egui::Label::new(RichText::new(label).size(15.0).strong().color(text_col))
+                                                .selectable(false),
                                         );
-                                    });
-                                }
-                            });
+                                        if target == AppTab::Queue && downloading_tab_count > 0 {
+                                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                                badge(
+                                                    ui,
+                                                    &downloading_tab_count.to_string(),
+                                                    palette.accent,
+                                                    palette.accent_soft,
+                                                );
+                                            });
+                                        }
+                                    },
+                                );
+                            }
                         });
-                    let resp = ui
+                    if sidebar_collapsed && target == AppTab::Queue && downloading_tab_count > 0 {
+                        let dot_pos = egui::pos2(
+                            frame_resp.response.rect.right() - 10.0,
+                            frame_resp.response.rect.top() + 9.0,
+                        );
+                        ui.painter().circle_filled(dot_pos, 3.5, palette.accent);
+                    }
+                    let mut resp = ui
                         .interact(frame_resp.response.rect, item_id, egui::Sense::click())
                         .on_hover_cursor(egui::CursorIcon::PointingHand);
+                    if sidebar_collapsed {
+                        let tip = if target == AppTab::Queue && downloading_tab_count > 0 {
+                            format!("{label} ({downloading_tab_count})")
+                        } else {
+                            label.to_string()
+                        };
+                        resp = resp.on_hover_text(tip);
+                    }
                     if resp.clicked() {
                         self.tab = target;
                     }
@@ -1094,6 +1147,45 @@ impl WinYtdlpApp {
                     .frame(egui::Frame::NONE)
                     .show_separator_line(false)
                     .show_inside(ui, |ui| {
+                        if sidebar_collapsed {
+                            let (theme_icon, theme_tip) = if self.config.dark_mode {
+                                (NavIcon::Sun, "切换为浅色主题")
+                            } else {
+                                (NavIcon::Moon, "切换为深色主题")
+                            };
+                            if sidebar_collapsed_icon_btn(
+                                ui,
+                                palette,
+                                "sidebar_theme_toggle_collapsed",
+                                theme_icon,
+                                None,
+                                theme_tip,
+                            ) {
+                                self.config.dark_mode = !self.config.dark_mode;
+                                let new_pal = Palette::from_dark(self.config.dark_mode);
+                                apply_theme(&ctx, new_pal);
+                                if !self.config_read_blocked {
+                                    let _ = self.config.save();
+                                }
+                            }
+
+                            ui.add_space(2.0);
+                            if sidebar_collapsed_icon_btn(
+                                ui,
+                                palette,
+                                "sidebar_expand_btn",
+                                NavIcon::SidebarExpand,
+                                None,
+                                "展开侧边栏",
+                            ) {
+                                self.config.sidebar_collapsed = false;
+                                if !self.config_read_blocked {
+                                    let _ = self.config.save();
+                                }
+                            }
+                            return;
+                        }
+
                         let status_card_id = ui.id().with("sidebar_kernel_status_card");
                         let status_hovered = ui.ctx().read_response(status_card_id).is_some_and(|r| r.hovered());
                         let status_stroke = if status_hovered {
@@ -1171,16 +1263,38 @@ impl WinYtdlpApp {
                             self.tab = AppTab::Toolbox;
                         }
 
-                        ui.add_space(6.0);
-                        let theme_btn_label = if self.config.dark_mode {
-                            "切换为浅色主题"
+                        ui.add_space(8.0);
+                        let (theme_icon, theme_btn_label) = if self.config.dark_mode {
+                            (NavIcon::Sun, "切换为浅色主题")
                         } else {
-                            "切换为深色主题"
+                            (NavIcon::Moon, "切换为深色主题")
                         };
-                        if secondary_button(ui, palette, theme_btn_label).clicked() {
+                        if sidebar_footer_menu_row(
+                            ui,
+                            palette,
+                            "sidebar_theme_toggle",
+                            theme_icon,
+                            palette.text_secondary,
+                            theme_btn_label,
+                        ) {
                             self.config.dark_mode = !self.config.dark_mode;
                             let new_pal = Palette::from_dark(self.config.dark_mode);
                             apply_theme(&ctx, new_pal);
+                            if !self.config_read_blocked {
+                                let _ = self.config.save();
+                            }
+                        }
+
+                        ui.add_space(2.0);
+                        if sidebar_footer_menu_row(
+                            ui,
+                            palette,
+                            "sidebar_collapse_btn",
+                            NavIcon::SidebarCollapse,
+                            palette.text_secondary,
+                            "收起侧边栏",
+                        ) {
+                            self.config.sidebar_collapsed = true;
                             if !self.config_read_blocked {
                                 let _ = self.config.save();
                             }
@@ -2056,6 +2170,93 @@ fn reveal_in_explorer(path: &Path) {
             let _ = open::that(parent);
         }
     }
+}
+
+fn sidebar_collapsed_icon_btn(
+    ui: &mut egui::Ui,
+    palette: Palette,
+    id_key: &str,
+    icon: NavIcon,
+    icon_color_override: Option<egui::Color32>,
+    tooltip: &str,
+) -> bool {
+    let btn_id = ui.id().with(id_key);
+    let hovered = ui.ctx().read_response(btn_id).is_some_and(|r| r.hovered());
+    let fill = if hovered {
+        palette.accent_soft.gamma_multiply(0.45)
+    } else {
+        egui::Color32::TRANSPARENT
+    };
+    let icon_col = icon_color_override.unwrap_or(if hovered {
+        palette.text_primary
+    } else {
+        palette.text_secondary
+    });
+
+    let frame_resp = egui::Frame::NONE
+        .fill(fill)
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(Margin::symmetric(0, 9))
+        .show(ui, |ui| {
+            let row_w = ui.available_width();
+            ui.set_width(row_w);
+            ui.allocate_ui_with_layout(
+                egui::vec2(row_w, 20.0),
+                egui::Layout::centered_and_justified(egui::Direction::LeftToRight),
+                |ui| {
+                    paint_nav_icon(ui, icon, icon_col);
+                },
+            );
+        });
+
+    ui.interact(frame_resp.response.rect, btn_id, egui::Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(tooltip)
+        .clicked()
+}
+
+fn sidebar_footer_menu_row(
+    ui: &mut egui::Ui,
+    palette: Palette,
+    id_key: &str,
+    icon: NavIcon,
+    icon_color: egui::Color32,
+    label: &str,
+) -> bool {
+    let row_id = ui.id().with(id_key);
+    let hovered = ui.ctx().read_response(row_id).is_some_and(|r| r.hovered());
+    let fill = if hovered {
+        palette.accent_soft.gamma_multiply(0.45)
+    } else {
+        egui::Color32::TRANSPARENT
+    };
+    let text_col = if hovered {
+        palette.text_primary
+    } else {
+        palette.text_secondary
+    };
+
+    let frame_resp = egui::Frame::NONE
+        .fill(fill)
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(Margin::symmetric(14, 9))
+        .show(ui, |ui| {
+            let row_w = ui.available_width();
+            ui.set_width(row_w);
+            ui.allocate_ui_with_layout(
+                egui::vec2(row_w, 20.0),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    ui.spacing_mut().item_spacing.x = 10.0;
+                    paint_nav_icon(ui, icon, icon_color);
+                    ui.add(egui::Label::new(RichText::new(label).size(14.5).color(text_col)).selectable(false));
+                },
+            );
+        });
+
+    ui.interact(frame_resp.response.rect, row_id, egui::Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .clicked()
 }
 
 fn sanitize_path_segment(raw: &str) -> String {
