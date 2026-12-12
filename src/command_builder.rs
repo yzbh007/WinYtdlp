@@ -697,9 +697,14 @@ fn resolve_effective_output_template(options: &DownloadOptions, url: &str) -> Op
     (!effective_tpl.is_empty()).then_some(effective_tpl)
 }
 
-fn display_path_without_verbatim(path: &Path) -> String {
+/// Strip Windows verbatim path prefixes (`\\?\` and `\\?\UNC\`) for user-facing display and shell tools.
+pub(crate) fn display_path_without_verbatim(path: &Path) -> String {
     let s = path.to_string_lossy();
-    s.strip_prefix(r"\\?\").unwrap_or(&s).to_string()
+    if let Some(unc_rest) = s.strip_prefix(r"\\?\UNC\").or_else(|| s.strip_prefix(r"\\?\unc\")) {
+        format!(r"\\{unc_rest}")
+    } else {
+        s.strip_prefix(r"\\?\").unwrap_or(&s).to_string()
+    }
 }
 
 /// Return the current `win-ytdlp` executable path for copyable CLI previews.
@@ -1387,5 +1392,25 @@ mod tests {
         );
         let sanitized = sanitize_extra_args(raw);
         assert_eq!(sanitized, vec!["--live-from-start", "--sleep-interval", "2"]);
+    }
+
+    #[test]
+    fn display_path_without_verbatim_handles_unc_and_drive_paths() {
+        assert_eq!(
+            display_path_without_verbatim(Path::new(r"\\?\C:\Users\demo\video.mp4")),
+            r"C:\Users\demo\video.mp4"
+        );
+        assert_eq!(
+            display_path_without_verbatim(Path::new(r"\\?\UNC\vmware-host\Shared Folders\ytdownload\video.mp4")),
+            r"\\vmware-host\Shared Folders\ytdownload\video.mp4"
+        );
+        assert_eq!(
+            display_path_without_verbatim(Path::new(r"\\?\unc\VBoxSvr\share\video.mp4")),
+            r"\\VBoxSvr\share\video.mp4"
+        );
+        assert_eq!(
+            display_path_without_verbatim(Path::new(r"Z:\ytdownload\video.mp4")),
+            r"Z:\ytdownload\video.mp4"
+        );
     }
 }

@@ -2029,14 +2029,10 @@ fn reveal_in_explorer(path: &Path) {
         use std::os::windows::process::CommandExt;
 
         if path.exists() {
-            let normalized = path
-                .canonicalize()
+            let normalized = std::path::absolute(path)
                 .ok()
-                .map(|p| {
-                    let s = p.to_string_lossy();
-                    s.strip_prefix(r"\\?\").unwrap_or(&s).to_string()
-                })
-                .unwrap_or_else(|| path.to_string_lossy().to_string());
+                .map(|p| crate::command_builder::display_path_without_verbatim(&p))
+                .unwrap_or_else(|| crate::command_builder::display_path_without_verbatim(path));
 
             if !normalized.contains('"') && !normalized.chars().any(char::is_control) {
                 // Windows explorer.exe requires quotes around the path only, NOT around `/select,`.
