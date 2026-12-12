@@ -5,8 +5,9 @@ use crate::config::{
     SPONSORBLOCK_CATEGORIES, SUBTITLE_LANGUAGE_OPTIONS, SponsorBlockMode, TEMPLATE_VARIABLES,
 };
 use crate::ui::theme::{
-    Palette, attach_text_edit_context_menu, badge, card_frame, danger_button, danger_button_enabled, primary_button,
-    primary_button_enabled, secondary_button, secondary_button_enabled, square_checkbox, styled_slider,
+    Palette, attach_text_edit_context_menu, badge, card_frame, connected_sub_tab, connected_tab_panel_frame,
+    danger_button, danger_button_enabled, paint_connected_tab_bridge, primary_button, primary_button_enabled,
+    secondary_button, secondary_button_enabled, square_checkbox, styled_slider,
 };
 
 const COL_GAP: f32 = 12.0;
@@ -120,28 +121,20 @@ fn field_label(ui: &mut egui::Ui, palette: Palette, text: &str) {
 }
 
 fn card_heading(ui: &mut egui::Ui, palette: Palette, title: &str) {
-    ui.label(RichText::new(title).size(16.5).strong().color(palette.text_primary));
-    ui.add_space(6.0);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        let (bar_rect, _) = ui.allocate_exact_size(egui::vec2(3.5, 16.0), egui::Sense::hover());
+        ui.painter()
+            .rect_filled(bar_rect, CornerRadius::same(2), palette.accent);
+        ui.label(RichText::new(title).size(16.5).strong().color(palette.text_primary));
+    });
+    ui.add_space(8.0);
 }
 
-fn sub_tab_button(ui: &mut egui::Ui, palette: Palette, label: &str, selected: bool) -> bool {
-    let fill = if selected {
-        palette.accent_soft
-    } else {
-        palette.bg_card_elevated
-    };
-    let stroke = if selected {
-        Stroke::new(1.2_f32, palette.accent)
-    } else {
-        Stroke::new(1.0_f32, palette.border)
-    };
-    let text_col = if selected { palette.accent } else { palette.text_primary };
-    let btn = egui::Button::new(RichText::new(label).size(13.5).strong().color(text_col))
-        .fill(fill)
-        .stroke(stroke)
-        .corner_radius(CornerRadius::same(8))
-        .min_size(egui::Vec2::new(104.0, 32.0));
-    ui.add(btn).on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
+fn section_divider(ui: &mut egui::Ui) {
+    ui.add_space(16.0);
+    ui.separator();
+    ui.add_space(14.0);
 }
 
 fn render_header_actions(
@@ -223,7 +216,7 @@ pub fn render_settings_tab(
         state.editing_preset_name = None;
     }
 
-    // Fixed top header + sub-tab bar (stays pinned while scrolling)
+    // Fixed top global header (stays pinned while scrolling)
     card_frame(palette).show(ui, |ui| {
         ui.set_width(ui.available_width());
         let header_w = ui.available_width();
@@ -262,42 +255,59 @@ pub fn render_settings_tab(
                 render_header_actions(ui, palette, state, is_dirty, &mut actions, false);
             });
         }
-
-        ui.add_space(8.0);
-        ui.separator();
-        ui.add_space(6.0);
-
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing.x = 8.0;
-            for tab in SettingsSubTab::ALL {
-                if sub_tab_button(ui, palette, tab.label(), state.sub_tab == tab) {
-                    state.sub_tab = tab;
-                }
-            }
-        });
     });
 
     ui.add_space(10.0);
 
-    egui::ScrollArea::vertical()
-        .auto_shrink([false, false])
-        .show(ui, |ui| match state.sub_tab {
-            SettingsSubTab::General => {
-                let (options, clipboard_monitor) = split_active_options(config, state.editing_preset_name.as_deref());
-                render_general_tab(ui, palette, options, clipboard_monitor, &mut actions);
-            }
-            SettingsSubTab::Media => {
-                let (options, _) = split_active_options(config, state.editing_preset_name.as_deref());
-                render_media_tab(ui, palette, options);
-            }
-            SettingsSubTab::Network => {
-                let (options, _) = split_active_options(config, state.editing_preset_name.as_deref());
-                render_network_tab(ui, palette, options);
-            }
-            SettingsSubTab::PlaylistAndAdvanced => {
-                render_playlist_and_advanced_tab(ui, palette, state, config, is_dirty, &mut actions);
+    // Connected folder-style sub-tabs + unified scrollable settings panel
+    let mut selected_tab_rect = egui::Rect::NOTHING;
+    let orig_item_spacing_y = ui.spacing().item_spacing.y;
+    ui.vertical(|ui| {
+        ui.spacing_mut().item_spacing.y = 0.0;
+
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            for tab in SettingsSubTab::ALL {
+                let is_selected = state.sub_tab == tab;
+                let (clicked, rect) = connected_sub_tab(ui, palette, tab.label(), is_selected, 100.0);
+                if clicked {
+                    state.sub_tab = tab;
+                }
+                if is_selected {
+                    selected_tab_rect = rect;
+                }
             }
         });
+
+        let panel_resp = connected_tab_panel_frame(palette).show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = orig_item_spacing_y;
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    match state.sub_tab {
+                        SettingsSubTab::General => {
+                            let (options, clipboard_monitor) =
+                                split_active_options(config, state.editing_preset_name.as_deref());
+                            render_general_tab(ui, palette, options, clipboard_monitor, &mut actions);
+                        }
+                        SettingsSubTab::Media => {
+                            let (options, _) = split_active_options(config, state.editing_preset_name.as_deref());
+                            render_media_tab(ui, palette, options);
+                        }
+                        SettingsSubTab::Network => {
+                            let (options, _) = split_active_options(config, state.editing_preset_name.as_deref());
+                            render_network_tab(ui, palette, options);
+                        }
+                        SettingsSubTab::PlaylistAndAdvanced => {
+                            render_playlist_and_advanced_tab(ui, palette, state, config, is_dirty, &mut actions);
+                        }
+                    }
+                });
+        });
+
+        paint_connected_tab_bridge(ui, palette, selected_tab_rect, panel_resp.response.rect);
+    });
 
     if let Some(target) = state.pending_switch_preset.clone() {
         let current_label = state.editing_preset_name.as_deref().unwrap_or("通用默认配置");
@@ -490,10 +500,8 @@ fn render_general_tab(
     clipboard_monitor: &mut bool,
     actions: &mut Vec<SettingsAction>,
 ) {
-    // Card 1: 文件保存与命名模板 (-P / -o)
-    card_frame(palette).show(ui, |ui| {
-        ui.set_width(ui.available_width());
-        card_heading(ui, palette, "文件保存与命名模板");
+    // Section 1: 文件保存与命名模板 (-P / -o)
+    card_heading(ui, palette, "文件保存与命名模板");
 
         field_label(ui, palette, "保存目录(-P)");
         let avail_w = ui.available_width();
@@ -578,32 +586,27 @@ fn render_general_tab(
                 }
             }
         });
-    });
+    section_divider(ui);
 
-    ui.add_space(10.0);
+    // Section 2: 文件冲突与自动化行为
+    card_heading(ui, palette, "文件冲突与自动化行为");
 
-    // Card 2: 文件冲突与自动化行为
-    card_frame(palette).show(ui, |ui| {
-        ui.set_width(ui.available_width());
-        card_heading(ui, palette, "文件冲突与自动化行为");
+    field_label(ui, palette, "同名覆盖策略");
+    egui::ComboBox::from_id_salt("overwrite_mode_combo")
+        .selected_text(options.overwrite_mode.label())
+        .show_ui(ui, |ui| {
+            for mode in OverwriteMode::ALL {
+                ui.selectable_value(&mut options.overwrite_mode, mode, mode.label());
+            }
+        });
 
-        field_label(ui, palette, "同名覆盖策略");
-        egui::ComboBox::from_id_salt("overwrite_mode_combo")
-            .selected_text(options.overwrite_mode.label())
-            .show_ui(ui, |ui| {
-                for mode in OverwriteMode::ALL {
-                    ui.selectable_value(&mut options.overwrite_mode, mode, mode.label());
-                }
-            });
-
-        ui.add_space(8.0);
-        square_checkbox(
-            ui,
-            &mut options.windows_filenames,
-            "强制兼容 Windows 安全文件名 (--windows-filenames)",
-        );
-        square_checkbox(ui, clipboard_monitor, "剪贴板链接自动监听（自动捕获媒体链接并解析）");
-    });
+    ui.add_space(8.0);
+    square_checkbox(
+        ui,
+        &mut options.windows_filenames,
+        "强制兼容 Windows 安全文件名 (--windows-filenames)",
+    );
+    square_checkbox(ui, clipboard_monitor, "剪贴板链接自动监听（自动捕获媒体链接并解析）");
 }
 
 fn render_sub_langs_combo(ui: &mut egui::Ui, options: &mut DownloadOptions, width: f32) {
@@ -678,10 +681,8 @@ fn render_download_sections_field(ui: &mut egui::Ui, palette: Palette, options: 
 }
 
 fn render_media_tab(ui: &mut egui::Ui, palette: Palette, options: &mut DownloadOptions) {
-    // Card 1: 默认画质与流选择 (-f)
-    card_frame(palette).show(ui, |ui| {
-        ui.set_width(ui.available_width());
-        card_heading(ui, palette, "默认画质与流选择");
+    // Section 1: 默认画质与流选择 (-f)
+    card_heading(ui, palette, "默认画质与流选择");
 
         field_label(ui, palette, "默认画质与格式(-f)");
         egui::ComboBox::from_id_salt("settings_quality_preset_combo")
@@ -709,14 +710,10 @@ fn render_media_tab(ui: &mut egui::Ui, palette: Palette, options: &mut DownloadO
         {
             options.quality_preset = QualityPreset::CustomFormat;
         }
-    });
+    section_divider(ui);
 
-    ui.add_space(10.0);
-
-    // Card 2: 字幕、封面、元数据与时间切片
-    card_frame(palette).show(ui, |ui| {
-        ui.set_width(ui.available_width());
-        card_heading(ui, palette, "字幕、封面、元数据与时间切片");
+    // Section 2: 字幕、封面、元数据与时间切片
+    card_heading(ui, palette, "字幕、封面、元数据与时间切片");
 
         ui.horizontal_wrapped(|ui| {
             square_checkbox(ui, &mut options.write_subs, "下载人工字幕 (--write-subs)");
@@ -818,14 +815,11 @@ fn render_media_tab(ui: &mut egui::Ui, palette: Palette, options: &mut DownloadO
                 "裁剪点强制关键帧 (--force-keyframes-at-cuts)",
             );
         });
-    });
 }
 
 fn render_network_tab(ui: &mut egui::Ui, palette: Palette, options: &mut DownloadOptions) {
-    // Card 1: 账号与登录态鉴权
-    card_frame(palette).show(ui, |ui| {
-        ui.set_width(ui.available_width());
-        card_heading(ui, palette, "账号与登录态鉴权");
+    // Section 1: 账号与登录态鉴权
+    card_heading(ui, palette, "账号与登录态鉴权");
 
         field_label(ui, palette, "浏览器 Cookie (--cookies-from-browser)");
         egui::ComboBox::from_id_salt("cookie_browser_combo")
@@ -873,14 +867,10 @@ fn render_network_tab(ui: &mut egui::Ui, palette: Palette, options: &mut Downloa
             )
             .wrap(),
         );
-    });
+    section_divider(ui);
 
-    ui.add_space(10.0);
-
-    // Card 2: 代理与传输控制
-    card_frame(palette).show(ui, |ui| {
-        ui.set_width(ui.available_width());
-        card_heading(ui, palette, "代理与传输控制");
+    // Section 2: 代理与传输控制
+    card_heading(ui, palette, "代理与传输控制");
 
         field_label(ui, palette, "网络代理 (--proxy)");
         let proxy_w = ui.available_width();
@@ -959,7 +949,6 @@ fn render_network_tab(ui: &mut egui::Ui, palette: Palette, options: &mut Downloa
                 styled_text_edit(ui, &mut options.retries, row_w, "10");
             }
         }
-    });
 }
 
 fn render_playlist_mode_field(ui: &mut egui::Ui, palette: Palette, options: &mut DownloadOptions, col_w: f32) {
@@ -992,10 +981,8 @@ fn render_playlist_and_advanced_tab(
     is_dirty: bool,
     actions: &mut Vec<SettingsAction>,
 ) {
-    // Card 1: 播放列表控制
-    card_frame(palette).show(ui, |ui| {
-        ui.set_width(ui.available_width());
-        card_heading(ui, palette, "播放列表控制");
+    // Section 1: 播放列表控制
+    card_heading(ui, palette, "播放列表控制");
 
         let (options, _) = split_active_options(config, state.editing_preset_name.as_deref());
         let row_w = ui.available_width();
@@ -1034,14 +1021,10 @@ fn render_playlist_and_advanced_tab(
             ui.add_space(8.0);
             render_playlist_items_field(ui, palette, options, row_w);
         }
-    });
+    section_divider(ui);
 
-    ui.add_space(10.0);
-
-    // Card 2: 原生命令行参数与场景模板
-    card_frame(palette).show(ui, |ui| {
-        ui.set_width(ui.available_width());
-        card_heading(ui, palette, "原生命令行参数与场景模板");
+    // Section 2: 原生命令行参数与场景模板
+    card_heading(ui, palette, "原生命令行参数与场景模板");
 
         {
             let (options, _) = split_active_options(config, state.editing_preset_name.as_deref());
@@ -1071,7 +1054,6 @@ fn render_playlist_and_advanced_tab(
         ui.add_space(8.0);
 
         render_presets_section(ui, palette, state, config, is_dirty, actions);
-    });
 }
 
 fn preset_row_frame(ui: &mut egui::Ui, palette: Palette, add_contents: impl FnOnce(&mut egui::Ui)) {

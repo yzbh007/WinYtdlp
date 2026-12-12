@@ -30,7 +30,7 @@ use crate::ui::tab_probe::{ProbeAction, ProbeTabState, render_probe_tab};
 use crate::ui::tab_queue::{QueueAction, QueueSubTab, QueueTabState, render_queue_tab};
 use crate::ui::tab_settings::{SettingsAction, SettingsTabState, render_settings_tab};
 use crate::ui::tab_toolbox::{ToolboxAction, ToolboxContext, ToolboxTabState, render_toolbox_tab};
-use crate::ui::theme::{Palette, apply_theme, badge, secondary_button};
+use crate::ui::theme::{NavIcon, Palette, apply_theme, badge, paint_nav_icon, secondary_button};
 use crate::ui::toast::{ToastHost, ToastKind, ToastTheme};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1029,13 +1029,13 @@ impl WinYtdlpApp {
                     .filter(|t| !matches!(t.status, TaskStatus::Completed))
                     .count();
                 let nav_items = [
-                    (AppTab::Probe, "新建与解析"),
-                    (AppTab::Queue, "下载队列"),
-                    (AppTab::Settings, "进阶配置"),
-                    (AppTab::Toolbox, "内核与环境"),
+                    (AppTab::Probe, NavIcon::Probe, "新建与解析"),
+                    (AppTab::Queue, NavIcon::Queue, "下载队列"),
+                    (AppTab::Settings, NavIcon::Settings, "进阶配置"),
+                    (AppTab::Toolbox, NavIcon::Toolbox, "内核与环境"),
                 ];
 
-                for (target, label) in nav_items {
+                for (target, icon, label) in nav_items {
                     let selected = self.tab == target;
                     let item_id = ui.id().with(("nav_item", format!("{target:?}")));
                     let hovered = !selected && ui.ctx().read_response(item_id).is_some_and(|r| r.hovered());
@@ -1059,12 +1059,14 @@ impl WinYtdlpApp {
                         .fill(fill)
                         .stroke(stroke)
                         .corner_radius(CornerRadius::same(8))
-                        .inner_margin(Margin::symmetric(12, 9))
+                        .inner_margin(Margin::symmetric(14, 11))
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
                             ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 10.0;
+                                paint_nav_icon(ui, icon, text_col);
                                 ui.add(
-                                    egui::Label::new(RichText::new(label).size(14.0).strong().color(text_col))
+                                    egui::Label::new(RichText::new(label).size(15.0).strong().color(text_col))
                                         .selectable(false),
                                 );
                                 if target == AppTab::Queue && downloading_tab_count > 0 {
@@ -1085,7 +1087,7 @@ impl WinYtdlpApp {
                     if resp.clicked() {
                         self.tab = target;
                     }
-                    ui.add_space(4.0);
+                    ui.add_space(6.0);
                 }
 
                 egui::Panel::bottom("sidebar_footer")

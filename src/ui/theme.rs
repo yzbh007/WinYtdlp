@@ -209,6 +209,186 @@ pub fn elevated_card_frame(palette: Palette) -> egui::Frame {
         .inner_margin(Margin::same(12))
 }
 
+/// Folder-style tab button that visually connects to a `connected_tab_panel_frame` below it.
+pub fn connected_sub_tab(
+    ui: &mut egui::Ui,
+    palette: Palette,
+    label: &str,
+    selected: bool,
+    min_width: f32,
+) -> (bool, Rect) {
+    let corners = CornerRadius {
+        nw: 9,
+        ne: 9,
+        sw: 0,
+        se: 0,
+    };
+    let text_col = if selected {
+        palette.accent
+    } else {
+        palette.text_secondary
+    };
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_string(), egui::FontId::proportional(13.5), text_col);
+    let desired_size = egui::vec2((galley.size().x + 28.0).max(min_width), 34.0);
+    let (rect, resp) = ui.allocate_exact_size(desired_size, Sense::click());
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+
+    let fill = if selected {
+        palette.bg_card
+    } else if resp.hovered() {
+        palette.bg_card_elevated
+    } else {
+        palette.bg_sidebar
+    };
+    let stroke = if selected || resp.hovered() {
+        Stroke::new(1.0_f32, palette.border)
+    } else {
+        Stroke::new(1.0_f32, palette.border.gamma_multiply(0.7))
+    };
+
+    let painter = ui.painter();
+    painter.rect(rect, corners, fill, stroke, egui::StrokeKind::Inside);
+
+    if selected {
+        let bar_rect = Rect::from_min_max(
+            egui::pos2(rect.left() + 8.0, rect.top() + 1.0),
+            egui::pos2(rect.right() - 8.0, rect.top() + 3.5),
+        );
+        painter.rect_filled(bar_rect, CornerRadius::same(2), palette.accent);
+    }
+
+    let label_col = if selected {
+        palette.accent
+    } else if resp.hovered() {
+        palette.text_primary
+    } else {
+        palette.text_secondary
+    };
+    let galley = painter.layout_no_wrap(label.to_string(), egui::FontId::proportional(13.5), label_col);
+    let text_pos = egui::pos2(
+        rect.center().x - galley.size().x * 0.5,
+        rect.center().y - galley.size().y * 0.5 + if selected { 1.0 } else { 0.0 },
+    );
+    painter.galley(text_pos, galley, label_col);
+
+    (resp.clicked(), rect)
+}
+
+/// Unified panel frame paired with `connected_sub_tab` (square top-left corner to align with the tab strip).
+pub fn connected_tab_panel_frame(palette: Palette) -> egui::Frame {
+    egui::Frame::NONE
+        .fill(palette.bg_card)
+        .stroke(Stroke::new(1.0_f32, palette.border))
+        .corner_radius(CornerRadius {
+            nw: 0,
+            ne: 12,
+            sw: 12,
+            se: 12,
+        })
+        .inner_margin(Margin::same(16))
+}
+
+/// Paint over the seam between the selected `connected_sub_tab` and `connected_tab_panel_frame`.
+pub fn paint_connected_tab_bridge(ui: &egui::Ui, palette: Palette, selected_tab_rect: Rect, panel_rect: Rect) {
+    if !selected_tab_rect.is_positive() {
+        return;
+    }
+    let panel_top = panel_rect.top();
+    let bridge = Rect::from_min_max(
+        egui::pos2(selected_tab_rect.left() + 1.0, panel_top - 1.5),
+        egui::pos2(selected_tab_rect.right() - 1.0, panel_top + 1.5),
+    );
+    ui.painter().rect_filled(bridge, CornerRadius::ZERO, palette.bg_card);
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NavIcon {
+    Probe,
+    Queue,
+    Settings,
+    Toolbox,
+}
+
+/// Paint a crisp 18x18 linear vector icon for sidebar navigation items.
+pub fn paint_nav_icon(ui: &mut egui::Ui, icon: NavIcon, color: Color32) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(18.0, 18.0), Sense::hover());
+    let painter = ui.painter_at(rect);
+    let ppp = ui.ctx().pixels_per_point();
+    let snap = |v: f32| (v * ppp).round() / ppp;
+    let c = egui::pos2(snap(rect.center().x), snap(rect.center().y));
+    let stroke = Stroke::new(1.6_f32, color);
+
+    match icon {
+        NavIcon::Probe => {
+            painter.circle_stroke(c, 7.0, stroke);
+            painter.line_segment([egui::pos2(c.x - 3.5, c.y), egui::pos2(c.x + 3.5, c.y)], stroke);
+            painter.line_segment([egui::pos2(c.x, c.y - 3.5), egui::pos2(c.x, c.y + 3.5)], stroke);
+        }
+        NavIcon::Queue => {
+            painter.line_segment([egui::pos2(c.x, c.y - 6.5), egui::pos2(c.x, c.y + 2.0)], stroke);
+            painter.add(egui::epaint::PathShape::line(
+                vec![
+                    egui::pos2(c.x - 3.6, c.y - 1.4),
+                    egui::pos2(c.x, c.y + 2.2),
+                    egui::pos2(c.x + 3.6, c.y - 1.4),
+                ],
+                stroke,
+            ));
+            painter.add(egui::epaint::PathShape::line(
+                vec![
+                    egui::pos2(c.x - 6.0, c.y + 2.5),
+                    egui::pos2(c.x - 6.0, c.y + 6.0),
+                    egui::pos2(c.x + 6.0, c.y + 6.0),
+                    egui::pos2(c.x + 6.0, c.y + 2.5),
+                ],
+                stroke,
+            ));
+        }
+        NavIcon::Settings => {
+            let y1 = snap(c.y - 3.5);
+            let y2 = snap(c.y + 3.5);
+            let k1x = snap(c.x - 2.5);
+            let k2x = snap(c.x + 2.5);
+            let kr = 2.2;
+
+            // Top slider: split line around hollow knob
+            painter.line_segment([egui::pos2(c.x - 6.5, y1), egui::pos2(k1x - kr, y1)], stroke);
+            painter.circle_stroke(egui::pos2(k1x, y1), kr, stroke);
+            painter.line_segment([egui::pos2(k1x + kr, y1), egui::pos2(c.x + 6.5, y1)], stroke);
+
+            // Bottom slider: split line around hollow knob
+            painter.line_segment([egui::pos2(c.x - 6.5, y2), egui::pos2(k2x - kr, y2)], stroke);
+            painter.circle_stroke(egui::pos2(k2x, y2), kr, stroke);
+            painter.line_segment([egui::pos2(k2x + kr, y2), egui::pos2(c.x + 6.5, y2)], stroke);
+        }
+        NavIcon::Toolbox => {
+            // Symmetric 8-tooth gear contour + inner circle
+            const TEETH: usize = 8;
+            let r_outer = 7.2_f32;
+            let r_inner = 5.2_f32;
+            let half_tooth = 0.17_f32;
+            let mut pts = Vec::with_capacity(TEETH * 4);
+            for i in 0..TEETH {
+                let base = (i as f32) * std::f32::consts::TAU / (TEETH as f32);
+                let step = std::f32::consts::TAU / (TEETH as f32);
+                let angles_radii = [
+                    (base - half_tooth, r_outer),
+                    (base + half_tooth, r_outer),
+                    (base + step * 0.5 - half_tooth, r_inner),
+                    (base + step * 0.5 + half_tooth, r_inner),
+                ];
+                for (a, r) in angles_radii {
+                    pts.push(c + egui::vec2(a.cos() * r, a.sin() * r));
+                }
+            }
+            painter.add(egui::epaint::PathShape::closed_line(pts, stroke));
+            painter.circle_stroke(c, 2.3, stroke);
+        }
+    }
+}
+
 pub fn badge(ui: &mut egui::Ui, text: &str, fg: Color32, bg: Color32) {
     egui::Frame::NONE
         .fill(bg)

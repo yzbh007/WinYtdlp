@@ -8,9 +8,10 @@ use crate::models::{
     CompletionOutcome, DownloadTask, EngineKind, TaskStatus, format_bytes, format_duration, format_eta, format_speed,
 };
 use crate::ui::theme::{
-    Palette, adaptive_thumb_size, attach_text_edit_context_menu, badge, card_frame, custom_progress_bar, danger_button,
-    danger_button_enabled, display_extractor_name, elevated_card_frame, primary_button, render_error_banner,
-    secondary_button, secondary_button_enabled, speed_sparkline, styled_slider, url_copy_icon_button,
+    Palette, adaptive_thumb_size, attach_text_edit_context_menu, badge, card_frame, connected_sub_tab,
+    connected_tab_panel_frame, custom_progress_bar, danger_button, danger_button_enabled, display_extractor_name,
+    elevated_card_frame, paint_connected_tab_bridge, primary_button, render_error_banner, secondary_button,
+    secondary_button_enabled, speed_sparkline, styled_slider, url_copy_icon_button,
 };
 
 pub enum QueueAction {
@@ -323,240 +324,257 @@ pub fn render_queue_tab(
 
     ui.add_space(10.0);
 
-    // 2. Fixed Sub-Tab Bar ("下载中" / "已完成") + Per-Tab Search & Action Toolbar
-    card_frame(palette).show(ui, |ui| {
+    // 2. Seamless Connected Folder-Style Sub-Tab Bar + Unified Search, Actions & Task List Panel
+    let mut selected_tab_rect = egui::Rect::NOTHING;
+    let mut scroll_y_out = None;
+    let orig_item_spacing_y = ui.spacing().item_spacing.y;
+
+    ui.vertical(|ui| {
+        ui.spacing_mut().item_spacing.y = 0.0;
+
         ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 8.0;
-            if sub_tab_button(
+            ui.spacing_mut().item_spacing.x = 4.0;
+            let (dl_clicked, dl_rect) = connected_sub_tab(
                 ui,
                 palette,
                 &format!("下载中 ({downloading_tab_count})"),
                 state.sub_tab == QueueSubTab::Downloading,
-            ) {
+                118.0,
+            );
+            if dl_clicked {
                 state.sub_tab = QueueSubTab::Downloading;
             }
-            if sub_tab_button(
+            if state.sub_tab == QueueSubTab::Downloading {
+                selected_tab_rect = dl_rect;
+            }
+
+            let (done_clicked, done_rect) = connected_sub_tab(
                 ui,
                 palette,
                 &format!("已完成 ({done_count})"),
                 state.sub_tab == QueueSubTab::Completed,
-            ) {
+                118.0,
+            );
+            if done_clicked {
                 if state.sub_tab != QueueSubTab::Completed {
                     state.completed_file_exists.clear();
                 }
                 state.sub_tab = QueueSubTab::Completed;
             }
+            if state.sub_tab == QueueSubTab::Completed {
+                selected_tab_rect = done_rect;
+            }
         });
 
-        ui.add_space(8.0);
-        ui.separator();
-        ui.add_space(8.0);
+        let panel_resp = connected_tab_panel_frame(palette).show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = orig_item_spacing_y;
+                let avail_w = ui.available_width();
+                let search_w = 240.0_f32.min((avail_w * 0.45).max(160.0));
+                match state.sub_tab {
+                    QueueSubTab::Downloading => {
+                        let can_pause_all = tasks
+                            .iter()
+                            .any(|t| t.status.is_active() || matches!(t.status, TaskStatus::Queued));
+                        let can_resume_paused = tasks.iter().any(|t| matches!(t.status, TaskStatus::Paused));
+                        let can_retry_failed = tasks.iter().any(|t| matches!(t.status, TaskStatus::Failed(_)));
 
-        let avail_w = ui.available_width();
-        let search_w = 240.0_f32.min((avail_w * 0.45).max(160.0));
-        match state.sub_tab {
-            QueueSubTab::Downloading => {
-                let can_pause_all = tasks
+                        let render_search = |ui: &mut egui::Ui, search: &mut String, width: f32| {
+                            let resp = ui.add_sized(
+                                [width, 32.0],
+                                egui::TextEdit::singleline(search)
+                                    .vertical_align(egui::Align::Center)
+                                    .margin(egui::Margin::symmetric(10, 6))
+                                    .hint_text("按标题或 URL 搜索..."),
+                            );
+                            attach_text_edit_context_menu(&resp, search, false);
+                        };
+                        let render_actions_rtl = |ui: &mut egui::Ui, actions: &mut Vec<QueueAction>| {
+                            if secondary_button_enabled(ui, palette, "全部重试", can_retry_failed).clicked() {
+                                actions.push(QueueAction::RetryAllFailed);
+                            }
+                            if secondary_button_enabled(ui, palette, "全部继续", can_resume_paused).clicked() {
+                                actions.push(QueueAction::ResumeAllPaused);
+                            }
+                            if secondary_button_enabled(ui, palette, "全部暂停", can_pause_all).clicked() {
+                                actions.push(QueueAction::PauseAll);
+                            }
+                        };
+
+                        if avail_w >= 540.0 {
+                            ui.horizontal(|ui| {
+                                render_search(ui, &mut state.downloading_search, search_w);
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    render_actions_rtl(ui, &mut actions);
+                                });
+                            });
+                        } else {
+                            render_search(ui, &mut state.downloading_search, avail_w);
+                            ui.add_space(6.0);
+                            ui.allocate_ui_with_layout(
+                                egui::vec2(avail_w, 32.0),
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    render_actions_rtl(ui, &mut actions);
+                                },
+                            );
+                        }
+                    }
+                    QueueSubTab::Completed => {
+                        let has_completed = done_count > 0;
+                        let render_search = |ui: &mut egui::Ui, search: &mut String, width: f32| {
+                            let resp = ui.add_sized(
+                                [width, 32.0],
+                                egui::TextEdit::singleline(search)
+                                    .vertical_align(egui::Align::Center)
+                                    .margin(egui::Margin::symmetric(10, 6))
+                                    .hint_text("按标题或 URL 搜索..."),
+                            );
+                            attach_text_edit_context_menu(&resp, search, false);
+                        };
+                        let render_actions_rtl =
+                            |ui: &mut egui::Ui, actions: &mut Vec<QueueAction>, pending_confirm: &mut bool| {
+                                if danger_button_enabled(ui, palette, "清空已完成", has_completed).clicked() {
+                                    *pending_confirm = true;
+                                }
+                                if secondary_button(ui, palette, "刷新").clicked() {
+                                    actions.push(QueueAction::RefreshCompleted);
+                                }
+                            };
+
+                        if avail_w >= 440.0 {
+                            ui.horizontal(|ui| {
+                                render_search(ui, &mut state.completed_search, search_w);
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    render_actions_rtl(ui, &mut actions, &mut state.pending_clear_completed_confirm);
+                                });
+                            });
+                        } else {
+                            render_search(ui, &mut state.completed_search, avail_w);
+                            ui.add_space(6.0);
+                            ui.allocate_ui_with_layout(
+                                egui::vec2(avail_w, 32.0),
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    render_actions_rtl(ui, &mut actions, &mut state.pending_clear_completed_confirm);
+                                },
+                            );
+                        }
+                    }
+                }
+
+                ui.add_space(10.0);
+                ui.separator();
+                ui.add_space(10.0);
+
+                // Scrollable Tasks List for the active sub-tab
+                let active_query = match state.sub_tab {
+                    QueueSubTab::Downloading => state.downloading_search.trim().to_ascii_lowercase(),
+                    QueueSubTab::Completed => state.completed_search.trim().to_ascii_lowercase(),
+                };
+
+                let mut visible_indices: Vec<usize> = tasks
                     .iter()
-                    .any(|t| t.status.is_active() || matches!(t.status, TaskStatus::Queued));
-                let can_resume_paused = tasks.iter().any(|t| matches!(t.status, TaskStatus::Paused));
-                let can_retry_failed = tasks.iter().any(|t| matches!(t.status, TaskStatus::Failed(_)));
-
-                let render_search = |ui: &mut egui::Ui, search: &mut String, width: f32| {
-                    let resp = ui.add_sized(
-                        [width, 32.0],
-                        egui::TextEdit::singleline(search)
-                            .vertical_align(egui::Align::Center)
-                            .margin(egui::Margin::symmetric(10, 6))
-                            .hint_text("按标题或 URL 搜索..."),
-                    );
-                    attach_text_edit_context_menu(&resp, search, false);
-                };
-                let render_actions_rtl = |ui: &mut egui::Ui, actions: &mut Vec<QueueAction>| {
-                    if secondary_button_enabled(ui, palette, "全部重试", can_retry_failed).clicked() {
-                        actions.push(QueueAction::RetryAllFailed);
-                    }
-                    if secondary_button_enabled(ui, palette, "全部继续", can_resume_paused).clicked() {
-                        actions.push(QueueAction::ResumeAllPaused);
-                    }
-                    if secondary_button_enabled(ui, palette, "全部暂停", can_pause_all).clicked() {
-                        actions.push(QueueAction::PauseAll);
-                    }
-                };
-
-                if avail_w >= 540.0 {
-                    ui.horizontal(|ui| {
-                        render_search(ui, &mut state.downloading_search, search_w);
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            render_actions_rtl(ui, &mut actions);
-                        });
-                    });
-                } else {
-                    render_search(ui, &mut state.downloading_search, avail_w);
-                    ui.add_space(6.0);
-                    ui.allocate_ui_with_layout(
-                        egui::vec2(avail_w, 32.0),
-                        egui::Layout::right_to_left(egui::Align::Center),
-                        |ui| {
-                            render_actions_rtl(ui, &mut actions);
-                        },
-                    );
-                }
-            }
-            QueueSubTab::Completed => {
-                let has_completed = done_count > 0;
-                let render_search = |ui: &mut egui::Ui, search: &mut String, width: f32| {
-                    let resp = ui.add_sized(
-                        [width, 32.0],
-                        egui::TextEdit::singleline(search)
-                            .vertical_align(egui::Align::Center)
-                            .margin(egui::Margin::symmetric(10, 6))
-                            .hint_text("按标题或 URL 搜索..."),
-                    );
-                    attach_text_edit_context_menu(&resp, search, false);
-                };
-                let render_actions_rtl =
-                    |ui: &mut egui::Ui, actions: &mut Vec<QueueAction>, pending_confirm: &mut bool| {
-                        if danger_button_enabled(ui, palette, "清空已完成", has_completed).clicked() {
-                            *pending_confirm = true;
+                    .enumerate()
+                    .filter(|(_, task)| {
+                        let in_tab = match state.sub_tab {
+                            QueueSubTab::Downloading => !matches!(task.status, TaskStatus::Completed),
+                            QueueSubTab::Completed => matches!(task.status, TaskStatus::Completed),
+                        };
+                        if !in_tab {
+                            return false;
                         }
-                        if secondary_button(ui, palette, "刷新").clicked() {
-                            actions.push(QueueAction::RefreshCompleted);
-                        }
-                    };
+                        active_query.is_empty()
+                            || task.title.to_ascii_lowercase().contains(&active_query)
+                            || task.url.to_ascii_lowercase().contains(&active_query)
+                    })
+                    .map(|(idx, _)| idx)
+                    .collect();
 
-                if avail_w >= 440.0 {
-                    ui.horizontal(|ui| {
-                        render_search(ui, &mut state.completed_search, search_w);
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            render_actions_rtl(ui, &mut actions, &mut state.pending_clear_completed_confirm);
-                        });
+                if state.sub_tab == QueueSubTab::Completed {
+                    // Most recently completed at top, earliest completed at bottom.
+                    visible_indices.sort_by(|&a, &b| {
+                        let ta = tasks[a].completed_at.unwrap_or(tasks[a].created_at);
+                        let tb = tasks[b].completed_at.unwrap_or(tasks[b].created_at);
+                        tb.cmp(&ta)
                     });
-                } else {
-                    render_search(ui, &mut state.completed_search, avail_w);
-                    ui.add_space(6.0);
-                    ui.allocate_ui_with_layout(
-                        egui::vec2(avail_w, 32.0),
-                        egui::Layout::right_to_left(egui::Align::Center),
-                        |ui| {
-                            render_actions_rtl(ui, &mut actions, &mut state.pending_clear_completed_confirm);
-                        },
-                    );
                 }
-            }
-        }
-    });
 
-    ui.add_space(10.0);
+                let first_queued_id = tasks
+                    .iter()
+                    .find(|t| matches!(t.status, TaskStatus::Queued))
+                    .map(|t| t.id);
 
-    // 3. Scrollable Tasks List for the active sub-tab
-    let active_query = match state.sub_tab {
-        QueueSubTab::Downloading => state.downloading_search.trim().to_ascii_lowercase(),
-        QueueSubTab::Completed => state.completed_search.trim().to_ascii_lowercase(),
-    };
-
-    let mut visible_indices: Vec<usize> = tasks
-        .iter()
-        .enumerate()
-        .filter(|(_, task)| {
-            let in_tab = match state.sub_tab {
-                QueueSubTab::Downloading => !matches!(task.status, TaskStatus::Completed),
-                QueueSubTab::Completed => matches!(task.status, TaskStatus::Completed),
-            };
-            if !in_tab {
-                return false;
-            }
-            active_query.is_empty()
-                || task.title.to_ascii_lowercase().contains(&active_query)
-                || task.url.to_ascii_lowercase().contains(&active_query)
-        })
-        .map(|(idx, _)| idx)
-        .collect();
-
-    if state.sub_tab == QueueSubTab::Completed {
-        // Most recently completed at top, earliest completed at bottom.
-        visible_indices.sort_by(|&a, &b| {
-            let ta = tasks[a].completed_at.unwrap_or(tasks[a].created_at);
-            let tb = tasks[b].completed_at.unwrap_or(tasks[b].created_at);
-            tb.cmp(&ta)
-        });
-    }
-
-    let first_queued_id = tasks
-        .iter()
-        .find(|t| matches!(t.status, TaskStatus::Queued))
-        .map(|t| t.id);
-
-    let mut scroll_area = egui::ScrollArea::vertical()
-        .auto_shrink([false, false])
-        .id_salt("queue_tasks_scroll");
-    if state.last_rendered_sub_tab != state.sub_tab {
-        let target_y = match state.sub_tab {
-            QueueSubTab::Downloading => state.downloading_scroll_y,
-            QueueSubTab::Completed => state.completed_scroll_y,
-        };
-        scroll_area = scroll_area.vertical_scroll_offset(target_y);
-        state.last_rendered_sub_tab = state.sub_tab;
-    }
-
-    let scroll_out = scroll_area.show(ui, |ui| {
-        if visible_indices.is_empty() {
-            elevated_card_frame(palette).show(ui, |ui| {
-                ui.vertical_centered(|ui| {
-                    ui.add_space(24.0);
-                    let (title, subtitle) = if !active_query.is_empty() {
-                        ("暂无匹配的下载记录", "请尝试修改或清空上方检索关键字")
-                    } else if state.sub_tab == QueueSubTab::Downloading {
-                        ("当前没有下载中的任务", "请在「新建与解析」页粘贴视频链接并加入下载队列")
-                    } else {
-                        ("暂无已完成的下载记录", "任务下载完成后会自动移动到此处")
+                let mut scroll_area = egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .id_salt("queue_tasks_scroll");
+                if state.last_rendered_sub_tab != state.sub_tab {
+                    let target_y = match state.sub_tab {
+                        QueueSubTab::Downloading => state.downloading_scroll_y,
+                        QueueSubTab::Completed => state.completed_scroll_y,
                     };
-                    ui.label(
-                        RichText::new(title)
-                            .size(16.5)
-                            .strong()
-                            .color(palette.text_secondary),
-                    );
-                    ui.label(
-                        RichText::new(subtitle)
-                            .size(12.5)
-                            .color(palette.text_muted),
-                    );
-                    ui.add_space(24.0);
-                });
-            });
-            return;
-        }
+                    scroll_area = scroll_area.vertical_scroll_offset(target_y);
+                    state.last_rendered_sub_tab = state.sub_tab;
+                }
 
-        let clip = ui.clip_rect().expand(240.0);
-        for idx in visible_indices {
-            let task_id = tasks[idx].id;
-            let card_h_id = ui.id().with(("queue_card_h", task_id));
-            let cached_card_h = ui.ctx().data(|d| d.get_temp::<f32>(card_h_id));
-            let cursor_top = ui.cursor().top();
-            if !tasks[idx].show_logs
-                && let Some(h) = cached_card_h
-                && (cursor_top + h < clip.top() || cursor_top > clip.bottom())
-            {
-                let placeholder_rect =
-                    egui::Rect::from_min_size(ui.cursor().min, egui::vec2(ui.available_width(), h));
-                ui.advance_cursor_after_rect(placeholder_rect);
-                ui.add_space(8.0);
-                continue;
-            }
+                let scroll_out = scroll_area.show(ui, |ui| {
+                    if visible_indices.is_empty() {
+                        elevated_card_frame(palette).show(ui, |ui| {
+                            ui.vertical_centered(|ui| {
+                                ui.add_space(24.0);
+                                let (title, subtitle) = if !active_query.is_empty() {
+                                    ("暂无匹配的下载记录", "请尝试修改或清空上方检索关键字")
+                                } else if state.sub_tab == QueueSubTab::Downloading {
+                                    ("当前没有下载中的任务", "请在「新建与解析」页粘贴视频链接并加入下载队列")
+                                } else {
+                                    ("暂无已完成的下载记录", "任务下载完成后会自动移动到此处")
+                                };
+                                ui.label(
+                                    RichText::new(title)
+                                        .size(16.5)
+                                        .strong()
+                                        .color(palette.text_secondary),
+                                );
+                                ui.label(
+                                    RichText::new(subtitle)
+                                        .size(12.5)
+                                        .color(palette.text_muted),
+                                );
+                                ui.add_space(24.0);
+                            });
+                        });
+                        return;
+                    }
 
-            let (display_speed, display_eta) = smoothed_task_telemetry(&mut state.task_telemetry, &tasks[idx]);
-            let stage_txt = resolve_stage_label_with_countdown(ui.ctx(), &mut state.site_sleep_countdowns, &tasks[idx]);
-            let task = &mut tasks[idx];
-            let card_rect = paint_queue_card_frame(ui, palette, |ui| {
-                let card_w = ui.available_width();
-                ui.set_width(card_w);
-                ui.set_max_width(card_w);
+                    let clip = ui.clip_rect().expand(240.0);
+                    for idx in visible_indices {
+                        let task_id = tasks[idx].id;
+                        let card_h_id = ui.id().with(("queue_card_h", task_id));
+                        let cached_card_h = ui.ctx().data(|d| d.get_temp::<f32>(card_h_id));
+                        let cursor_top = ui.cursor().top();
+                        if !tasks[idx].show_logs
+                            && let Some(h) = cached_card_h
+                            && (cursor_top + h < clip.top() || cursor_top > clip.bottom())
+                        {
+                            let placeholder_rect =
+                                egui::Rect::from_min_size(ui.cursor().min, egui::vec2(ui.available_width(), h));
+                            ui.advance_cursor_after_rect(placeholder_rect);
+                            ui.add_space(8.0);
+                            continue;
+                        }
 
-                // Header row: match thumbnail height to the right-side metadata block (title + badges + url)
-                let meta_h_id = ui.id().with(("queue_meta_h", task.id));
-                let prev_meta_h = ui.ctx().data(|d| d.get_temp::<f32>(meta_h_id));
-                let target_thumb_h = prev_meta_h.unwrap_or(66.0).clamp(60.0, 96.0);
+                        let (display_speed, display_eta) = smoothed_task_telemetry(&mut state.task_telemetry, &tasks[idx]);
+                        let stage_txt =
+                            resolve_stage_label_with_countdown(ui.ctx(), &mut state.site_sleep_countdowns, &tasks[idx]);
+                        let task = &mut tasks[idx];
+                        let card_rect = paint_queue_card_frame(ui, palette, |ui| {
+                            let card_w = ui.available_width();
+                            ui.set_width(card_w);
+                            ui.set_max_width(card_w);
+
+                            // Header row: match thumbnail height to the right-side metadata block (title + badges + url)
+                            let meta_h_id = ui.id().with(("queue_meta_h", task.id));
+                            let prev_meta_h = ui.ctx().data(|d| d.get_temp::<f32>(meta_h_id));
+                            let target_thumb_h = prev_meta_h.unwrap_or(66.0).clamp(60.0, 96.0);
 
                 ui.horizontal(|ui| {
                     let mut right_w = card_w;
@@ -1032,15 +1050,22 @@ pub fn render_queue_tab(
                     });
                 }
             });
-            ui.ctx()
-                .data_mut(|d| d.insert_temp(card_h_id, card_rect.height()));
-            ui.add_space(8.0);
-        }
+                            ui.ctx()
+                                .data_mut(|d| d.insert_temp(card_h_id, card_rect.height()));
+                            ui.add_space(8.0);
+                        }
+                    });
+                scroll_y_out = Some(scroll_out.state.offset.y);
+            });
+
+        paint_connected_tab_bridge(ui, palette, selected_tab_rect, panel_resp.response.rect);
     });
 
-    match state.sub_tab {
-        QueueSubTab::Downloading => state.downloading_scroll_y = scroll_out.state.offset.y,
-        QueueSubTab::Completed => state.completed_scroll_y = scroll_out.state.offset.y,
+    if let Some(y) = scroll_y_out {
+        match state.sub_tab {
+            QueueSubTab::Downloading => state.downloading_scroll_y = y,
+            QueueSubTab::Completed => state.completed_scroll_y = y,
+        }
     }
 
     if state.pending_clear_completed_confirm {
@@ -1179,34 +1204,14 @@ fn paint_queue_card_frame(ui: &mut egui::Ui, palette: Palette, add_contents: imp
         bg_idx,
         egui::epaint::RectShape::new(
             outer_rect,
-            CornerRadius::same(12),
-            palette.bg_card,
+            CornerRadius::same(10),
+            palette.bg_card_elevated,
             Stroke::new(1.0_f32, palette.border),
             egui::StrokeKind::Inside,
         ),
     );
     ui.advance_cursor_after_rect(outer_rect);
     outer_rect
-}
-
-fn sub_tab_button(ui: &mut egui::Ui, palette: Palette, label: &str, selected: bool) -> bool {
-    let fill = if selected {
-        palette.accent_soft
-    } else {
-        palette.bg_card_elevated
-    };
-    let stroke = if selected {
-        Stroke::new(1.2_f32, palette.accent)
-    } else {
-        Stroke::new(1.0_f32, palette.border)
-    };
-    let text_col = if selected { palette.accent } else { palette.text_primary };
-    let btn = egui::Button::new(RichText::new(label).size(13.5).strong().color(text_col))
-        .fill(fill)
-        .stroke(stroke)
-        .corner_radius(CornerRadius::same(8))
-        .min_size(egui::Vec2::new(112.0, 32.0));
-    ui.add(btn).on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
 }
 
 fn kpi_chip(ui: &mut egui::Ui, palette: Palette, label: &str, value: &str, accent: Color32) {
