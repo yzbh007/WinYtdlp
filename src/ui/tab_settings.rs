@@ -281,29 +281,27 @@ pub fn render_settings_tab(
 
         let panel_resp = connected_tab_panel_frame(palette).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = orig_item_spacing_y;
-            egui::ScrollArea::vertical()
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    match state.sub_tab {
-                        SettingsSubTab::General => {
-                            let (options, clipboard_monitor) =
-                                split_active_options(config, state.editing_preset_name.as_deref());
-                            render_general_tab(ui, palette, options, clipboard_monitor, &mut actions);
-                        }
-                        SettingsSubTab::Media => {
-                            let (options, _) = split_active_options(config, state.editing_preset_name.as_deref());
-                            render_media_tab(ui, palette, options);
-                        }
-                        SettingsSubTab::Network => {
-                            let (options, _) = split_active_options(config, state.editing_preset_name.as_deref());
-                            render_network_tab(ui, palette, options);
-                        }
-                        SettingsSubTab::PlaylistAndAdvanced => {
-                            render_playlist_and_advanced_tab(ui, palette, state, config, is_dirty, &mut actions);
-                        }
+            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                match state.sub_tab {
+                    SettingsSubTab::General => {
+                        let (options, clipboard_monitor) =
+                            split_active_options(config, state.editing_preset_name.as_deref());
+                        render_general_tab(ui, palette, options, clipboard_monitor, &mut actions);
                     }
-                });
+                    SettingsSubTab::Media => {
+                        let (options, _) = split_active_options(config, state.editing_preset_name.as_deref());
+                        render_media_tab(ui, palette, options);
+                    }
+                    SettingsSubTab::Network => {
+                        let (options, _) = split_active_options(config, state.editing_preset_name.as_deref());
+                        render_network_tab(ui, palette, options);
+                    }
+                    SettingsSubTab::PlaylistAndAdvanced => {
+                        render_playlist_and_advanced_tab(ui, palette, state, config, is_dirty, &mut actions);
+                    }
+                }
+            });
         });
 
         paint_connected_tab_bridge(ui, palette, selected_tab_rect, panel_resp.response.rect);
@@ -503,89 +501,89 @@ fn render_general_tab(
     // Section 1: 文件保存与命名模板 (-P / -o)
     card_heading(ui, palette, "文件保存与命名模板");
 
-        field_label(ui, palette, "保存目录(-P)");
-        let avail_w = ui.available_width();
-        if avail_w >= 380.0 {
-            ui.allocate_ui_with_layout(
-                egui::vec2(avail_w, ROW_HEIGHT),
-                egui::Layout::right_to_left(egui::Align::Center),
-                |ui| {
-                    ui.spacing_mut().interact_size.y = ROW_HEIGHT;
-                    if secondary_button(ui, palette, "打开").clicked() {
-                        actions.push(SettingsAction::OpenDirectory(options.save_dir.clone()));
-                    }
-                    if secondary_button(ui, palette, "浏览...").clicked()
-                        && let Some(picked) = rfd::FileDialog::new().pick_folder()
-                    {
-                        options.save_dir = picked;
-                    }
-                    let mut dir_str = options.save_dir.to_string_lossy().to_string();
-                    let input_w = ui.available_width().max(120.0);
-                    if styled_text_edit(ui, &mut dir_str, input_w, "").changed() {
-                        options.save_dir = std::path::PathBuf::from(dir_str);
-                    }
-                },
-            );
-        } else {
-            let mut dir_str = options.save_dir.to_string_lossy().to_string();
-            if styled_text_edit(ui, &mut dir_str, avail_w, "").changed() {
-                options.save_dir = std::path::PathBuf::from(dir_str);
-            }
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
+    field_label(ui, palette, "保存目录(-P)");
+    let avail_w = ui.available_width();
+    if avail_w >= 380.0 {
+        ui.allocate_ui_with_layout(
+            egui::vec2(avail_w, ROW_HEIGHT),
+            egui::Layout::right_to_left(egui::Align::Center),
+            |ui| {
                 ui.spacing_mut().interact_size.y = ROW_HEIGHT;
+                if secondary_button(ui, palette, "打开").clicked() {
+                    actions.push(SettingsAction::OpenDirectory(options.save_dir.clone()));
+                }
                 if secondary_button(ui, palette, "浏览...").clicked()
                     && let Some(picked) = rfd::FileDialog::new().pick_folder()
                 {
                     options.save_dir = picked;
                 }
-                if secondary_button(ui, palette, "打开").clicked() {
-                    actions.push(SettingsAction::OpenDirectory(options.save_dir.clone()));
+                let mut dir_str = options.save_dir.to_string_lossy().to_string();
+                let input_w = ui.available_width().max(120.0);
+                if styled_text_edit(ui, &mut dir_str, input_w, "").changed() {
+                    options.save_dir = std::path::PathBuf::from(dir_str);
                 }
-            });
+            },
+        );
+    } else {
+        let mut dir_str = options.save_dir.to_string_lossy().to_string();
+        if styled_text_edit(ui, &mut dir_str, avail_w, "").changed() {
+            options.save_dir = std::path::PathBuf::from(dir_str);
         }
-
-        ui.add_space(8.0);
-        field_label(ui, palette, "文件名模板 (-o)");
-        let tpl_w = ui.available_width();
-        styled_text_edit(ui, &mut options.output_template, tpl_w, "");
-
         ui.add_space(4.0);
-        ui.horizontal_wrapped(|ui| {
-            for (label, tpl) in OUTPUT_TEMPLATE_PRESETS {
-                let is_active = options.output_template == *tpl;
-                let btn = if is_active {
-                    egui::Button::new(RichText::new(*label).size(11.0).strong().color(palette.accent))
-                        .fill(palette.accent_soft)
-                        .stroke(Stroke::new(1.0_f32, palette.accent))
-                        .corner_radius(CornerRadius::same(6))
-                } else {
-                    egui::Button::new(RichText::new(*label).size(11.0)).corner_radius(CornerRadius::same(6))
-                };
-                if ui.add(btn).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                    options.output_template = (*tpl).to_string();
-                }
+        ui.horizontal(|ui| {
+            ui.spacing_mut().interact_size.y = ROW_HEIGHT;
+            if secondary_button(ui, palette, "浏览...").clicked()
+                && let Some(picked) = rfd::FileDialog::new().pick_folder()
+            {
+                options.save_dir = picked;
+            }
+            if secondary_button(ui, palette, "打开").clicked() {
+                actions.push(SettingsAction::OpenDirectory(options.save_dir.clone()));
             }
         });
+    }
 
-        ui.add_space(6.0);
-        ui.label(RichText::new("插入变量").size(11.5).color(palette.text_muted));
-        ui.horizontal_wrapped(|ui| {
-            for (var, desc) in TEMPLATE_VARIABLES {
-                if ui
-                    .add(
-                        egui::Button::new(RichText::new(*desc).size(11.0).color(palette.accent))
-                            .fill(palette.accent_soft)
-                            .corner_radius(CornerRadius::same(6)),
-                    )
-                    .on_hover_cursor(egui::CursorIcon::PointingHand)
-                    .on_hover_text(*var)
-                    .clicked()
-                {
-                    options.output_template.push_str(var);
-                }
+    ui.add_space(8.0);
+    field_label(ui, palette, "文件名模板 (-o)");
+    let tpl_w = ui.available_width();
+    styled_text_edit(ui, &mut options.output_template, tpl_w, "");
+
+    ui.add_space(4.0);
+    ui.horizontal_wrapped(|ui| {
+        for (label, tpl) in OUTPUT_TEMPLATE_PRESETS {
+            let is_active = options.output_template == *tpl;
+            let btn = if is_active {
+                egui::Button::new(RichText::new(*label).size(11.0).strong().color(palette.accent))
+                    .fill(palette.accent_soft)
+                    .stroke(Stroke::new(1.0_f32, palette.accent))
+                    .corner_radius(CornerRadius::same(6))
+            } else {
+                egui::Button::new(RichText::new(*label).size(11.0)).corner_radius(CornerRadius::same(6))
+            };
+            if ui.add(btn).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                options.output_template = (*tpl).to_string();
             }
-        });
+        }
+    });
+
+    ui.add_space(6.0);
+    ui.label(RichText::new("插入变量").size(11.5).color(palette.text_muted));
+    ui.horizontal_wrapped(|ui| {
+        for (var, desc) in TEMPLATE_VARIABLES {
+            if ui
+                .add(
+                    egui::Button::new(RichText::new(*desc).size(11.0).color(palette.accent))
+                        .fill(palette.accent_soft)
+                        .corner_radius(CornerRadius::same(6)),
+                )
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text(*var)
+                .clicked()
+            {
+                options.output_template.push_str(var);
+            }
+        }
+    });
     section_divider(ui);
 
     // Section 2: 文件冲突与自动化行为
@@ -684,217 +682,245 @@ fn render_media_tab(ui: &mut egui::Ui, palette: Palette, options: &mut DownloadO
     // Section 1: 默认画质与流选择 (-f)
     card_heading(ui, palette, "默认画质与流选择");
 
-        field_label(ui, palette, "默认画质与格式(-f)");
-        egui::ComboBox::from_id_salt("settings_quality_preset_combo")
-            .selected_text(options.quality_preset.label())
-            .show_ui(ui, |ui| {
-                for preset in QualityPreset::ALL {
-                    let selected = options.quality_preset == preset;
-                    if ui.selectable_label(selected, preset.label()).clicked() {
-                        options.apply_preset(preset);
-                    }
+    field_label(ui, palette, "默认画质与格式(-f)");
+    egui::ComboBox::from_id_salt("settings_quality_preset_combo")
+        .selected_text(options.quality_preset.label())
+        .show_ui(ui, |ui| {
+            for preset in QualityPreset::ALL {
+                let selected = options.quality_preset == preset;
+                if ui.selectable_label(selected, preset.label()).clicked() {
+                    options.apply_preset(preset);
                 }
-            });
+            }
+        });
 
-        ui.add_space(8.0);
-        field_label(ui, palette, "自定义 -f 表达式");
-        let expr_w = ui.available_width();
-        if styled_text_edit(
-            ui,
-            &mut options.custom_format_expr,
-            expr_w,
-            "留空则使用上方预设，如 bv*[height<=1440]+ba",
-        )
-        .changed()
-            && !options.custom_format_expr.trim().is_empty()
-        {
-            options.quality_preset = QualityPreset::CustomFormat;
-        }
+    ui.add_space(8.0);
+    field_label(ui, palette, "自定义 -f 表达式");
+    let expr_w = ui.available_width();
+    if styled_text_edit(
+        ui,
+        &mut options.custom_format_expr,
+        expr_w,
+        "留空则使用上方预设，如 bv*[height<=1440]+ba",
+    )
+    .changed()
+        && !options.custom_format_expr.trim().is_empty()
+    {
+        options.quality_preset = QualityPreset::CustomFormat;
+    }
     section_divider(ui);
 
     // Section 2: 字幕、封面、元数据与时间切片
     card_heading(ui, palette, "字幕、封面、元数据与时间切片");
 
-        ui.horizontal_wrapped(|ui| {
-            square_checkbox(ui, &mut options.write_subs, "下载人工字幕 (--write-subs)");
-            square_checkbox(ui, &mut options.write_auto_subs, "下载自动字幕 (--write-auto-subs)");
-            square_checkbox(ui, &mut options.embed_subs, "内嵌字幕到容器 (--embed-subs)").on_hover_text(
-                "单独勾选时仅内嵌人工字幕并在完成后删除临时字幕文件；若视频只有自动字幕，需同时勾选「下载自动字幕」。",
-            );
-        });
+    ui.horizontal_wrapped(|ui| {
+        square_checkbox(ui, &mut options.write_subs, "下载人工字幕 (--write-subs)");
+        square_checkbox(ui, &mut options.write_auto_subs, "下载自动字幕 (--write-auto-subs)");
+        square_checkbox(ui, &mut options.embed_subs, "内嵌字幕到容器 (--embed-subs)").on_hover_text(
+            "单独勾选时仅内嵌人工字幕并在完成后删除临时字幕文件；若视频只有自动字幕，需同时勾选「下载自动字幕」。",
+        );
+    });
 
-        ui.add_space(6.0);
-        let avail_w = ui.available_width();
-        if avail_w >= 460.0 {
-            let langs_w = (avail_w * 0.48).clamp(180.0, 280.0);
-            ui.horizontal(|ui| {
-                ui.spacing_mut().interact_size.y = ROW_HEIGHT;
-                field_label(ui, palette, "字幕语言");
-                render_sub_langs_combo(ui, options, langs_w);
-                ui.add_space(8.0);
-                field_label(ui, palette, "字幕格式");
-                render_sub_format_combo(ui, options, 90.0);
-            });
-        } else {
+    ui.add_space(6.0);
+    let avail_w = ui.available_width();
+    if avail_w >= 460.0 {
+        let langs_w = (avail_w * 0.48).clamp(180.0, 280.0);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().interact_size.y = ROW_HEIGHT;
             field_label(ui, palette, "字幕语言");
-            render_sub_langs_combo(ui, options, avail_w);
-            ui.add_space(6.0);
-            field_label(ui, palette, "字幕格式");
-            render_sub_format_combo(ui, options, 120.0);
-        }
-
-        ui.add_space(8.0);
-        let embed_hint = "开启后下载完成时将调用 ffmpeg 写入文件，超大视频会增加后处理耗时";
-        ui.horizontal_wrapped(|ui| {
-            square_checkbox(ui, &mut options.embed_thumbnail, "内嵌封面 (--embed-thumbnail)").on_hover_text(embed_hint);
-            square_checkbox(ui, &mut options.write_thumbnail, "另存封面图 (--write-thumbnail)");
-            square_checkbox(ui, &mut options.embed_metadata, "写入元数据 (--embed-metadata)").on_hover_text(embed_hint);
-            square_checkbox(ui, &mut options.embed_chapters, "写入章节信息 (--embed-chapters)")
-                .on_hover_text(embed_hint);
-        });
-
-        ui.add_space(8.0);
-        ui.separator();
-        ui.add_space(8.0);
-
-        let section_w = ui.available_width();
-        if section_w >= 560.0 {
-            let col_w = (section_w - COL_GAP) * 0.5;
-            ui.horizontal_top(|ui| {
-                let orig_spacing_x = ui.spacing().item_spacing.x;
-                ui.spacing_mut().item_spacing.x = 0.0;
-
-                ui.vertical(|ui| {
-                    ui.spacing_mut().item_spacing.x = orig_spacing_x;
-                    ui.set_width(col_w);
-                    render_sponsorblock_mode_field(ui, palette, options, col_w);
-                });
-
-                ui.add_space(COL_GAP);
-
-                ui.vertical(|ui| {
-                    ui.spacing_mut().item_spacing.x = orig_spacing_x;
-                    ui.set_width(col_w);
-                    render_download_sections_field(ui, palette, options, col_w);
-                });
-            });
-        } else {
-            render_sponsorblock_mode_field(ui, palette, options, section_w);
+            render_sub_langs_combo(ui, options, langs_w);
             ui.add_space(8.0);
-            render_download_sections_field(ui, palette, options, section_w);
-        }
+            field_label(ui, palette, "字幕格式");
+            render_sub_format_combo(ui, options, 90.0);
+        });
+    } else {
+        field_label(ui, palette, "字幕语言");
+        render_sub_langs_combo(ui, options, avail_w);
+        ui.add_space(6.0);
+        field_label(ui, palette, "字幕格式");
+        render_sub_format_combo(ui, options, 120.0);
+    }
 
-        if options.sponsorblock_mode != SponsorBlockMode::Off {
-            ui.add_space(6.0);
-            ui.horizontal_wrapped(|ui| {
-                for (key, label) in SPONSORBLOCK_CATEGORIES {
-                    let mut enabled = options.sponsorblock_categories.iter().any(|c| c == key);
-                    if square_checkbox(ui, &mut enabled, *label).changed() {
-                        if enabled {
-                            if !options.sponsorblock_categories.iter().any(|c| c == key) {
-                                options.sponsorblock_categories.push((*key).to_string());
-                            }
-                        } else {
-                            options.sponsorblock_categories.retain(|c| c != key);
+    ui.add_space(8.0);
+    let embed_hint = "开启后下载完成时将调用 ffmpeg 写入文件，超大视频会增加后处理耗时";
+    ui.horizontal_wrapped(|ui| {
+        square_checkbox(ui, &mut options.embed_thumbnail, "内嵌封面 (--embed-thumbnail)").on_hover_text(embed_hint);
+        square_checkbox(ui, &mut options.write_thumbnail, "另存封面图 (--write-thumbnail)");
+        square_checkbox(ui, &mut options.embed_metadata, "写入元数据 (--embed-metadata)").on_hover_text(embed_hint);
+        square_checkbox(ui, &mut options.embed_chapters, "写入章节信息 (--embed-chapters)").on_hover_text(embed_hint);
+    });
+
+    ui.add_space(8.0);
+    ui.separator();
+    ui.add_space(8.0);
+
+    let section_w = ui.available_width();
+    if section_w >= 560.0 {
+        let col_w = (section_w - COL_GAP) * 0.5;
+        ui.horizontal_top(|ui| {
+            let orig_spacing_x = ui.spacing().item_spacing.x;
+            ui.spacing_mut().item_spacing.x = 0.0;
+
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.x = orig_spacing_x;
+                ui.set_width(col_w);
+                render_sponsorblock_mode_field(ui, palette, options, col_w);
+            });
+
+            ui.add_space(COL_GAP);
+
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.x = orig_spacing_x;
+                ui.set_width(col_w);
+                render_download_sections_field(ui, palette, options, col_w);
+            });
+        });
+    } else {
+        render_sponsorblock_mode_field(ui, palette, options, section_w);
+        ui.add_space(8.0);
+        render_download_sections_field(ui, palette, options, section_w);
+    }
+
+    if options.sponsorblock_mode != SponsorBlockMode::Off {
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
+            for (key, label) in SPONSORBLOCK_CATEGORIES {
+                let mut enabled = options.sponsorblock_categories.iter().any(|c| c == key);
+                if square_checkbox(ui, &mut enabled, *label).changed() {
+                    if enabled {
+                        if !options.sponsorblock_categories.iter().any(|c| c == key) {
+                            options.sponsorblock_categories.push((*key).to_string());
                         }
+                    } else {
+                        options.sponsorblock_categories.retain(|c| c != key);
                     }
                 }
-            });
-        }
-
-        ui.add_space(6.0);
-        ui.horizontal_wrapped(|ui| {
-            square_checkbox(
-                ui,
-                &mut options.split_chapters,
-                "按章节拆分为独立文件 (--split-chapters)",
-            );
-            square_checkbox(
-                ui,
-                &mut options.force_keyframes_at_cuts,
-                "裁剪点强制关键帧 (--force-keyframes-at-cuts)",
-            );
+            }
         });
+    }
+
+    ui.add_space(6.0);
+    ui.horizontal_wrapped(|ui| {
+        square_checkbox(
+            ui,
+            &mut options.split_chapters,
+            "按章节拆分为独立文件 (--split-chapters)",
+        );
+        square_checkbox(
+            ui,
+            &mut options.force_keyframes_at_cuts,
+            "裁剪点强制关键帧 (--force-keyframes-at-cuts)",
+        );
+    });
 }
 
 fn render_network_tab(ui: &mut egui::Ui, palette: Palette, options: &mut DownloadOptions) {
     // Section 1: 账号与登录态鉴权
     card_heading(ui, palette, "账号与登录态鉴权");
 
-        field_label(ui, palette, "浏览器 Cookie (--cookies-from-browser)");
-        egui::ComboBox::from_id_salt("cookie_browser_combo")
-            .selected_text(options.cookie_browser.label())
-            .show_ui(ui, |ui| {
-                for b in CookieBrowser::ALL {
-                    ui.selectable_value(&mut options.cookie_browser, b, b.label());
-                }
-            });
-
-        ui.add_space(8.0);
-        field_label(ui, palette, "Cookie 文件 (--cookies)");
-        let avail_w = ui.available_width();
-        if avail_w >= 360.0 {
-            ui.allocate_ui_with_layout(
-                egui::vec2(avail_w, ROW_HEIGHT),
-                egui::Layout::right_to_left(egui::Align::Center),
-                |ui| {
-                    ui.spacing_mut().interact_size.y = ROW_HEIGHT;
-                    if secondary_button(ui, palette, "选择文件...").clicked()
-                        && let Some(file) = rfd::FileDialog::new().add_filter("Cookies", &["txt"]).pick_file()
-                    {
-                        options.cookies_file = file.to_string_lossy().to_string();
-                    }
-                    let input_w = ui.available_width().max(120.0);
-                    styled_text_edit(ui, &mut options.cookies_file, input_w, "可选 cookies.txt 路径");
-                },
-            );
-        } else {
-            styled_text_edit(ui, &mut options.cookies_file, avail_w, "可选 cookies.txt 路径");
-            ui.add_space(4.0);
-            if secondary_button(ui, palette, "选择文件...").clicked()
-                && let Some(file) = rfd::FileDialog::new().add_filter("Cookies", &["txt"]).pick_file()
-            {
-                options.cookies_file = file.to_string_lossy().to_string();
+    field_label(ui, palette, "浏览器 Cookie (--cookies-from-browser)");
+    egui::ComboBox::from_id_salt("cookie_browser_combo")
+        .selected_text(options.cookie_browser.label())
+        .show_ui(ui, |ui| {
+            for b in CookieBrowser::ALL {
+                ui.selectable_value(&mut options.cookie_browser, b, b.label());
             }
-        }
+        });
 
-        ui.add_space(6.0);
-        ui.add(
-            egui::Label::new(
-                RichText::new("若同时设置，优先使用指定的 Cookie 文件")
-                    .size(11.5)
-                    .color(palette.text_muted),
-            )
-            .wrap(),
+    ui.add_space(8.0);
+    field_label(ui, palette, "Cookie 文件 (--cookies)");
+    let avail_w = ui.available_width();
+    if avail_w >= 360.0 {
+        ui.allocate_ui_with_layout(
+            egui::vec2(avail_w, ROW_HEIGHT),
+            egui::Layout::right_to_left(egui::Align::Center),
+            |ui| {
+                ui.spacing_mut().interact_size.y = ROW_HEIGHT;
+                if secondary_button(ui, palette, "选择文件...").clicked()
+                    && let Some(file) = rfd::FileDialog::new().add_filter("Cookies", &["txt"]).pick_file()
+                {
+                    options.cookies_file = file.to_string_lossy().to_string();
+                }
+                let input_w = ui.available_width().max(120.0);
+                styled_text_edit(ui, &mut options.cookies_file, input_w, "可选 cookies.txt 路径");
+            },
         );
+    } else {
+        styled_text_edit(ui, &mut options.cookies_file, avail_w, "可选 cookies.txt 路径");
+        ui.add_space(4.0);
+        if secondary_button(ui, palette, "选择文件...").clicked()
+            && let Some(file) = rfd::FileDialog::new().add_filter("Cookies", &["txt"]).pick_file()
+        {
+            options.cookies_file = file.to_string_lossy().to_string();
+        }
+    }
+
+    ui.add_space(6.0);
+    ui.add(
+        egui::Label::new(
+            RichText::new("若同时设置，优先使用指定的 Cookie 文件")
+                .size(11.5)
+                .color(palette.text_muted),
+        )
+        .wrap(),
+    );
     section_divider(ui);
 
     // Section 2: 代理与传输控制
     card_heading(ui, palette, "代理与传输控制");
 
-        field_label(ui, palette, "网络代理 (--proxy)");
-        let proxy_w = ui.available_width();
-        styled_text_edit(ui, &mut options.proxy, proxy_w, "http://127.0.0.1:7890 或 socks5://...");
+    field_label(ui, palette, "网络代理 (--proxy)");
+    let proxy_w = ui.available_width();
+    styled_text_edit(ui, &mut options.proxy, proxy_w, "http://127.0.0.1:7890 或 socks5://...");
 
+    ui.add_space(8.0);
+    let row_w = ui.available_width();
+    if row_w >= 620.0 {
+        let col_w = (row_w - 2.0 * COL_GAP) / 3.0;
+        ui.horizontal_top(|ui| {
+            let orig_spacing_x = ui.spacing().item_spacing.x;
+            ui.spacing_mut().item_spacing.x = 0.0;
+
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.x = orig_spacing_x;
+                ui.set_width(col_w);
+                field_label(ui, palette, "分片并发线程 (-N)");
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().interact_size.y = ROW_HEIGHT;
+                    styled_slider(ui, palette, &mut options.concurrent_fragments, 1..=16);
+                });
+            });
+
+            ui.add_space(COL_GAP);
+
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.x = orig_spacing_x;
+                ui.set_width(col_w);
+                field_label(ui, palette, "下载限速 (-r)");
+                styled_text_edit(ui, &mut options.rate_limit, col_w, "如 10M，留空不限速");
+            });
+
+            ui.add_space(COL_GAP);
+
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.x = orig_spacing_x;
+                ui.set_width(col_w);
+                field_label(ui, palette, "失败重试次数 (-R)");
+                styled_text_edit(ui, &mut options.retries, col_w, "10");
+            });
+        });
+    } else {
+        field_label(ui, palette, "分片并发线程 (-N)");
+        ui.horizontal(|ui| {
+            ui.spacing_mut().interact_size.y = ROW_HEIGHT;
+            styled_slider(ui, palette, &mut options.concurrent_fragments, 1..=16);
+        });
         ui.add_space(8.0);
-        let row_w = ui.available_width();
-        if row_w >= 620.0 {
-            let col_w = (row_w - 2.0 * COL_GAP) / 3.0;
+        if row_w >= 400.0 {
+            let col_w = (row_w - COL_GAP) * 0.5;
             ui.horizontal_top(|ui| {
                 let orig_spacing_x = ui.spacing().item_spacing.x;
                 ui.spacing_mut().item_spacing.x = 0.0;
-
-                ui.vertical(|ui| {
-                    ui.spacing_mut().item_spacing.x = orig_spacing_x;
-                    ui.set_width(col_w);
-                    field_label(ui, palette, "分片并发线程 (-N)");
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().interact_size.y = ROW_HEIGHT;
-                        styled_slider(ui, palette, &mut options.concurrent_fragments, 1..=16);
-                    });
-                });
-
-                ui.add_space(COL_GAP);
 
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.x = orig_spacing_x;
@@ -913,42 +939,13 @@ fn render_network_tab(ui: &mut egui::Ui, palette: Palette, options: &mut Downloa
                 });
             });
         } else {
-            field_label(ui, palette, "分片并发线程 (-N)");
-            ui.horizontal(|ui| {
-                ui.spacing_mut().interact_size.y = ROW_HEIGHT;
-                styled_slider(ui, palette, &mut options.concurrent_fragments, 1..=16);
-            });
+            field_label(ui, palette, "下载限速 (-r)");
+            styled_text_edit(ui, &mut options.rate_limit, row_w, "如 10M，留空不限速");
             ui.add_space(8.0);
-            if row_w >= 400.0 {
-                let col_w = (row_w - COL_GAP) * 0.5;
-                ui.horizontal_top(|ui| {
-                    let orig_spacing_x = ui.spacing().item_spacing.x;
-                    ui.spacing_mut().item_spacing.x = 0.0;
-
-                    ui.vertical(|ui| {
-                        ui.spacing_mut().item_spacing.x = orig_spacing_x;
-                        ui.set_width(col_w);
-                        field_label(ui, palette, "下载限速 (-r)");
-                        styled_text_edit(ui, &mut options.rate_limit, col_w, "如 10M，留空不限速");
-                    });
-
-                    ui.add_space(COL_GAP);
-
-                    ui.vertical(|ui| {
-                        ui.spacing_mut().item_spacing.x = orig_spacing_x;
-                        ui.set_width(col_w);
-                        field_label(ui, palette, "失败重试次数 (-R)");
-                        styled_text_edit(ui, &mut options.retries, col_w, "10");
-                    });
-                });
-            } else {
-                field_label(ui, palette, "下载限速 (-r)");
-                styled_text_edit(ui, &mut options.rate_limit, row_w, "如 10M，留空不限速");
-                ui.add_space(8.0);
-                field_label(ui, palette, "失败重试次数 (-R)");
-                styled_text_edit(ui, &mut options.retries, row_w, "10");
-            }
+            field_label(ui, palette, "失败重试次数 (-R)");
+            styled_text_edit(ui, &mut options.retries, row_w, "10");
         }
+    }
 }
 
 fn render_playlist_mode_field(ui: &mut egui::Ui, palette: Palette, options: &mut DownloadOptions, col_w: f32) {
@@ -984,76 +981,76 @@ fn render_playlist_and_advanced_tab(
     // Section 1: 播放列表控制
     card_heading(ui, palette, "播放列表控制");
 
-        let (options, _) = split_active_options(config, state.editing_preset_name.as_deref());
-        let row_w = ui.available_width();
-        if row_w >= 600.0 {
-            let col_w = (row_w - 2.0 * COL_GAP) / 3.0;
-            ui.horizontal_top(|ui| {
-                let orig_spacing_x = ui.spacing().item_spacing.x;
-                ui.spacing_mut().item_spacing.x = 0.0;
+    let (options, _) = split_active_options(config, state.editing_preset_name.as_deref());
+    let row_w = ui.available_width();
+    if row_w >= 600.0 {
+        let col_w = (row_w - 2.0 * COL_GAP) / 3.0;
+        ui.horizontal_top(|ui| {
+            let orig_spacing_x = ui.spacing().item_spacing.x;
+            ui.spacing_mut().item_spacing.x = 0.0;
 
-                ui.vertical(|ui| {
-                    ui.spacing_mut().item_spacing.x = orig_spacing_x;
-                    ui.set_width(col_w);
-                    render_playlist_mode_field(ui, palette, options, col_w);
-                });
-
-                ui.add_space(COL_GAP);
-
-                ui.vertical(|ui| {
-                    ui.spacing_mut().item_spacing.x = orig_spacing_x;
-                    ui.set_width(col_w);
-                    render_playlist_end_field(ui, palette, options, col_w);
-                });
-
-                ui.add_space(COL_GAP);
-
-                ui.vertical(|ui| {
-                    ui.spacing_mut().item_spacing.x = orig_spacing_x;
-                    ui.set_width(col_w);
-                    render_playlist_items_field(ui, palette, options, col_w);
-                });
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.x = orig_spacing_x;
+                ui.set_width(col_w);
+                render_playlist_mode_field(ui, palette, options, col_w);
             });
-        } else {
-            render_playlist_mode_field(ui, palette, options, row_w.min(300.0));
-            ui.add_space(8.0);
-            render_playlist_end_field(ui, palette, options, row_w);
-            ui.add_space(8.0);
-            render_playlist_items_field(ui, palette, options, row_w);
-        }
+
+            ui.add_space(COL_GAP);
+
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.x = orig_spacing_x;
+                ui.set_width(col_w);
+                render_playlist_end_field(ui, palette, options, col_w);
+            });
+
+            ui.add_space(COL_GAP);
+
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.x = orig_spacing_x;
+                ui.set_width(col_w);
+                render_playlist_items_field(ui, palette, options, col_w);
+            });
+        });
+    } else {
+        render_playlist_mode_field(ui, palette, options, row_w.min(300.0));
+        ui.add_space(8.0);
+        render_playlist_end_field(ui, palette, options, row_w);
+        ui.add_space(8.0);
+        render_playlist_items_field(ui, palette, options, row_w);
+    }
     section_divider(ui);
 
     // Section 2: 原生命令行参数与场景模板
     card_heading(ui, palette, "原生命令行参数与场景模板");
 
-        {
-            let (options, _) = split_active_options(config, state.editing_preset_name.as_deref());
-            field_label(ui, palette, "附加原生参数");
-            let extra_w = ui.available_width();
-            styled_text_edit(
-                ui,
-                &mut options.extra_args,
-                extra_w,
-                "例如 --live-from-start --sleep-interval 2",
-            );
-            ui.add_space(4.0);
-            ui.add(
-                egui::Label::new(
-                    RichText::new(
-                        "附加参数追加在命令行末尾，请勿与已有配置项冲突。高危命令执行与路径重定向参数会被自动过滤。",
-                    )
-                    .size(11.5)
-                    .color(palette.text_muted),
+    {
+        let (options, _) = split_active_options(config, state.editing_preset_name.as_deref());
+        field_label(ui, palette, "附加原生参数");
+        let extra_w = ui.available_width();
+        styled_text_edit(
+            ui,
+            &mut options.extra_args,
+            extra_w,
+            "例如 --live-from-start --sleep-interval 2",
+        );
+        ui.add_space(4.0);
+        ui.add(
+            egui::Label::new(
+                RichText::new(
+                    "附加参数追加在命令行末尾，请勿与已有配置项冲突。高危命令执行与路径重定向参数会被自动过滤。",
                 )
-                .wrap(),
-            );
-        }
+                .size(11.5)
+                .color(palette.text_muted),
+            )
+            .wrap(),
+        );
+    }
 
-        ui.add_space(10.0);
-        ui.separator();
-        ui.add_space(8.0);
+    ui.add_space(10.0);
+    ui.separator();
+    ui.add_space(8.0);
 
-        render_presets_section(ui, palette, state, config, is_dirty, actions);
+    render_presets_section(ui, palette, state, config, is_dirty, actions);
 }
 
 fn preset_row_frame(ui: &mut egui::Ui, palette: Palette, add_contents: impl FnOnce(&mut egui::Ui)) {
