@@ -2146,6 +2146,7 @@ mod tests {
     #[test]
     fn delete_preset_requires_confirmation_and_resets_editing_state() {
         let mut config = AppConfig {
+            language: AppLanguage::ZhCn,
             saved_presets: vec![
                 SavedPreset {
                     name: "B站".to_string(),
@@ -2187,6 +2188,7 @@ mod tests {
     #[test]
     fn confirm_preset_delete_ignores_missing_preset() {
         let mut config = AppConfig {
+            language: AppLanguage::ZhCn,
             saved_presets: vec![SavedPreset {
                 name: "油管".to_string(),
                 options: DownloadOptions::default(),
