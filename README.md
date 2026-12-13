@@ -120,7 +120,7 @@ cargo fmt
 cargo fmt --check
 
 # 静态代码检查（Clippy）
-cargo clippy --all-targets
+cargo clippy --all-targets -- -D warnings
 
 # 运行全部单元测试
 cargo test --locked

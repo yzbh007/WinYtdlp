@@ -120,7 +120,7 @@ cargo fmt
 cargo fmt --check
 
 # Lint with Clippy
-cargo clippy --all-targets
+cargo clippy --all-targets -- -D warnings
 
 # Run all unit tests
 cargo test --locked

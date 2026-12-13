@@ -120,7 +120,7 @@ cargo fmt
 cargo fmt --check
 
 # Clippy 정적 검사
-cargo clippy --all-targets
+cargo clippy --all-targets -- -D warnings
 
 # 전체 단위 테스트 실행
 cargo test --locked

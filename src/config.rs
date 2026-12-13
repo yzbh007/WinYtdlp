@@ -437,7 +437,7 @@ pub fn template_variable_label(var: &str, lang: AppLanguage) -> &'static str {
     }
 }
 
-pub fn subtitle_language_label<'a>(pattern: &'a str, lang: AppLanguage) -> &'a str {
+pub fn subtitle_language_label(pattern: &str, lang: AppLanguage) -> &str {
     match pattern {
         "zh-Hans(-[A-Za-z0-9_-]{11})?" => tr(
             lang,
@@ -468,7 +468,7 @@ pub fn subtitle_language_label<'a>(pattern: &'a str, lang: AppLanguage) -> &'a s
     }
 }
 
-pub fn sponsorblock_category_label<'a>(cat: &'a str, lang: AppLanguage) -> &'a str {
+pub fn sponsorblock_category_label(cat: &str, lang: AppLanguage) -> &str {
     match cat {
         "sponsor" => tr(
             lang,
