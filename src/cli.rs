@@ -426,7 +426,7 @@ pub fn run_cli_mode(cli: CliArgs) -> anyhow::Result<()> {
                                 );
                             }
                             WorkerEvent::StatusChanged { status, .. } => {
-                                println!("\n[状态] {}", status.display_label());
+                                println!("\n[状态] {}", status.display_label(crate::i18n::AppLanguage::ZhCn));
                             }
                             WorkerEvent::OutputFile { path, .. } => {
                                 println!("\n[输出] {}", path.display());
@@ -490,7 +490,7 @@ fn deterministic_cli_task_id(url: &str, options: &DownloadOptions) -> Uuid {
     hasher.update(b"\0");
     hasher.update(options.save_dir.to_string_lossy().as_bytes());
     hasher.update(b"\0");
-    hasher.update(options.quality_preset.label().as_bytes());
+    hasher.update(options.quality_preset.label(crate::i18n::AppLanguage::ZhCn).as_bytes());
     hasher.update(b"\0");
     hasher.update(options.custom_format_expr.trim().as_bytes());
     let digest = hasher.finalize();

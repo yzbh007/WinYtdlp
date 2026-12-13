@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use uuid::Uuid;
 
 use crate::config::DownloadOptions;
+use crate::i18n::{AppLanguage, localize_runtime_text, tr};
 
 /// Supported download execution backends.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -47,16 +48,35 @@ impl TaskStatus {
         )
     }
 
-    pub fn display_label(&self) -> String {
+    pub fn display_label(&self, lang: AppLanguage) -> String {
         match self {
-            TaskStatus::Queued => "排队中".to_string(),
-            TaskStatus::Probing => "解析中".to_string(),
-            TaskStatus::Downloading => "下载中".to_string(),
-            TaskStatus::PostProcessing(stage) => format!("后处理: {stage}"),
-            TaskStatus::Paused => "已暂停".to_string(),
-            TaskStatus::Completed => "已完成".to_string(),
-            TaskStatus::FileLocked { .. } => "文件被占用".to_string(),
-            TaskStatus::Failed(_) => "下载失败".to_string(),
+            TaskStatus::Queued => tr(lang, "排队中", "排隊中", "Queued", "待機中", "대기 중").to_string(),
+            TaskStatus::Probing => tr(lang, "解析中", "解析中", "Probing", "解析中", "분석 중").to_string(),
+            TaskStatus::Downloading => {
+                tr(lang, "下载中", "下載中", "Downloading", "ダウンロード中", "다운로드 중").to_string()
+            }
+            TaskStatus::PostProcessing(stage) => {
+                let s = localize_runtime_text(stage, lang);
+                match lang {
+                    AppLanguage::ZhCn => format!("后处理: {s}"),
+                    AppLanguage::ZhTw => format!("後處理: {s}"),
+                    AppLanguage::En => format!("Post-processing: {s}"),
+                    AppLanguage::Ja => format!("後処理: {s}"),
+                    AppLanguage::Ko => format!("후처리: {s}"),
+                }
+            }
+            TaskStatus::Paused => tr(lang, "已暂停", "已暫停", "Paused", "一時停止", "일시 중지").to_string(),
+            TaskStatus::Completed => tr(lang, "已完成", "已完成", "Completed", "完了", "완료").to_string(),
+            TaskStatus::FileLocked { .. } => tr(
+                lang,
+                "文件被占用",
+                "檔案被佔用",
+                "File Locked",
+                "ファイルロック中",
+                "파일 잠금",
+            )
+            .to_string(),
+            TaskStatus::Failed(_) => tr(lang, "下载失败", "下載失敗", "Failed", "失敗", "실패").to_string(),
         }
     }
 }
@@ -185,29 +205,50 @@ impl FormatInfo {
         self.filesize.or(self.filesize_approx)
     }
 
-    pub fn kind_label(&self) -> &'static str {
+    pub fn kind_label(&self, lang: AppLanguage) -> &'static str {
         match (self.has_video(), self.has_audio(), self.has_confirmed_no_audio()) {
-            (true, true, _) => "音视频封装",
-            (true, false, true) => "纯视频流",
-            (true, false, false) => "视频流(未知音轨)",
-            (false, true, _) => "纯音频流",
-            (false, false, _) => "未知/分镜",
+            (true, true, _) => tr(
+                lang,
+                "音视频封装",
+                "影音封裝",
+                "Video + Audio",
+                "映像+音声",
+                "영상+음성",
+            ),
+            (true, false, true) => tr(lang, "纯视频流", "純視訊串流", "Video Only", "映像のみ", "비디오만"),
+            (true, false, false) => tr(
+                lang,
+                "视频流(未知音轨)",
+                "視訊串流(未知音軌)",
+                "Video (Audio Unknown)",
+                "映像(音声不明)",
+                "비디오(음성 불명)",
+            ),
+            (false, true, _) => tr(lang, "纯音频流", "純音訊串流", "Audio Only", "音声のみ", "오디오만"),
+            (false, false, _) => tr(
+                lang,
+                "未知/分镜",
+                "未知/分鏡",
+                "Unknown / Storyboard",
+                "不明 / ストーリーボード",
+                "알 수 없음 / 스토리보드",
+            ),
         }
     }
 
-    pub fn resolution_display(&self) -> String {
+    pub fn resolution_display(&self, lang: AppLanguage) -> String {
         if let (Some(w), Some(h)) = (self.width, self.height) {
             format!("{w}x{h}")
         } else if let Some(res) = &self.resolution {
             if !res.is_empty() && res != "audio only" {
                 res.clone()
             } else if self.is_audio_only() {
-                "纯音频".to_string()
+                tr(lang, "纯音频", "純音訊", "Audio Only", "音声のみ", "오디오만").to_string()
             } else {
                 "-".to_string()
             }
         } else if self.is_audio_only() {
-            "纯音频".to_string()
+            tr(lang, "纯音频", "純音訊", "Audio Only", "音声のみ", "오디오만").to_string()
         } else {
             "-".to_string()
         }
@@ -583,14 +624,14 @@ impl VideoInfo {
         "--:--".to_string()
     }
 
-    pub fn best_resolution_label(&self) -> String {
+    pub fn best_resolution_label(&self, lang: AppLanguage) -> String {
         let max_h = self.formats.iter().filter_map(|f| f.height).max();
         match max_h {
             Some(h) if h >= 4320 => format!("{h}p (8K)"),
             Some(h) if h >= 2160 => format!("{h}p (4K)"),
             Some(h) if h >= 1440 => format!("{h}p (2K)"),
             Some(h) => format!("{h}p"),
-            None => "未知".to_string(),
+            None => tr(lang, "未知", "未知", "Unknown", "不明", "알 수 없음").to_string(),
         }
     }
 
@@ -927,25 +968,58 @@ pub fn format_eta(seconds: u64) -> String {
     format_duration(seconds as f64)
 }
 
-pub fn format_view_count(views: u64) -> String {
-    if views >= 100_000_000 {
-        format!("{:.2}亿", views as f64 / 100_000_000.0)
-    } else if views >= 10_000 {
-        format!("{:.1}万", views as f64 / 10_000.0)
-    } else {
-        let s = views.to_string();
-        let mut out = String::with_capacity(s.len() + s.len() / 3);
-        for (i, ch) in s.chars().rev().enumerate() {
-            if i > 0 && i % 3 == 0 {
-                out.push(',');
+pub fn format_view_count(views: u64, lang: AppLanguage) -> String {
+    match lang {
+        AppLanguage::ZhCn => {
+            if views >= 100_000_000 {
+                return format!("{:.2}亿", views as f64 / 100_000_000.0);
+            } else if views >= 10_000 {
+                return format!("{:.1}万", views as f64 / 10_000.0);
             }
-            out.push(ch);
         }
-        out.chars().rev().collect()
+        AppLanguage::ZhTw => {
+            if views >= 100_000_000 {
+                return format!("{:.2}億", views as f64 / 100_000_000.0);
+            } else if views >= 10_000 {
+                return format!("{:.1}萬", views as f64 / 10_000.0);
+            }
+        }
+        AppLanguage::Ja => {
+            if views >= 100_000_000 {
+                return format!("{:.2}億", views as f64 / 100_000_000.0);
+            } else if views >= 10_000 {
+                return format!("{:.1}万", views as f64 / 10_000.0);
+            }
+        }
+        AppLanguage::Ko => {
+            if views >= 100_000_000 {
+                return format!("{:.2}억", views as f64 / 100_000_000.0);
+            } else if views >= 10_000 {
+                return format!("{:.1}만", views as f64 / 10_000.0);
+            }
+        }
+        AppLanguage::En => {
+            if views >= 1_000_000_000 {
+                return format!("{:.2}B", views as f64 / 1_000_000_000.0);
+            } else if views >= 1_000_000 {
+                return format!("{:.1}M", views as f64 / 1_000_000.0);
+            } else if views >= 1_000 {
+                return format!("{:.1}K", views as f64 / 1_000.0);
+            }
+        }
     }
+    let s = views.to_string();
+    let mut out = String::with_capacity(s.len() + s.len() / 3);
+    for (i, ch) in s.chars().rev().enumerate() {
+        if i > 0 && i % 3 == 0 {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out.chars().rev().collect()
 }
 
-pub fn format_subtitle_summary(langs: &[String]) -> String {
+pub fn format_subtitle_summary(langs: &[String], lang: AppLanguage) -> String {
     if langs.is_empty() {
         return String::new();
     }
@@ -993,7 +1067,13 @@ pub fn format_subtitle_summary(langs: &[String]) -> String {
         }
     }
     let preview = picked.join(", ");
-    format!("{preview} (共 {} 种)", langs.len())
+    match lang {
+        AppLanguage::ZhCn => format!("{preview} (共 {} 种)", langs.len()),
+        AppLanguage::ZhTw => format!("{preview} (共 {} 種)", langs.len()),
+        AppLanguage::En => format!("{preview} ({} total)", langs.len()),
+        AppLanguage::Ja => format!("{preview} (全 {} 種)", langs.len()),
+        AppLanguage::Ko => format!("{preview} (총 {}개)", langs.len()),
+    }
 }
 
 #[allow(dead_code)]
@@ -1221,7 +1301,7 @@ mod tests {
         assert_eq!(info.formats[0].format_id, "137");
         assert!(info.formats[0].is_video_only());
         assert!(info.formats[1].is_audio_only());
-        assert_eq!(info.best_resolution_label(), "1080p");
+        assert_eq!(info.best_resolution_label(AppLanguage::ZhCn), "1080p");
         assert_eq!(info.subtitle_languages(), vec!["en".to_string()]);
     }
 
@@ -1249,11 +1329,20 @@ mod tests {
             VideoInfo::from_ytdlp_json(&payload, "https://example.com").unwrap()
         };
 
-        assert_eq!(make_info(&[1080, 2160, 4320]).best_resolution_label(), "4320p (8K)");
-        assert_eq!(make_info(&[1080, 2160]).best_resolution_label(), "2160p (4K)");
-        assert_eq!(make_info(&[1440]).best_resolution_label(), "1440p (2K)");
-        assert_eq!(make_info(&[1080]).best_resolution_label(), "1080p");
-        assert_eq!(make_info(&[]).best_resolution_label(), "未知");
+        assert_eq!(
+            make_info(&[1080, 2160, 4320]).best_resolution_label(AppLanguage::ZhCn),
+            "4320p (8K)"
+        );
+        assert_eq!(
+            make_info(&[1080, 2160]).best_resolution_label(AppLanguage::ZhCn),
+            "2160p (4K)"
+        );
+        assert_eq!(
+            make_info(&[1440]).best_resolution_label(AppLanguage::ZhCn),
+            "1440p (2K)"
+        );
+        assert_eq!(make_info(&[1080]).best_resolution_label(AppLanguage::ZhCn), "1080p");
+        assert_eq!(make_info(&[]).best_resolution_label(AppLanguage::ZhCn), "未知");
     }
 
     #[test]
@@ -1286,7 +1375,7 @@ mod tests {
         let audio = info.formats.iter().find(|f| f.format_id == "hls-audio0-high").unwrap();
         let video = info.formats.iter().find(|f| f.format_id == "hls-2806").unwrap();
         assert!(audio.is_audio_only());
-        assert_eq!(audio.kind_label(), "纯音频流");
+        assert_eq!(audio.kind_label(AppLanguage::ZhCn), "纯音频流");
         assert!(video.is_video_only());
     }
 
@@ -1338,12 +1427,12 @@ mod tests {
 
         let hls = info.formats.iter().find(|f| f.format_id == "hls-6384-0").unwrap();
         assert!(hls.has_video());
-        assert_eq!(hls.kind_label(), "视频流(未知音轨)");
+        assert_eq!(hls.kind_label(AppLanguage::ZhCn), "视频流(未知音轨)");
         assert_eq!(hls.height, Some(1440));
 
         let timeline = info.formats.iter().find(|f| f.format_id == "timeline-180p").unwrap();
         assert!(timeline.is_video_only());
-        assert_eq!(timeline.kind_label(), "纯视频流");
+        assert_eq!(timeline.kind_label(AppLanguage::ZhCn), "纯视频流");
 
         let audio = info.formats.iter().find(|f| f.format_id == "audio-192p").unwrap();
         assert!(audio.is_audio_only());

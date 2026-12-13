@@ -21,32 +21,101 @@ impl ToastKind {
         }
     }
 
-    /// Infer a reasonable toast kind from Chinese/general status text.
+    /// Infer a reasonable toast kind from localized status text.
     pub fn infer(msg: &str) -> Self {
+        let lower = msg.to_ascii_lowercase();
         if msg.contains("失败")
+            || msg.contains("失敗")
             || msg.contains("错误")
+            || msg.contains("錯誤")
             || msg.contains("无效")
+            || msg.contains("無效")
             || msg.contains("不能为空")
+            || msg.contains("不能為空")
             || msg.contains("已存在")
             || msg.contains("保留名称")
+            || msg.contains("保留名稱")
+            || lower.contains("failed")
+            || lower.contains("error")
+            || lower.contains("invalid")
+            || lower.contains("cannot be empty")
+            || lower.contains("already exists")
+            || lower.contains("reserved name")
+            || msg.contains("エラー")
+            || msg.contains("無効")
+            || msg.contains("空にできません")
+            || msg.contains("既に存在")
+            || msg.contains("予約名")
+            || msg.contains("실패")
+            || msg.contains("오류")
+            || msg.contains("유효하지")
+            || msg.contains("비워둘 수 없")
+            || msg.contains("이미 존재")
+            || msg.contains("예약된 이름")
         {
             Self::Error
         } else if msg.contains("未检测到")
+            || msg.contains("未偵測到")
             || msg.contains("不存在")
             || msg.contains("未找到")
             || msg.contains("暂无")
+            || msg.contains("暫無")
             || msg.contains("跳过")
+            || msg.contains("略過")
             || msg.contains("请先")
+            || msg.contains("請先")
             || msg.contains("请输入")
+            || msg.contains("請輸入")
             || msg.contains("请稍候")
+            || msg.contains("請稍候")
+            || lower.contains("not detected")
+            || lower.contains("does not exist")
+            || lower.contains("not found")
+            || lower.contains("no ")
+            || lower.contains("skipped")
+            || lower.contains("please ")
+            || msg.contains("未検出")
+            || msg.contains("存在しません")
+            || msg.contains("見つかりません")
+            || msg.contains("ありません")
+            || msg.contains("スキップ")
+            || msg.contains("先に")
+            || msg.contains("入力してください")
+            || msg.contains("お待ちください")
+            || msg.contains("감지되지")
+            || msg.contains("존재하지 않")
+            || msg.contains("찾을 수 없")
+            || msg.contains("건너뜀")
+            || msg.contains("먼저")
+            || msg.contains("입력하세요")
+            || msg.contains("잠시만")
         {
             Self::Warn
         } else if msg.contains("正在")
             || msg.contains("已捕获")
+            || msg.contains("已擷取")
             || msg.contains("已自动填入")
             || msg.contains("已取消")
             || msg.contains("已清空")
             || msg.contains("已删除")
+            || msg.contains("已刪除")
+            || lower.contains("capturing")
+            || lower.contains("captured")
+            || lower.contains("auto-filled")
+            || lower.contains("cancelled")
+            || lower.contains("cleared")
+            || lower.contains("deleted")
+            || msg.contains("中...")
+            || msg.contains("取得しました")
+            || msg.contains("自動入力")
+            || msg.contains("キャンセル")
+            || msg.contains("クリア")
+            || msg.contains("削除しました")
+            || msg.contains("중...")
+            || msg.contains("캡처")
+            || msg.contains("취소")
+            || msg.contains("지웠습니다")
+            || msg.contains("삭제했습니다")
         {
             Self::Info
         } else {
@@ -507,7 +576,14 @@ fn render_toast_card(
             let close_resp = ui
                 .interact(close_hit_rect, close_id, Sense::click())
                 .on_hover_cursor(egui::CursorIcon::PointingHand)
-                .on_hover_text("关闭");
+                .on_hover_text(crate::i18n::tr(
+                    crate::ui::theme::ui_language(ui.ctx()),
+                    "关闭",
+                    "關閉",
+                    "Close",
+                    "閉じる",
+                    "닫기",
+                ));
 
             let close_col = if close_resp.hovered() {
                 close_hover_color

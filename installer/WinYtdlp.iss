@@ -55,13 +55,22 @@ RestartApplications=no
 
 [Languages]
 Name: "chinesesimplified"; MessagesFile: ".\ChineseSimplified.isl"
+Name: "chinesetraditional"; MessagesFile: ".\ChineseTraditional.isl"
 Name: "english"; MessagesFile: "compiler:Default.isl"
+Name: "japanese"; MessagesFile: "compiler:Languages\Japanese.isl"
+Name: "korean"; MessagesFile: "compiler:Languages\Korean.isl"
 
 [CustomMessages]
 chinesesimplified.TaskAddToPath=将安装目录添加到 PATH 环境变量（可在任意终端直接运行 win-ytdlp 命令）
+chinesetraditional.TaskAddToPath=將安裝目錄新增至 PATH 環境變數（可在任意終端機直接執行 win-ytdlp 命令）
 english.TaskAddToPath=Add install directory to PATH (enables win-ytdlp CLI in any terminal)
+japanese.TaskAddToPath=インストール先フォルダを PATH 環境変数に追加する（任意のターミナルから win-ytdlp を実行可能）
+korean.TaskAddToPath=설치 디렉터리를 PATH 환경 변수에 추가 (어느 터미널에서나 win-ytdlp 실행 가능)
 chinesesimplified.CleanUserDataPrompt=是否同时删除用户配置、下载历史数据库（history.db）及托管的 yt-dlp/ffmpeg 内核？%n%n路径：%LOCALAPPDATA%\WinYtdlp
+chinesetraditional.CleanUserDataPrompt=是否同時刪除使用者設定、下載歷史資料庫（history.db）及託管的 yt-dlp/ffmpeg 核心？%n%n路徑：%LOCALAPPDATA%\WinYtdlp
 english.CleanUserDataPrompt=Do you also want to remove user configuration, download history (history.db), and managed yt-dlp/ffmpeg binaries?%n%nPath: %LOCALAPPDATA%\WinYtdlp
+japanese.CleanUserDataPrompt=ユーザー設定、ダウンロード履歴データベース（history.db）、および管理された yt-dlp/ffmpeg バイナリも削除しますか？%n%nパス：%LOCALAPPDATA%\WinYtdlp
+korean.CleanUserDataPrompt=사용자 설정, 다운로드 기록 데이터베이스(history.db) 및 관리되는 yt-dlp/ffmpeg 바이너리도 함께 삭제하시겠습니까?%n%n경로: %LOCALAPPDATA%\WinYtdlp
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"
@@ -159,10 +168,36 @@ begin
   RegWriteExpandStringValue(RootKey, SubKey, 'Path', NewPaths);
 end;
 
+procedure WriteInitialAppLanguage;
+var
+  DataDir, ConfigPath, LangVariant: string;
+begin
+  DataDir := ExpandConstant('{localappdata}\WinYtdlp');
+  ConfigPath := DataDir + '\config.json';
+  if FileExists(ConfigPath) then
+    Exit;
+
+  case ActiveLanguage of
+    'chinesesimplified': LangVariant := 'ZhCn';
+    'chinesetraditional': LangVariant := 'ZhTw';
+    'japanese': LangVariant := 'Ja';
+    'korean': LangVariant := 'Ko';
+  else
+    LangVariant := 'En';
+  end;
+
+  if ForceDirectories(DataDir) then
+    SaveStringToFile(ConfigPath, '{'#13#10'  "language": "' + LangVariant + '"'#13#10'}'#13#10, False);
+end;
+
 procedure CurStepChanged(CurStep: TSetupStep);
 begin
-  if (CurStep = ssPostInstall) and WizardIsTaskSelected('addtopath') then
-    AddDirToPath(ExpandConstant('{app}'));
+  if CurStep = ssPostInstall then
+  begin
+    WriteInitialAppLanguage;
+    if WizardIsTaskSelected('addtopath') then
+      AddDirToPath(ExpandConstant('{app}'));
+  end;
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);

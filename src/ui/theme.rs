@@ -1,3 +1,4 @@
+use crate::i18n::{AppLanguage, tr};
 use egui::{
     Color32, CornerRadius, FontData, FontDefinitions, FontFamily, Margin, Pos2, Rect, Sense, Stroke, Vec2, Visuals,
 };
@@ -137,30 +138,51 @@ pub fn apply_theme(ctx: &egui::Context, palette: Palette) {
     ctx.set_global_style(style);
 }
 
-/// Load Windows system CJK font (first available of Microsoft YaHei / DengXian / SimHei) plus
-/// Segoe UI Symbol without loading ~37 MB of duplicate CJK fonts.
-///
-/// The CJK font is placed first in `FontFamily::Proportional` so Chinese and Latin/numeric UI text
-/// share consistent weight and baseline metrics, while `FontFamily::Monospace` keeps egui's
-/// default monospace font primary and appends the CJK/symbol fonts as fallbacks.
-pub fn install_windows_cjk_fonts(ctx: &egui::Context) {
+const UI_LANGUAGE_KEY: &str = "winytdlp_ui_language";
+
+pub fn set_ui_language(ctx: &egui::Context, lang: AppLanguage) {
+    ctx.data_mut(|d| d.insert_temp(egui::Id::new(UI_LANGUAGE_KEY), lang));
+}
+
+pub fn ui_language(ctx: &egui::Context) -> AppLanguage {
+    ctx.data(|d| d.get_temp::<AppLanguage>(egui::Id::new(UI_LANGUAGE_KEY)))
+        .unwrap_or_default()
+}
+
+/// Load Windows system CJK fonts according to the active UI language, plus a cross-CJK fallback
+/// and Segoe UI Symbol so mixed Chinese/Japanese/English titles never render missing-glyph boxes.
+pub fn install_windows_cjk_fonts(ctx: &egui::Context, lang: AppLanguage) {
     let fonts_dir = std::env::var_os("WINDIR")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"))
         .join("Fonts");
 
     let mut fonts = FontDefinitions::default();
-    let mut cjk_primary: Option<String> = None;
+    let mut loaded_cjk: Vec<String> = Vec::new();
     let mut symbol_font: Option<String> = None;
 
-    for cjk_file in ["msyh.ttc", "Deng.ttf", "simhei.ttf"] {
-        if let Ok(bytes) = std::fs::read(fonts_dir.join(cjk_file)) {
-            let name = "win_cjk_primary".to_string();
-            fonts
-                .font_data
-                .insert(name.clone(), Arc::new(FontData::from_owned(bytes)));
-            cjk_primary = Some(name);
-            break;
+    let zh_sc_candidates = ["msyh.ttc", "Deng.ttf", "simhei.ttf"];
+    let zh_tc_candidates = ["msjh.ttc", "msjhbd.ttc", "mingliu.ttc", "msyh.ttc"];
+    let ja_candidates = ["meiryo.ttc", "YuGothM.ttc", "YuGothR.ttc", "msgothic.ttc"];
+    let ko_candidates = ["malgun.ttf", "gulim.ttc"];
+    let groups: [&[&str]; 3] = match lang {
+        AppLanguage::ZhCn => [&zh_sc_candidates, &ja_candidates, &ko_candidates],
+        AppLanguage::ZhTw => [&zh_tc_candidates, &ja_candidates, &ko_candidates],
+        AppLanguage::Ja => [&ja_candidates, &zh_sc_candidates, &ko_candidates],
+        AppLanguage::Ko => [&ko_candidates, &zh_sc_candidates, &ja_candidates],
+        AppLanguage::En => [&zh_sc_candidates, &ja_candidates, &ko_candidates],
+    };
+
+    for (idx, group) in groups.iter().enumerate() {
+        for file in *group {
+            if let Ok(bytes) = std::fs::read(fonts_dir.join(file)) {
+                let name = format!("win_cjk_{idx}");
+                fonts
+                    .font_data
+                    .insert(name.clone(), Arc::new(FontData::from_owned(bytes)));
+                loaded_cjk.push(name);
+                break;
+            }
         }
     }
 
@@ -173,8 +195,16 @@ pub fn install_windows_cjk_fonts(ctx: &egui::Context) {
     }
 
     if let Some(prop) = fonts.families.get_mut(&FontFamily::Proportional) {
-        if let Some(ref cjk) = cjk_primary {
-            prop.insert(0, cjk.clone());
+        if matches!(lang, AppLanguage::ZhCn | AppLanguage::ZhTw) {
+            for (pos, cjk) in loaded_cjk.iter().enumerate() {
+                prop.insert(pos, cjk.clone());
+            }
+        } else {
+            // Keep egui's default Latin font first for En, Ja, and Ko so ASCII/numbers/backslashes (`\`)
+            // render cleanly instead of being mapped to `¥` / `₩` or thin CJK Latin glyphs.
+            for cjk in &loaded_cjk {
+                prop.push(cjk.clone());
+            }
         }
         if let Some(ref sym) = symbol_font {
             prop.push(sym.clone());
@@ -182,7 +212,7 @@ pub fn install_windows_cjk_fonts(ctx: &egui::Context) {
     }
 
     if let Some(mono) = fonts.families.get_mut(&FontFamily::Monospace) {
-        if let Some(ref cjk) = cjk_primary {
+        for cjk in &loaded_cjk {
             mono.push(cjk.clone());
         }
         if let Some(ref sym) = symbol_font {
@@ -655,8 +685,19 @@ pub fn attach_text_edit_context_menu(resp: &egui::Response, text: &mut String, m
         });
         let has_selection = sel_range.is_some_and(|(a, b)| a < b);
 
+        let lang = ui_language(&ctx);
         if ui
-            .add_enabled(has_selection, egui::Button::new("剪切  (Ctrl+X)"))
+            .add_enabled(
+                has_selection,
+                egui::Button::new(tr(
+                    lang,
+                    "剪切  (Ctrl+X)",
+                    "剪下  (Ctrl+X)",
+                    "Cut  (Ctrl+X)",
+                    "切り取り  (Ctrl+X)",
+                    "잘라내기  (Ctrl+X)",
+                )),
+            )
             .clicked()
             && let Some((a, b)) = sel_range
         {
@@ -672,7 +713,17 @@ pub fn attach_text_edit_context_menu(resp: &egui::Response, text: &mut String, m
         }
 
         if ui
-            .add_enabled(has_selection, egui::Button::new("复制  (Ctrl+C)"))
+            .add_enabled(
+                has_selection,
+                egui::Button::new(tr(
+                    lang,
+                    "复制  (Ctrl+C)",
+                    "複製  (Ctrl+C)",
+                    "Copy  (Ctrl+C)",
+                    "コピー  (Ctrl+C)",
+                    "복사  (Ctrl+C)",
+                )),
+            )
             .clicked()
             && let Some((a, b)) = sel_range
         {
@@ -682,7 +733,17 @@ pub fn attach_text_edit_context_menu(resp: &egui::Response, text: &mut String, m
             ui.close();
         }
 
-        if ui.button("粘贴  (Ctrl+V)").clicked() {
+        if ui
+            .button(tr(
+                lang,
+                "粘贴  (Ctrl+V)",
+                "貼上  (Ctrl+V)",
+                "Paste  (Ctrl+V)",
+                "貼り付け  (Ctrl+V)",
+                "붙여넣기  (Ctrl+V)",
+            ))
+            .clicked()
+        {
             if let Some(raw_clip) = read_system_clipboard() {
                 let clip = if multiline {
                     raw_clip
@@ -703,7 +764,12 @@ pub fn attach_text_edit_context_menu(resp: &egui::Response, text: &mut String, m
             ui.close();
         }
 
-        if ui.add_enabled(has_selection, egui::Button::new("删除")).clicked()
+        if ui
+            .add_enabled(
+                has_selection,
+                egui::Button::new(tr(lang, "删除", "刪除", "Delete", "削除", "삭제")),
+            )
+            .clicked()
             && let Some((a, b)) = sel_range
         {
             let byte_range = char_range_to_byte_range(text, a, b);
@@ -719,7 +785,17 @@ pub fn attach_text_edit_context_menu(resp: &egui::Response, text: &mut String, m
         ui.separator();
 
         if ui
-            .add_enabled(!text.is_empty(), egui::Button::new("全选  (Ctrl+A)"))
+            .add_enabled(
+                !text.is_empty(),
+                egui::Button::new(tr(
+                    lang,
+                    "全选  (Ctrl+A)",
+                    "全選  (Ctrl+A)",
+                    "Select All  (Ctrl+A)",
+                    "すべて選択  (Ctrl+A)",
+                    "모두 선택  (Ctrl+A)",
+                )),
+            )
             .clicked()
         {
             state.cursor.set_char_range(Some(egui::text::CCursorRange::two(
@@ -731,7 +807,13 @@ pub fn attach_text_edit_context_menu(resp: &egui::Response, text: &mut String, m
             ui.close();
         }
 
-        if ui.add_enabled(!text.is_empty(), egui::Button::new("清空")).clicked() {
+        if ui
+            .add_enabled(
+                !text.is_empty(),
+                egui::Button::new(tr(lang, "清空", "清空", "Clear", "クリア", "지우기")),
+            )
+            .clicked()
+        {
             text.clear();
             state
                 .cursor
@@ -851,7 +933,18 @@ fn copy_icon_button(
                 .corner_radius(CornerRadius::same(5))
                 .inner_margin(Margin::symmetric(7, 3))
                 .show(ui, |ui| {
-                    ui.label(egui::RichText::new("已复制").size(11.5).color(palette.success));
+                    ui.label(
+                        egui::RichText::new(tr(
+                            ui_language(ui.ctx()),
+                            "已复制",
+                            "已複製",
+                            "Copied",
+                            "コピー済み",
+                            "복사됨",
+                        ))
+                        .size(11.5)
+                        .color(palette.success),
+                    );
                 });
         });
     } else {
@@ -887,7 +980,14 @@ fn copy_icon_button(
 
 /// Compact copy-to-clipboard icon button placed beside URLs; switches to a checkmark for 1 second after click.
 pub fn url_copy_icon_button(ui: &mut egui::Ui, palette: Palette, id_salt: impl std::hash::Hash) -> bool {
-    copy_icon_button(ui, palette, ("url", id_salt), "复制链接", false)
+    let lang = ui_language(ui.ctx());
+    copy_icon_button(
+        ui,
+        palette,
+        ("url", id_salt),
+        tr(lang, "复制链接", "複製連結", "Copy URL", "URL をコピー", "URL 복사"),
+        false,
+    )
 }
 
 /// Render a structured Fluent-style error banner separating a user-friendly headline
@@ -977,7 +1077,21 @@ pub fn render_error_banner(
                 });
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
-                    if copy_icon_button(ui, palette, ("error", id_salt), "复制错误信息", true) {
+                    let lang = ui_language(ui.ctx());
+                    if copy_icon_button(
+                        ui,
+                        palette,
+                        ("error", id_salt),
+                        tr(
+                            lang,
+                            "复制错误信息",
+                            "複製錯誤訊息",
+                            "Copy error",
+                            "エラーをコピー",
+                            "오류 복사",
+                        ),
+                        true,
+                    ) {
                         copied = true;
                     }
                 });
@@ -1074,11 +1188,19 @@ pub fn speed_sparkline(ui: &mut egui::Ui, palette: Palette, samples: &VecDeque<f
         );
     }
 
+    let lang = ui_language(ui.ctx());
     if samples.len() < 2 {
         painter.text(
             rect.center(),
             egui::Align2::CENTER_CENTER,
-            "等待下载带宽数据...",
+            tr(
+                lang,
+                "等待下载带宽数据...",
+                "等待下載頻寬資料...",
+                "Waiting for bandwidth data...",
+                "帯域幅データを待機中...",
+                "대역폭 데이터 대기 중...",
+            ),
             egui::FontId::proportional(11.5),
             palette.text_muted,
         );
@@ -1117,12 +1239,20 @@ pub fn speed_sparkline(ui: &mut egui::Ui, palette: Palette, samples: &VecDeque<f
     painter.text(
         Pos2::new(rect.left() + 8.0, rect.top() + 6.0),
         egui::Align2::LEFT_TOP,
-        "下行带宽 (60s)",
+        tr(
+            lang,
+            "下行带宽 (60s)",
+            "下行頻寬 (60s)",
+            "Download Bandwidth (60s)",
+            "下り帯域幅 (60s)",
+            "다운로드 대역폭 (60s)",
+        ),
         egui::FontId::proportional(10.5),
         palette.text_muted,
     );
 
-    let peak_text = format!("峰值 {}", crate::models::format_speed(raw_peak));
+    let peak_label = tr(lang, "峰值", "峰值", "Peak", "ピーク", "최고");
+    let peak_text = format!("{peak_label} {}", crate::models::format_speed(raw_peak));
     painter.text(
         Pos2::new(rect.right() - 8.0, rect.top() + 6.0),
         egui::Align2::RIGHT_TOP,

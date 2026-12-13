@@ -4,6 +4,7 @@ mod cli;
 mod command_builder;
 mod config;
 mod engine;
+mod i18n;
 mod models;
 mod progress_parser;
 mod storage;

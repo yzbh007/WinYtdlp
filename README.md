@@ -7,7 +7,7 @@
 ---
 
 <p align="center">
-  <strong>基于 Rust (Edition 2024) 打造的现代化 Windows 桌面端与全功能命令行 <code>yt-dlp</code> 客户端</strong>
+  <strong>轻量高效的 Windows 桌面端 <code>yt-dlp</code> 客户端 — 告别繁琐命令行，可视化解析、选流与批量下载音视频（同时兼容 CLI）</strong>
 </p>
 
 <p align="center">
@@ -27,21 +27,32 @@
   <a href="installer/WinYtdlp.iss"><img src="https://img.shields.io/badge/Installer-Inno%20Setup%206.7.4-475569?style=flat-square" alt="inno-setup" /></a>
 </p>
 
+<p align="center">
+  <strong>简体中文</strong> | <a href="README.zh-TW.md">繁體中文</a> | <a href="README.en.md">English</a> | <a href="README.ja.md">日本語</a> | <a href="README.ko.md">한국어</a>
+</p>
+
 ## 功能特性
 
-- **双渲染后端桌面界面**
-  - 基于 `eframe 0.34` + `egui 0.34` 构建，默认使用 GPU 硬件加速，并在无 3D 加速的虚拟机或旧驱动环境下自动降级为 `egui_software_backend` 纯 CPU 软件渲染（也支持 `--cpu-render` 强制指定）。
-  - 自动按需加载 Windows 系统 CJK 字体，内置深色/浅色双主题、Toast 提示、实时 60 秒总带宽波形图、交互式音视频流选择表格及预览命令面板。
-- **双擎异步下载与智能调度**
-  - **Managed `yt-dlp.exe` + `FFmpeg`**：支持在「内核与环境」内一键从官方源下载/更新，并自动执行 `SHA2-256SUMS` / `checksums.sha256` 完整性校验；完整支持元数据与播放列表嗅探、音视频混流、直播流分段归档与无损合并、音频提取转码、字幕/封面/章节/元数据内嵌、SponsorBlock 片段标记与剪除、时间段裁剪、`--cookies-from-browser`（含登录受限站点自动回退）、分片并发 `-N` 等能力。
-  - **Rust Native HTTP 直链引擎**：基于 `reqwest`（`rustls`）+ `futures-util` 的纯 Rust 直链探测与下载引擎，支持 `If-Range` / HTTP 416 自愈的断点续传。
-- **高可靠队列与进程治理**
-  - `tokio` 异步任务调度，支持 `1..8` 路动态并发控制、等待任务插队优先、基于 `CancellationToken` 的平滑暂停/取消与断点续传。
-  - Windows 下使用 `CREATE_NO_WINDOW` 静默拉起子进程并托管至 Job Object 进程树，避免黑框闪烁及异常退出残留子进程。
-  - 下载队列与任务日志通过 `sqlx 0.8`（SQLite WAL 模式）持久化存储；全局配置与自定义预设保存于 `%LOCALAPPDATA%\WinYtdlp`，损坏时自动 `.bak` 备份恢复。
-- **Windows 原生体验与无缝升级**
-  - 集成单实例互斥锁（重复打开自动聚焦已有窗口）、剪贴板媒体链接监听、原生文件/目录选择器与 `explorer.exe /select` 一键定位文件。
-  - 支持标准 Windows 安装程序覆盖升级（升级自动检测运行中实例，完整保留配置、队列历史与托管内核），并在「内核与环境」内置版本检测与 GitHub Releases 更新检查。
+- **告别繁琐命令行，高频选项全可视化**
+  - 无需死记 `-f`、`-o` 模板、`--merge-output-format`、`--embed-subs`、`--sponsorblock-remove`、`--download-sections` 等复杂参数；内置画质/音频快捷预设、文件名变量一键插入与图形化进阶配置。
+  - 同时保留**实时预览等价命令行**与自定义 `-f` 表达式输入，兼具图形界面的直观与命令行的灵活；需要脚本自动化时仍支持 `win-ytdlp <URL>` 命令行模式。
+- **交互式解析与选流，取代 `yt-dlp -F` 肉眼对表**
+  - 粘贴链接即可可视化浏览所有音视频流的封装格式、分辨率/FPS、编码、码率与文件大小，点选即可自动混流；遇到播放列表时支持自由勾选或反选指定条目批量入队。
+  - 同样支持普通 HTTP/HTTPS 直链高速探测与断点续传，以及直播流分段归档与无损合并。
+- **免配环境变量，`yt-dlp` + `FFmpeg` 一键托管**
+  - 无需手动下载或配置系统 `PATH`；在「内核与环境」内即可一键从官方源下载/更新 `yt-dlp.exe` 与 `FFmpeg`，自动完成 `SHA-256` 完整性校验，也支持直接指定本机已有路径。
+- **多任务并行队列、实时监控与安全落盘**
+  - 支持 `1..8` 路并发下载、等待任务插队优先、随时暂停/取消/断点续传，并提供实时 60 秒总带宽波形图、逐任务日志查看与一键打开文件/定位文件夹。
+  - 当目标文件被播放器占用时，不会报错丢失进度，可在任务卡片上直接选择「自动另存为」「另存为...」或「重试覆盖」。
+- **省心的自动化、Cookie 回退与五语原生体验**
+  - 支持剪贴板媒体链接自动监听捕获与批量多链接导入；遇到 YouTube / Vimeo / Instagram 登录或人机验证时，可自动检测本机 Firefox 配置并回退附加 `--cookies-from-browser firefox` 重试。
+  - 原生支持 **简体中文 / 繁體中文 / English / 日本語 / 한국어** 五种语言（随系统或安装向导自动匹配）、深浅双主题，并在无 GPU 加速环境下自动降级为纯 CPU 渲染；覆盖升级完整保留配置、队列历史与托管内核。
+
+---
+
+## 界面截图
+
+![WinYtdlp 简体中文界面](assets/screenshots/ui-zh-cn.png)
 
 ---
 
@@ -52,9 +63,9 @@
 前往 [Releases](https://github.com/yzbh007/WinYtdlp/releases/latest) 下载适合你的版本（无需额外安装 VC++ 运行库，`+crt-static` 静态链接）：
 
 - **安装程序版**：`WinYtdlp-Setup-<version>-windows-x64.exe`
-  - 支持简体中文 / 英文双语安装向导、无需管理员权限当前用户安装、可选将安装目录加入 `PATH`、覆盖升级保留数据。
+  - 支持简体中文 / 繁體中文 / English / 日本語 / 한국어 五语安装向导，并将安装所选语言同步为软件首次启动语言；支持无需管理员权限当前用户安装、可选加入 `PATH`、覆盖升级保留数据。
 - **绿色便携版**：`WinYtdlp-<version>-windows-x64-portable.zip`
-  - 解压后直接运行 `win-ytdlp.exe`。
+  - 解压后直接运行 `win-ytdlp.exe`（首次启动自动匹配 Windows 系统语言）。
 
 首次打开客户端后，可在 **内核与环境** 中一键下载官方 `yt-dlp` 与 `ffmpeg` 内核（或手动指定本机已有路径）。
 
@@ -122,35 +133,6 @@ cargo audit
 cargo run --release
 ```
 
-<details>
-<summary>展开查看项目目录结构</summary>
-
-```text
-WinYtdlp/
-├── .cargo/
-│   ├── audit.toml                  # cargo-audit 漏洞忽略策略（与 CI 共用）
-│   └── config.toml                 # Windows MSVC 静态链接 CRT (+crt-static) 配置
-├── .github/workflows/              # GitHub Actions (ci.yml / audit.yml / release.yml)
-├── assets/                         # 窗口、侧边栏图标及 PE 内嵌多分辨率 app.ico
-├── installer/                      # Inno Setup 安装脚本 (WinYtdlp.iss) 与简体中文语言包
-├── scripts/build-release.ps1       # 本地一键打包脚本（生成 .exe 安装包、便携 .zip 与校验）
-├── build.rs                        # 通过 winresource 向 exe 注入图标与版本元数据
-├── Cargo.toml / Cargo.lock         # 依赖清单与精确锁定版本
-├── rustfmt.toml / rust-toolchain.toml
-└── src/
-    ├── main.rs                     # 入口、单实例互斥锁、渲染后端选择与崩溃日志
-    ├── cli.rs                      # clap 命令行参数解析与 CLI 执行模式
-    ├── config.rs                   # 全局配置、下载参数、预设模板与配置备份恢复
-    ├── command_builder.rs          # yt-dlp 参数拼装、命令预览与站点兼容策略
-    ├── models.rs                   # 音视频流、播放列表、任务状态与进度数据模型
-    ├── progress_parser.rs          # yt-dlp / FFmpeg 输出解析与进度提取
-    ├── storage.rs                  # SQLx (SQLite WAL) 队列与日志持久化
-    ├── engine/                     # 异步调度引擎（内核管理、探测、下载、Windows Job Object）
-    └── ui/                         # egui 桌面界面（新建与解析/下载队列/进阶配置/内核与环境标签页、主题与 Toast）
-```
-
-</details>
-
 ### 自动化发布（GitHub Actions）
 
 推送以 `v` 开头的版本标签（如 `v0.1.0`）时，[.github/workflows/release.yml](.github/workflows/release.yml) 会自动在 `windows-latest` 上完成以下流程：
@@ -171,3 +153,71 @@ WinYtdlp/
 ```powershell
 ISCC.exe /DAppVersion=0.1.0 /DBundleDir=..\bundle installer\WinYtdlp.iss
 ```
+
+---
+
+## 常见问题（FAQ）
+
+<details>
+<summary>1. 如何切换界面语言？为什么选完语言没有立刻变化？</summary>
+
+前往 **进阶配置 → 常规与输出 → 界面语言** 选择目标语言后，需点击右上角 **「保存配置」** 才会立即生效并写入本地配置。
+
+</details>
+
+<details>
+<summary>2. 为什么默认没有自带 <code>yt-dlp.exe</code> 和 <code>ffmpeg.exe</code>？如何使用本机已有版本？</summary>
+
+为保持安装包轻量化并确保随时获取最新站点解析规则，软件默认不捆绑第三方内核。打开 **内核与环境** 页面即可一键从官方源下载并校验 `SHA-256`；如果本机已有对应可执行文件，也可点击 **「指定路径...」** 直接复用。
+
+</details>
+
+<details>
+<summary>3. 在无 GPU 加速的虚拟机或老旧显卡上打不开 / 黑屏怎么办？</summary>
+
+程序在 GPU 硬件加速不可用时会自动降级为纯 CPU 软件渲染；若特定驱动下出现异常，也可在命令行使用 `win-ytdlp --cpu-render` 强制以 CPU 软件渲染启动。
+
+</details>
+
+<details>
+<summary>4. YouTube、Vimeo、Instagram 等站点提示需要登录或人机验证怎么办？（推荐使用 Firefox）</summary>
+
+1. **为什么推荐使用 Firefox，而不是 Chrome / Edge？**
+   - Windows 上的最新版 **Chrome / Edge（Chromium 127+）** 启用了 **App-Bound Encryption（应用绑定加密）**，且浏览器运行时会占用锁定 Cookie 数据库，导致 `yt-dlp` 使用 `--cookies-from-browser chrome` / `edge` 时经常出现无法复制数据库或解密失败（DPAPI / App-Bound Encryption 错误）。
+   - **Firefox** 将 Cookie 保存在常规 `cookies.sqlite` 中，不使用应用绑定加密，也不独占锁死文件，即使在浏览器打开状态下也能被 `yt-dlp` 稳定读取。
+2. **自动追加 Firefox Cookie 机制**：
+   - 当未手动指定浏览器 Cookie 或 `cookies.txt` 时，只要本机存在已登录的 Firefox 配置（`%APPDATA%\Mozilla\Firefox\Profiles\*\cookies.sqlite`），在 **YouTube**（人机验证/登录限制）、**Vimeo**（需登录）或 **Instagram**（需登录）解析、校验或下载失败时，程序会**自动检测并追加 `--cookies-from-browser firefox` 重试**；若解析阶段触发了 Firefox 回退，后续发起的下载任务也会自动继承该设置。
+3. **手动配置方式**：
+   - 你也可以在 **进阶配置 → 网络与鉴权 → 浏览器 Cookie** 中直接选择 **Mozilla Firefox**，或使用浏览器插件导出 `cookies.txt` 后在 **Cookie 文件 (`--cookies`)** 中导入。
+
+</details>
+
+<details>
+<summary>5. 下载完成时提示「目标文件被占用」怎么办？</summary>
+
+通常是因为目标文件正在被播放器或其他程序打开。此时新文件已下载至临时文件，无需重新下载：在任务卡片上直接点击 **「自动另存为 (1)」** 或 **「另存为...」** 即可完成保存，也可关闭占用程序后点击 **「重试覆盖」**。
+
+</details>
+
+<details>
+<summary>6. 配置文件、下载队列和日志保存在哪里？覆盖升级会丢失吗？</summary>
+
+所有用户数据均保存在 `%LOCALAPPDATA%\WinYtdlp`（包含 `config.json`、`history.db` 及托管内核）。使用安装程序覆盖升级时不会清理该目录；卸载时会弹窗询问是否保留或一并删除。
+
+</details>
+
+<details>
+<summary>7. 开启了「剪贴板链接自动监听」，为什么复制某些媒体链接后没有自动粘贴并解析？</summary>
+
+为避免在日常浏览时把普通网页、技术文档或新闻文章误判为媒体链接并触发后台解析，剪贴板监听采用了**白名单过滤机制**，并非所有 HTTP/HTTPS 链接都会自动触发：
+
+1. **当前支持自动监听的链接类型**：
+   - **常见媒体/清单直链**：URL 路径以 `.mp4`、`.mkv`、`.webm`、`.mov`、`.m4v`、`.avi`、`.flv`、`.ts`、`.mp3`、`.m4a`、`.flac`、`.wav`、`.ogg`、`.opus`、`.aac`、`.m3u8`、`.mpd` 等后缀结尾的链接。
+   - **主流音视频及社交平台域名**：如 YouTube、Bilibili、X / Twitter、TikTok / 抖音、Twitch、Vimeo、Niconico、SoundCloud、Bandcamp、网易云音乐、QQ 音乐、酷狗、微博、小红书、西瓜视频、优酷、爱奇艺、腾讯视频、AcFun、Reddit、Instagram、Facebook、Threads、Dailymotion、Rumble、Odysee、Kick、Iwara 等。
+   - **特定媒体子路径**：如 TED（`/talks/`、`/playlists/`）、Pinterest（`/pin/`、`pin.it`）、BBC（`iplayer/`、`sounds/play/`、`programmes/`、`videos` 等）、Fox News（`video/`、`media/`）、Arte.tv（`player/`、`videos`）。
+2. **不在监听范围内的链接如何处理？**
+   - 只要 `yt-dlp` 支持该站点或直链可下载，你仍可直接在 **新建与解析** 输入框中手动粘贴并点击 **「解析媒体」** / **「直接下载」**（或使用 **「批量多链接导入」**）。
+3. **注意事项**：
+   - 在 **进阶配置 → 常规与输出** 中勾选 **「剪贴板链接自动监听」** 后，请记得点击右上角 **「保存配置」** 使其生效。
+
+</details>
