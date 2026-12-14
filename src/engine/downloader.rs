@@ -13,7 +13,7 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use crate::command_builder::build_download_args;
+use crate::command_builder::{build_download_args, is_bilibili_url};
 use crate::config::{DownloadOptions, OverwriteMode};
 use crate::engine::binary_mgr::configure_subprocess;
 use crate::engine::http_client::{HttpClientProfile, shared_http_client};
@@ -378,11 +378,15 @@ enum YtdlpRunOutcome {
     Finished,
     NeedsAutoRename(PathBuf),
     RetryWithoutEmbedThumbnail,
+    RetryAfterHttp403,
 }
 
 async fn run_ytdlp_process(job: &DownloadJob, ytdlp_exe: &Path, tx: &mpsc::UnboundedSender<WorkerEvent>) {
+    const MAX_HTTP_403_RESUME_RETRIES: u8 = 2;
+
     let mut current_opts = job.options.clone();
     let mut rename_attempts: u8 = 0;
+    let mut http_403_retries: u8 = 0;
     let mut allow_thumbnail_fallback = true;
     let mut _reserved_guard: Option<ReservedPathGuard> = None;
 
@@ -394,6 +398,7 @@ async fn run_ytdlp_process(job: &DownloadJob, ytdlp_exe: &Path, tx: &mpsc::Unbou
             tx,
             rename_attempts < 3,
             allow_thumbnail_fallback,
+            http_403_retries < MAX_HTTP_403_RESUME_RETRIES,
         )
         .await
         {
@@ -445,6 +450,39 @@ async fn run_ytdlp_process(job: &DownloadJob, ytdlp_exe: &Path, tx: &mpsc::Unbou
                         ..Default::default()
                     },
                 });
+            }
+            YtdlpRunOutcome::RetryAfterHttp403 => {
+                http_403_retries += 1;
+                let _ = tx.send(WorkerEvent::LogLine {
+                    task_id: job.task_id,
+                    line: format!(
+                        "[WinYtdlp] 下载过程中遇到 HTTP 403（可能为 CDN 签名过期或风控拦截），正在第 {http_403_retries}/{MAX_HTTP_403_RESUME_RETRIES} 次刷新链接并断点续传..."
+                    ),
+                });
+                let _ = tx.send(WorkerEvent::StatusChanged {
+                    task_id: job.task_id,
+                    status: TaskStatus::Downloading,
+                });
+                let _ = tx.send(WorkerEvent::Progress {
+                    task_id: job.task_id,
+                    progress: TaskProgress {
+                        stage_label: format!(
+                            "遇到 HTTP 403，正在第 {http_403_retries}/{MAX_HTTP_403_RESUME_RETRIES} 次刷新链接续传..."
+                        ),
+                        ..Default::default()
+                    },
+                });
+                tokio::select! {
+                    _ = job.cancel_token.cancelled() => {
+                        let paused_now = job.pause_flag.load(Ordering::SeqCst);
+                        if !paused_now {
+                            cleanup_task_temp_dir_async(current_opts.save_dir.clone(), job.task_id).await;
+                        }
+                        let _ = tx.send(WorkerEvent::finished_stopped(job.task_id, None, paused_now));
+                        break;
+                    }
+                    _ = tokio::time::sleep(Duration::from_secs(2)) => {}
+                }
             }
         }
     }
@@ -711,6 +749,7 @@ async fn run_ytdlp_once(
     tx: &mpsc::UnboundedSender<WorkerEvent>,
     allow_auto_rename: bool,
     allow_thumbnail_fallback: bool,
+    allow_http_403_retry: bool,
 ) -> YtdlpRunOutcome {
     let run_started_at = SystemTime::now();
     let mut args = build_download_args(&job.url, options, job.ffmpeg_path.as_deref(), false);
@@ -1128,6 +1167,16 @@ async fn run_ytdlp_once(
                 if allow_thumbnail_fallback {
                     return YtdlpRunOutcome::RetryWithoutEmbedThumbnail;
                 }
+            }
+            if should_auto_retry_http_403_resume(
+                allow_http_403_retry,
+                job.is_live,
+                options.overwrite_mode,
+                tracker.saw_media_download,
+                is_bilibili_url(&job.url),
+                last_error_line.as_deref(),
+            ) {
+                return YtdlpRunOutcome::RetryAfterHttp403;
             }
             let err_msg = last_error_line
                 .map(|line| format_ytdlp_primary_error(&line, &line))
@@ -1974,6 +2023,29 @@ fn is_thumbnail_convert_error(err_line: &str) -> bool {
     lower.contains("postprocessing:") && lower.contains("invalid argument")
 }
 
+fn is_http_403_error(err_line: &str) -> bool {
+    let lower = err_line.to_ascii_lowercase();
+    lower.contains("http error 403") || (lower.contains("403") && lower.contains("forbidden"))
+}
+
+/// Retry `yt-dlp` with `--continue` when a mid-download HTTP 403 occurs (e.g. a second stream's
+/// pre-extracted CDN URL expired while the first large stream was downloading), or when Bilibili
+/// assigns a broken/blocked CDN mirror (such as `upos-hz-mirrorakam.akamaized.net`) on extraction.
+fn should_auto_retry_http_403_resume(
+    allow_retry: bool,
+    is_live: bool,
+    overwrite_mode: OverwriteMode,
+    saw_media_download: bool,
+    is_bilibili: bool,
+    last_error_line: Option<&str>,
+) -> bool {
+    allow_retry
+        && !is_live
+        && overwrite_mode != OverwriteMode::ForceOverwrite
+        && (saw_media_download || is_bilibili)
+        && last_error_line.is_some_and(is_http_403_error)
+}
+
 /// When `yt-dlp` downloads a valid source container (such as Vimeo `.mov` ProRes/PCM)
 /// and `--remux-video mp4` fails at `[VideoRemuxer]`, preserve the original master
 /// file in `save_dir` instead of leaving it stranded in `.winytdlp_tmp`.
@@ -2273,6 +2345,44 @@ mod tests {
             "ERROR: Postprocessing: Error opening output files: Invalid argument"
         ));
         assert!(!is_thumbnail_convert_error("ERROR: Unable to download webpage"));
+        assert!(is_http_403_error(
+            "ERROR: unable to download video data: HTTP Error 403: Forbidden"
+        ));
+        assert!(!is_http_403_error(
+            "ERROR: unable to download video data: HTTP Error 404: Not Found"
+        ));
+        assert!(should_auto_retry_http_403_resume(
+            true,
+            false,
+            OverwriteMode::SkipExisting,
+            true,
+            false,
+            Some("ERROR: unable to download video data: HTTP Error 403: Forbidden"),
+        ));
+        assert!(should_auto_retry_http_403_resume(
+            true,
+            false,
+            OverwriteMode::SkipExisting,
+            false,
+            true,
+            Some("ERROR: unable to download video data: HTTP Error 403: Forbidden"),
+        ));
+        assert!(!should_auto_retry_http_403_resume(
+            true,
+            false,
+            OverwriteMode::SkipExisting,
+            false,
+            false,
+            Some("ERROR: unable to download video data: HTTP Error 403: Forbidden"),
+        ));
+        assert!(!should_auto_retry_http_403_resume(
+            true,
+            false,
+            OverwriteMode::ForceOverwrite,
+            true,
+            true,
+            Some("ERROR: unable to download video data: HTTP Error 403: Forbidden"),
+        ));
 
         let rescued = rescue_remux_failed_source(&src_mov, Some(&empty_mp4), Some(&temp_dir), &opts)
             .await

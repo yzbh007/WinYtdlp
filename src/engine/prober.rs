@@ -154,6 +154,12 @@ pub async fn probe_media_cancellable(
                 serde_json::from_slice(&output.stdout).map_err(|e| anyhow::anyhow!("解析 yt-dlp JSON 失败: {e}"))?;
             let normalized = normalize_url_for_ytdlp(trimmed);
             let mut info = VideoInfo::from_ytdlp_json(&value, &normalized)?;
+            if info.extractor_key.as_deref() == Some("Generic")
+                && !info.formats.is_empty()
+                && info.formats.iter().all(|f| is_non_media_extension(&f.ext))
+            {
+                anyhow::bail!("该链接指向非音视频文件，WinYtdlp 仅支持音视频下载");
+            }
             if info.is_playlist && info.entries.is_empty() && info.formats.is_empty() {
                 anyhow::bail!("该链接不包含可下载的视频或音频条目（播放列表为空或为非媒体页面）");
             }
@@ -304,6 +310,24 @@ pub fn is_valid_http_url(raw: &str) -> bool {
     }
 }
 
+const NON_MEDIA_EXTENSIONS: &[&str] = &[
+    "zip", "rar", "7z", "tar", "gz", "bz2", "xz", "zst", "tgz", "tbz2", "exe", "msi", "msix", "appx", "dmg", "pkg",
+    "deb", "rpm", "apk", "ipa", "appimage", "bat", "cmd", "ps1", "sh", "iso", "img", "vhd", "vhdx", "pdf", "doc",
+    "docx", "xls", "xlsx", "ppt", "pptx", "csv", "txt", "json", "xml", "yaml", "yml", "toml", "ini", "wasm", "dll",
+    "so", "dylib", "pdb",
+];
+
+fn is_non_media_extension(ext: &str) -> bool {
+    let normalized = ext.trim().trim_start_matches('.').to_ascii_lowercase();
+    NON_MEDIA_EXTENSIONS.contains(&normalized.as_str())
+}
+
+fn extract_non_media_extension_from_path(path: &str) -> Option<&str> {
+    let last_segment = path.rsplit('/').next().unwrap_or("");
+    let (_, ext) = last_segment.rsplit_once('.')?;
+    is_non_media_extension(ext).then_some(ext)
+}
+
 fn check_known_non_media_url(raw: &str) -> anyhow::Result<()> {
     let Ok(parsed) = reqwest::Url::parse(raw.trim()) else {
         return Ok(());
@@ -320,6 +344,9 @@ fn check_known_non_media_url(raw: &str) -> anyhow::Result<()> {
             || path.starts_with("/about/"))
     {
         anyhow::bail!("该链接不是音视频页面（例如 YouTube Playables 小游戏或介绍页），无法下载");
+    }
+    if let Some(ext) = extract_non_media_extension_from_path(&path) {
+        anyhow::bail!("该链接指向非音视频文件（.{ext}），WinYtdlp 仅支持音视频下载");
     }
     Ok(())
 }
@@ -899,6 +926,16 @@ mod tests {
         assert!(check_known_non_media_url("https://m.youtube.com/premium").is_err());
         assert!(check_known_non_media_url("https://www.youtube.com/watch?v=SndrafEEL8Q").is_ok());
         assert!(check_known_non_media_url("https://youtu.be/SndrafEEL8Q").is_ok());
+        assert!(
+            check_known_non_media_url(
+                "https://github.com/throneproj/Throne/releases/download/1.4.6/Throne-1.4.6-windows64.zip"
+            )
+            .is_err()
+        );
+        assert!(check_known_non_media_url("https://example.com/setup.EXE?dl=1").is_err());
+        assert!(check_known_non_media_url("https://example.com/video.mp4").is_ok());
+        assert!(is_non_media_extension("zip"));
+        assert!(!is_non_media_extension("mp4"));
     }
 
     #[test]

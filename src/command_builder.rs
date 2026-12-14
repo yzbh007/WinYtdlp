@@ -216,6 +216,15 @@ pub fn is_bandcamp_url(url: &str) -> bool {
     host_matches_domain(&host, "bandcamp.com")
 }
 
+/// Return `true` when `url` points to a Bilibili domain.
+pub fn is_bilibili_url(url: &str) -> bool {
+    let Some(host) = extract_url_host(url) else {
+        return false;
+    };
+    const BILIBILI_DOMAINS: &[&str] = &["bilibili.com", "b23.tv", "bilivideo.com"];
+    BILIBILI_DOMAINS.iter().any(|d| host_matches_domain(&host, d))
+}
+
 /// Return `true` when `url` points to an Instagram domain.
 pub fn is_instagram_url(url: &str) -> bool {
     let Some(host) = extract_url_host(url) else {
@@ -383,12 +392,7 @@ pub fn append_youtube_js_runtime_args(args: &mut Vec<String>, url: &str, extra_a
 fn append_domain_default_args(args: &mut Vec<String>, url: &str, extra_args: &[String]) {
     append_youtube_js_runtime_args(args, url, extra_args);
 
-    let Some(host) = extract_url_host(url) else {
-        return;
-    };
-
-    const BILIBILI_DOMAINS: &[&str] = &["bilibili.com", "b23.tv", "bilivideo.com"];
-    if BILIBILI_DOMAINS.iter().any(|d| host_matches_domain(&host, d)) && !has_add_header(extra_args, "range") {
+    if is_bilibili_url(url) && !has_add_header(extra_args, "range") {
         args.push("--add-headers".to_string());
         args.push("Range:bytes=0-".to_string());
     }
